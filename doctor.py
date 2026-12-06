@@ -106,7 +106,6 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
 
 
 def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
-    """Warn when a review would run on the model that implemented the card."""
     if not facts.model:
         return []
     if facts.review_model:
@@ -297,7 +296,7 @@ def render_json(reports: list[Report]) -> str:
 
 def setup_parser(subparsers) -> None:
     doctor = subparsers.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
-    doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: each profile that auto-loads a conveyor skill, and each review_chain entry they name.")
+    doctor.add_argument("profiles", nargs="*", help="Profiles to check. With none named, checks each profile that auto-loads a conveyor skill and each review_chain entry they name.")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
 

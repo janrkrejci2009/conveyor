@@ -171,7 +171,6 @@ def _bool(value: Any) -> bool:
 
 
 def _flag(value: Any, default: bool) -> bool:
-    """A true or false setting where anything unreadable keeps the safe default."""
     if isinstance(value, bool):
         return value
     if isinstance(value, str) and value.strip().lower() in ("true", "yes", "on", "1"):
@@ -272,11 +271,7 @@ def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
 
 
 def _chain_complete(proof: Any, profile: str, approved: str) -> bool:
-    """The review chain's proof in the completion metadata: every reviewer approved `approved`, in order.
-
-    The proof is completion metadata, which a model can write, so `decide` still checks the
-    completing profile's role and worker evidence on its own.
-    """
+    """A model can write the proof, so `decide` still checks the completing profile's role and worker evidence."""
     if not isinstance(proof, dict):
         return False
     chain, approvals = proof.get("chain"), proof.get("approvals")
@@ -502,8 +497,10 @@ def _view(runner: Runner, url: str) -> View:
 
 
 def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
-    """Scan the pull request patch with gitleaks. Returns (`clean`, `leak`, or `scan-failed`, exit code, text for
-    the terminal). The patch stays in memory; gitleaks `--exit-code 2` tells a leak from its own errors, which exit 1."""
+    """Returns (`clean`, `leak` or `scan-failed`; exit code; text for the terminal).
+
+    `--exit-code 2` tells a leak from a gitleaks error, which exits 1.
+    """
     diff = runner(["gh", "pr", "diff", url, "--patch"])
     if diff.returncode != 0:
         return "scan-failed", diff.returncode, diff.stderr
@@ -517,7 +514,7 @@ def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
 
 
 def _delete_branch(runner: Runner, url: str, view: View) -> bool:
-    """Delete the head branch of a merged same-repository pull request. Never raises, never changes the outcome."""
+    """Never raises and never changes the merge outcome."""
     found = _PR_URL.match(url)
     segments = view.head.split("/")
     if not found or not view.head or not view.same_repo or view.head == view.base:

@@ -21,8 +21,8 @@ jobs:
         run: python -m pip install pytest "ruamel.yaml==0.18.16"
       - name: Run the test suite
         run: python -m pytest tests -q
-      # `hermes plugins validate .` is not run here: it needs a Hermes Agent install,
-      # and CI installs none. Run acceptance/publish_ready.sh on a machine that has Hermes.
+      # `hermes plugins validate .` is not run here because CI has no Hermes Agent install.
+      # Run acceptance/publish_ready.sh on a machine that has Hermes.
       - name: Scan for secrets
         uses: gitleaks/gitleaks-action@v2
         env:

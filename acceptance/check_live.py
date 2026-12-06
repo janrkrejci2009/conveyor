@@ -69,7 +69,7 @@ class Card:
 
 @dataclass(frozen=True)
 class Hop:
-    """A `conveyor: approved by` return: one reviewer's approval that passed the card on."""
+    """A `conveyor: approved by` return."""
     reviewer: str
     head_sha: str
     next_reviewer: str
@@ -112,7 +112,7 @@ def implementer_of(card: Card) -> str:
 
 
 def reviewers_of(card: Card) -> tuple[str, ...]:
-    """The profiles that ran the card other than its implementer, in order of first run."""
+    """The non-implementer profiles that ran the card, in order of first run."""
     implementer = implementer_of(card)
     seen: list[str] = []
     for run in card.runs:
@@ -359,7 +359,6 @@ Stage = Callable[[], list[Fact]]
 
 
 def evaluate(stages: Sequence[Stage], out: Callable[[str], None] = print) -> int:
-    """Run the stages in order and print each fact. Stop at the first fact that does not hold."""
     for stage in stages:
         for fact in stage():
             if not fact.ok:

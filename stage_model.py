@@ -53,7 +53,6 @@ class Settings:
 
     @property
     def review(self) -> Override:
-        """The override a review runs under. Empty `review_model` means no override."""
         if not self.review_model:
             return Override()
         return Override(self.review_model, self.review_provider)
@@ -234,7 +233,7 @@ def _ran(runner: Runner, argv: list[str]) -> Optional[Any]:
 
 
 def _live_card(runner: Runner, board: str, task: str, run_id: str) -> Optional[str]:
-    """The card's `show --json` output when `run_id` is its active run; None when it is not or the card is unreadable."""
+    """The card's `show --json` output when `run_id` is its active run, else None."""
     outcome = _ran(runner, show_argv(board, task))
     if outcome is None or run_is_live(outcome.stdout, run_id) is not True:
         return None

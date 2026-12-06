@@ -47,7 +47,6 @@ def card_json(runs, events, status="done", task="t_aaaaaaaa", creator=None, assi
 
 
 def return_round_card():
-    """The shape of a live card: a return in round 1, a pass in round 2, haiku implements and sonnet reviews."""
     runs = [run(14, "impl", "review_requested", head_sha=SHA, pr=None),
             run(15, "rev", "changes_requested"),
             run(16, "impl", "review_requested", head_sha=SHA, pr=None),
@@ -287,8 +286,6 @@ def test_session_model_reads_the_sessions_table_read_only(tmp_path):
 
 
 class FakeHermes:
-    """Answers the `hermes kanban` and `gh` calls from dictionaries."""
-
     def __init__(self, cards, prs=None):
         self.cards = cards
         self.prs = prs or {}

@@ -25,7 +25,7 @@ For `review_chain: [qa, sec]`, the card shows this sequence.
 3. The dispatcher starts an implementer run. The `implement` skill tells it that a latest return reason starting with `conveyor: approved by` is a relay: it changes nothing and calls `kanban_request_review` with the same `head_sha`. conveyor sends that call to `sec`.
 4. `sec` reviews the same card. If `sec` approves the same commit, the completion goes through, conveyor adds `conveyor_chain` to its metadata, and the card is done. If `sec` returns the card, it goes back to the implementer, as with any reviewer.
 
-Each approval but the last costs one extra implementer run, the relay. It is short: one `kanban_show` and one `kanban_request_review`, with no edit. A chain of two reviewers takes one relay, a chain of three takes two.
+Each approval but the last costs one extra implementer run, the relay. It has one `kanban_show`, one `kanban_request_review`, and no edit. A chain of two reviewers takes one relay, a chain of three takes two.
 
 The relay goes through the implementer, and not from one reviewer straight to the next, because Hermes records the profile that calls `kanban_request_review` as the card's implementer. A reviewer that called it would become the implementer, and a later return would go to that reviewer.
 
@@ -52,5 +52,5 @@ The active-run check runs `hermes kanban --board <board> show <task> --json`. Th
 
 - The chain has not run on a live card yet. The tests drive the plugin's callbacks with a fake command runner and a fake `dispatch_tool`.
 - `kanban_request_changes` runs through `ctx.dispatch_tool`, which runs no `pre_tool_call` or `post_tool_call` hook. So the switch back to the implementer's model does not run for a relay: the relay run uses the review model when `review_model` is set, and the implementer profile's own model when it is empty. The relay changes no code, so the model matters little there.
-- conveyor refuses a reviewer's completion that is not an approval of the pinned commit. If the reviewer keeps calling `kanban_complete` after a refusal, it keeps being refused; the review skill tells it to retry once and otherwise return or block the card.
+- conveyor refuses a reviewer's completion that is not an approval of the pinned commit. If the reviewer keeps calling `kanban_complete` after a refusal, conveyor keeps refusing. The review skill tells it to repeat the call once with the same metadata when the message says so, and to follow the message otherwise.
 - `conveyor_chain` is completion metadata. conveyor adds it, but a profile that does not load conveyor could write one by hand. The merge queue therefore also checks that the completing profile has the review role and ran as a dispatched worker.

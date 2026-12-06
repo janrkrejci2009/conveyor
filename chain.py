@@ -34,11 +34,7 @@ Dispatch = Callable[[str, dict], Any]
 
 @dataclass(frozen=True)
 class Chain:
-    """One card's review chain, pinned at the implementer's handoff.
-
-    `approvals` is always a proper prefix of `chain`: the last approval completes
-    the card and is never stored.
-    """
+    """`approvals` is a proper prefix of `chain`: the last approval completes the card and is never stored."""
     implementer: str
     chain: tuple[str, ...]
     head_sha: str
@@ -55,7 +51,6 @@ class Chain:
 
 @dataclass(frozen=True)
 class Handoff:
-    """The implementer's handoff: the state to write once the call lands, or a refusal."""
     state: Optional[Chain] = None
     refusal: str = ""
 
@@ -69,7 +64,6 @@ def _same(left: str, right: str) -> bool:
 
 
 def read_setting(get_config: Callable[..., Any]) -> tuple[str, ...]:
-    """`review_chain` as a tuple of profile names. Anything but a list counts as unset."""
     value = get_config("review_chain", default=[])
     if not isinstance(value, (list, tuple)):
         return ()
@@ -77,7 +71,7 @@ def read_setting(get_config: Callable[..., Any]) -> tuple[str, ...]:
 
 
 def parse(data: Any) -> Chain:
-    """Raises ValueError, KeyError or TypeError for a file of any other shape."""
+    """Raises ValueError, KeyError or TypeError when `data` is not a stored chain."""
     names = tuple(_text(name) for name in data["chain"])
     approvals = tuple(_text(name) for name in data["approvals"])
     head = _text(data["head_sha"])
@@ -107,7 +101,6 @@ def chain_path(directory: Path, board: str, task: str) -> Optional[Path]:
 
 
 def read_chain(path: Path) -> Optional[Chain]:
-    """A file in any other shape counts as missing."""
     try:
         return parse(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, KeyError, TypeError):
@@ -150,7 +143,7 @@ def plan_handoff(args: Any, *, review_chain: tuple[str, ...], profile: Any, sess
                  previous: Optional[Chain]) -> Optional[Handoff]:
     """The implementer's `kanban_request_review`, or None when the chain is not in play.
 
-    A handoff of the same commit with the same chain keeps the approvals; any other
+    A handoff of the same commit with the same chain keeps the approvals. Any other handoff
     starts the chain again.
     """
     if session_source != WORKER_SESSION or not _own_card(args, own_task):
@@ -198,7 +191,7 @@ def after_handoff(args: Any, result: Any, *, review_chain: tuple[str, ...], prof
 
 
 def approval_refusal(metadata: dict, state: Chain) -> str:
-    """Why this completion by the expected reviewer is not an approval of the pinned head, or ""."""
+    """The refusal message for a completion that does not approve the pinned head, or ""."""
     if _text(metadata.get("review_outcome")) != APPROVED:
         return ("conveyor: this card is in a review chain, so kanban_complete must carry metadata.review_outcome "
                 "\"approved\". To return the card, call kanban_request_changes. To stop for a human, call kanban_block.")
@@ -214,7 +207,6 @@ def approval_refusal(metadata: dict, state: Chain) -> str:
 
 
 def proof(state: Chain) -> dict:
-    """The completion metadata that shows every reviewer of the chain approved the pinned head, in order."""
     return {"chain": list(state.chain), "head_sha": state.head_sha, "approvals": list(state.approvals)}
 
 

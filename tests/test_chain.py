@@ -111,7 +111,7 @@ def stored():
 
 
 def hand_over(ctx, sha=SHA, result=OK, **extra):
-    """The implementer's kanban_request_review through both hooks, as Hermes runs them."""
+    """The implementer's kanban_request_review through both hooks."""
     args = {"summary": "s", "metadata": {"pr": URL, "head_sha": sha}, **extra}
     directive = ctx.hooks["pre_tool_call"](tool_name="kanban_request_review", args=args)
     if directive and directive["action"] == "block":
