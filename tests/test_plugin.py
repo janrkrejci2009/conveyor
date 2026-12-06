@@ -186,7 +186,7 @@ def test_completion_enqueues_a_merge_only_when_enabled(plugin, tmp_path, monkeyp
     completed_hooks(plugin, monkeypatch, {})(**call)
     assert queued(tmp_path) == []
     completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(**call)
-    assert queued(tmp_path) == ["shop--t_1.json"]
+    assert queued(tmp_path) == ["shop--t_1--7.json"]
 
 
 def test_completion_still_enqueues_when_the_state_cleanup_fails(plugin, tmp_path, monkeypatch):
