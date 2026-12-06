@@ -124,13 +124,14 @@ def test_second_review_switches_to_the_stored_review_override_with_no_show(ctx, 
 
 
 def test_review_that_names_a_reviewer_still_switches_and_passes_unchanged(ctx, runner):
-    assert pre(ctx, args={"reviewer": "qa", "task_id": "t_1"}) is None
+    assert pre(ctx, args={"reviewer": "qa", "task_id": "t_1", "metadata": {"head_sha": "abc"}}) == \
+        {"action": "modify", "args": {"reviewer": "qa"}}
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
 def test_review_chain_directive_is_returned_after_the_switch(ctx, runner):
     ctx.settings["review_chain"] = ["rev"]
-    assert pre(ctx, args={"summary": "s"}) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert pre(ctx, args={"summary": "s", "metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {"reviewer": "rev"}}
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
@@ -243,7 +244,7 @@ def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runn
 def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
     runner.fail = ("set-model",)
     ctx.settings["review_chain"] = ["rev"]
-    assert pre(ctx) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert pre(ctx, args={"metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {"reviewer": "rev"}}
     assert len(ctx.dispatched) == 1
 
 

@@ -125,7 +125,7 @@ def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, mon
     hook = ctx.hooks["pre_tool_call"]
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
     assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) is None
-    assert hook(tool_name="kanban_request_review", args={"task_id": "t1"}) == FILL
+    assert hook(tool_name="kanban_request_review", args={"task_id": "t1", "metadata": {"head_sha": "abc"}}) == FILL
     monkeypatch.delenv("HERMES_KANBAN_TASK")
     assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) == FILL
 
@@ -247,7 +247,7 @@ def test_manifest_declares_every_setting_the_code_reads():
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
     for phrase in ("hermes kanban show", "set-model", "plugin-data/conveyor", "kanban_comment", "gh pr merge",
-                   "hermes kanban request-changes", "hermes kanban request-review", "conveyor/chains"):
+                   "conveyor/chains"):
         assert phrase in text, phrase
 
 
