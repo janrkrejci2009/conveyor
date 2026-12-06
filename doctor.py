@@ -47,6 +47,9 @@ class ProfileFacts:
     skills_disabled: frozenset[str] = frozenset()
     review_chain: tuple[str, ...] = ()
     not_lists: tuple[str, ...] = ()
+    model: str = ""
+    provider: str = ""
+    review_model: str = ""
 
 
 def qualified(skill: str) -> str:
@@ -98,6 +101,27 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
 
     if roles == [Role.IMPLEMENT]:
         findings += _check_review_chain(facts, reviewers)
+        findings += _check_same_model(facts, reviewers)
+    return findings
+
+
+def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
+    """Warn when a review would run on the model that implemented the card."""
+    if not facts.model:
+        return []
+    if facts.review_model:
+        if facts.review_model == facts.model:
+            return [Finding(Level.WARNING, "same-model-review",
+                            f"review_model `{facts.review_model}` is the model this profile implements with, "
+                            "so every review runs on the implementer's model.")]
+        return []
+    findings = []
+    for entry, reviewer in zip(facts.review_chain, reviewers):
+        if reviewer.config_found and not same_profile(entry, facts.name) \
+                and (reviewer.model, reviewer.provider) == (facts.model, facts.provider):
+            findings.append(Finding(Level.WARNING, "same-model-review",
+                                    f"review_chain lists `{entry}`, which runs on the same model as this profile "
+                                    f"(`{facts.model}`). Give `{entry}` a different `model.default`, or set `review_model`."))
     return findings
 
 
@@ -176,6 +200,13 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         child.name for child in skills_dir.iterdir() if (child / "SKILL.md").is_file()
     ) if skills_dir.is_dir() else frozenset()
     chain = strings("plugins", "entries", PLUGIN, "settings", "review_chain")
+    model = _section(config, "model")
+    if isinstance(model, str):
+        model = {"default": model}
+
+    def text(value: Any) -> str:
+        return value.strip() if isinstance(value, str) else ""
+
     return ProfileFacts(
         name=name,
         config_found=True,
@@ -187,6 +218,9 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         skills_disabled=frozenset(strings("skills", "disabled")),
         review_chain=tuple(chain),
         not_lists=tuple(not_lists),
+        model=text(_section(model, "default")),
+        provider=text(_section(model, "provider")),
+        review_model=text(_section(config, "plugins", "entries", PLUGIN, "settings", "review_model")),
     )
 
 

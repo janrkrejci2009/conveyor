@@ -51,6 +51,6 @@ The active-run check runs `hermes kanban --board <board> show <task> --json`. Th
 ## Limits
 
 - The chain has not run on a live card yet. The tests drive the plugin's callbacks with a fake command runner and a fake `dispatch_tool`.
-- `kanban_request_changes` runs through `ctx.dispatch_tool`, which runs no `pre_tool_call` or `post_tool_call` hook. So the `review_model` switch back to the implementer's model does not run for a relay, and the relay run uses the review model. The relay changes no code, so the model matters little there.
+- `kanban_request_changes` runs through `ctx.dispatch_tool`, which runs no `pre_tool_call` or `post_tool_call` hook. So the switch back to the implementer's model does not run for a relay: the relay run uses the review model when `review_model` is set, and the implementer profile's own model when it is empty. The relay changes no code, so the model matters little there.
 - conveyor refuses a reviewer's completion that is not an approval of the pinned commit. If the reviewer keeps calling `kanban_complete` after a refusal, it keeps being refused; the review skill tells it to retry once and otherwise return or block the card.
 - `conveyor_chain` is completion metadata. conveyor adds it, but a profile that does not load conveyor could write one by hand. The merge queue therefore also checks that the completing profile has the review role and ran as a dispatched worker.

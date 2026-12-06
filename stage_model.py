@@ -1,7 +1,9 @@
 """Run a card's review on a different model than its implementation.
 
 Hermes reads a card's model override once, when it admits a run, so the override
-has to change before the tool call that hands the card over commits. Both
+has to change before the tool call that hands the card over commits. With
+`review_model` set, the card moves to that model. With it empty, the card's
+override is cleared, so each reviewer runs on its own profile's model. Both
 overrides live in one file per card under the Hermes home, because the implementer
 and the reviewer are different profiles and only the implementer's profile reads
 `review_model`. No model decides any of it, and a failed change never stops the
@@ -50,6 +52,9 @@ class Settings:
 
     @property
     def review(self) -> Override:
+        """The override a review runs under. Empty `review_model` means no override."""
+        if not self.review_model:
+            return Override()
         return Override(self.review_model, self.review_provider)
 
 
@@ -101,8 +106,6 @@ def decide_before(tool_name: Any, args: Any, settings: Settings, own_task: str, 
     if session_source != WORKER_SESSION or not own_task or not _own_card(args, own_task):
         return NOTHING
     if tool_name == REVIEW_TOOL:
-        if not settings.review_model:
-            return NOTHING
         if state is None:
             return Decision(Action.SWITCH, settings.review, record=True)
         return Decision(Action.SWITCH, state.review)
@@ -118,7 +121,7 @@ def decide_after(tool_name: Any, args: Any, result: Any, settings: Settings, own
         return NOTHING
     if tool_succeeded(result):
         return NOTHING
-    if tool_name == REVIEW_TOOL and settings.review_model:
+    if tool_name == REVIEW_TOOL:
         return Decision(Action.RESTORE, state.implementer)
     if tool_name == CHANGES_TOOL:
         return Decision(Action.SWITCH, state.review)
@@ -221,6 +224,8 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
         current = parse_override(shown.stdout) if shown else None
         if current is None:
             _report(comment, own_task, "read the card's current model, so the review model was not set")
+            return NOTHING
+        if not decision.target.model and current == Override():
             return NOTHING
         try:
             write_state(path, State(current, settings.review))
