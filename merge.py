@@ -607,13 +607,3 @@ def handle(args, settings: MergeSettings, *, root: Optional[Path] = None, runner
         return 1 if any(o.bad for o in outcomes) else 0
     print("Usage: hermes conveyor merge {run [--dry-run] [--json] | status [--json]}")
     return 2
-
-
-def register(ctx) -> None:
-    def on_task_completed(task_id=None, profile_name=None, board=None, run_id=None, **kwargs):
-        if not _bool(ctx.get_config("merge_enabled", default=False)):
-            return None
-        enqueue(doctor.hermes_root(), board=board, task_id=task_id, run_id=run_id, profile_name=profile_name)
-        return None
-
-    ctx.register_hook("kanban_task_completed", on_task_completed)

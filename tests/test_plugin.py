@@ -208,6 +208,28 @@ def test_completion_still_cleans_the_state_when_the_enqueue_fails(plugin, tmp_pa
     assert not (card / "shop--t_1.json").exists()
 
 
+def test_completion_logs_one_warning_when_the_cleanup_fails(plugin, tmp_path, monkeypatch, caplog):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
+    with caplog.at_level("WARNING", logger="conveyor"):
+        completed_hooks(plugin, monkeypatch, {})(task_id="t_1", board="shop", run_id=7)
+    assert [r.getMessage() for r in caplog.records] == [
+        "conveyor: stage-model cleanup failed for board=shop card=t_1 run=7: OSError"]
+
+
+def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, monkeypatch, caplog):
+    def broken(*a, **k):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(plugin.merge, "enqueue", broken)
+    with caplog.at_level("WARNING", logger="conveyor"):
+        result = completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop", run_id=7)
+    assert result is None
+    assert [r.getMessage() for r in caplog.records] == [
+        "conveyor: merge enqueue failed for board=shop card=t_1 run=7: PermissionError"]
+    assert caplog.records[0].name == "conveyor"
+
+
 SETTING_TYPES = {"review_model": "str", "review_provider": "str", "merge_enabled": "bool", "merge_repos": "list",
                  "merge_method": "str", "merge_max_attempts": "int"}
 

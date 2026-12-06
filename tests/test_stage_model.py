@@ -1,4 +1,5 @@
 import json
+import logging
 import subprocess
 
 import pytest
@@ -141,6 +142,33 @@ def test_blocked_self_review_runs_no_subprocess_and_writes_no_state(ctx, runner)
     assert not state_file().exists()
 
 
+def test_blocked_self_review_with_state_from_an_earlier_round_runs_no_subprocess_in_either_hook(ctx, runner):
+    ctx.settings["default_reviewer"] = "rev"
+    write_state()
+    result = pre(ctx, args={"reviewer": "impl"})
+    assert result["action"] == "block"
+    post(ctx, json.dumps({"error": "blocked"}))
+    assert runner.calls == []
+    assert json.loads(state_file().read_text()) == STATE
+
+
+def test_failed_review_after_a_switch_in_the_same_call_rolls_back(ctx, runner):
+    write_state()
+    pre(ctx)
+    post(ctx, FAILED)
+    assert runner.argvs == [TO_REVIEW, TO_SONNET]
+    post(ctx, FAILED)
+    assert runner.argvs == [TO_REVIEW, TO_SONNET]
+
+
+def test_failed_changes_after_a_restore_in_the_same_call_switches_back(ctx, runner):
+    ctx.settings = {}
+    write_state()
+    pre(ctx, tool="kanban_request_changes")
+    post(ctx, FAILED, tool="kanban_request_changes")
+    assert runner.argvs == [TO_SONNET, TO_REVIEW]
+
+
 def test_changes_in_a_reviewer_session_without_review_model_restores_the_implementer(ctx, runner):
     ctx.settings = {}
     write_state()
@@ -173,6 +201,8 @@ def test_state_in_the_old_shape_counts_as_missing(ctx, runner):
 
 def test_failed_review_puts_the_implementer_override_back(ctx, runner):
     write_state()
+    pre(ctx)
+    runner.calls.clear()
     post(ctx, FAILED)
     assert runner.argvs == [TO_SONNET]
 
@@ -180,6 +210,8 @@ def test_failed_review_puts_the_implementer_override_back(ctx, runner):
 def test_failed_changes_puts_the_review_override_back(ctx, runner):
     ctx.settings = {}
     write_state()
+    pre(ctx, tool="kanban_request_changes")
+    runner.calls.clear()
     post(ctx, FAILED, tool="kanban_request_changes")
     assert runner.argvs == [TO_REVIEW]
 
@@ -193,6 +225,8 @@ def test_successful_call_changes_nothing_after_the_fact(ctx, runner, tool):
 
 def test_result_that_is_not_json_counts_as_failed(ctx, runner):
     write_state()
+    pre(ctx)
+    runner.calls.clear()
     post(ctx, "Error: nope")
     assert runner.argvs == [TO_SONNET]
 
