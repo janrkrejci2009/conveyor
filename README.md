@@ -228,6 +228,11 @@ The skills are instructions, and a worker acts on them with the tools and permis
 - Without `review_model`, the review run uses the card's model.
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
 - A card has one reviewer. A chain of reviewers on one card is not supported yet.
+- conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
+- The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
+- The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).
+- The merge queue has not yet merged a real pull request. Its tests use a fake `gh`, and the launchd and systemd examples in [docs/merge.md](docs/merge.md) were not run.
+- Doctor checks the conveyor skills only. A method skill whose name is wrong is skipped without an error.
 
 ## Run the tests
 
