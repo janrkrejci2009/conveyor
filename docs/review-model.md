@@ -37,7 +37,7 @@ Keep `plugins.hook_callback_timeout` at 30 seconds or more. When the callback ru
 5. If a tool call fails, the `post_tool_call` hook undoes step 1 (sets the implementer's override back) or step 3 (sets the review override back). A successful call changes nothing there.
 6. When the card is completed, the hook deletes the state file. The card keeps its last override. This is harmless: the card is done.
 
-The hook acts only for the worker's own card (a call with no `task_id`, or a `task_id` equal to the worker's own) and only in a Kanban worker session. A model change never decides whether the tool call goes ahead. The default reviewer check (`default_reviewer`) runs first: when it refuses the call, no model changes.
+The hook acts only for the worker's own card (a call with no `task_id`, or a `task_id` equal to the worker's own) and only in a Kanban worker session. A model change never decides whether the tool call goes ahead. The review chain check (`review_chain`) runs first: when it refuses the call, no model changes.
 
 ## When a model change fails
 

@@ -30,7 +30,7 @@ class Home:
         self.root = root
 
     def add(self, name, *, enabled=("conveyor",), disabled=(), auto_load=(), skills_disabled=(),
-            installed=ALL_SKILLS, loadable=True, default_reviewer=None, config=True):
+            installed=ALL_SKILLS, loadable=True, review_chain=None, config=True):
         directory = self.root if name == "default" else self.root / "profiles" / name
         plugin_dir = directory / "plugins" / "conveyor"
         for skill in installed:
@@ -47,8 +47,8 @@ class Home:
             "plugins": {"enabled": list(enabled), "disabled": list(disabled)},
             "skills": {"auto_load": list(auto_load), "disabled": list(skills_disabled)},
         }
-        if default_reviewer is not None:
-            data["plugins"]["entries"] = {"conveyor": {"settings": {"default_reviewer": default_reviewer}}}
+        if review_chain is not None:
+            data["plugins"]["entries"] = {"conveyor": {"settings": {"review_chain": review_chain}}}
         with (directory / "config.yaml").open("w", encoding="utf-8") as stream:
             YAML(typ="safe").dump(data, stream)
         return directory

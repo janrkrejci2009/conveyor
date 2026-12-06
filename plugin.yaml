@@ -2,7 +2,7 @@ name: conveyor
 version: 0.1.0
 manifest_version: 2
 api_version: 1
-description: "Run software work through the Hermes Kanban. A profile is a role (implement or review) and carries its role skills; the card carries the brief and the model. Ships three skills written for workers with no human in the session, a `hermes conveyor doctor` check for role profiles, a default reviewer for same-card review, a review run on a different model, and a merge queue. Disclosure: in the Kanban worker sessions of a profile that sets default_reviewer, a pre_tool_call hook adds that reviewer to a kanban_request_review call that names none and refuses one that names the worker's own profile; in the worker sessions of a profile that sets review_model, the plugin runs the `hermes kanban show` and `hermes kanban set-model` subprocesses to change the card's model before kanban_request_review and kanban_request_changes commit, keeps one state file per card and one queue file per completed card under <hermes home>/plugin-data/conveyor/ (the state file is deleted when the card completes), and posts a kanban_comment on the card when a model change fails; when a human set merge_enabled and listed the repository in merge_repos, `hermes conveyor merge run` runs `gh pr merge` for an approved pull request, which is the plugin's only network access and uses the gh login of the machine; doctor reads the config.yaml and plugins directory of every profile under the Hermes home; the skills tell a worker to run the card's VERIFY commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's AGENTS.md says so."
+description: "Run software work through the Hermes Kanban. A profile is a role (implement or review) and carries its role skills; the card carries the brief and the model. Ships three skills written for workers with no human in the session, a `hermes conveyor doctor` check for role profiles, a chain of reviewers on the same card, a review run on a different model, and a merge queue. Disclosure: in the Kanban worker sessions of a profile that sets review_chain, a pre_tool_call hook adds the chain's next reviewer to a kanban_request_review call that names none, refuses one that names the worker's own profile, keeps one chain file per card under <hermes home>/plugin-data/conveyor/chains/ (deleted when the card completes), and, when a reviewer that is not the last in the chain completes the card with review_outcome approved, runs the `hermes kanban request-changes` and `hermes kanban request-review` subprocesses to hand the card to the next reviewer and blocks that completion, posting a kanban_comment when a subprocess fails; in the worker sessions of a profile that sets review_model, the plugin runs the `hermes kanban show` and `hermes kanban set-model` subprocesses to change the card's model before kanban_request_review and kanban_request_changes commit, keeps one state file per card and one queue file per completed card under <hermes home>/plugin-data/conveyor/ (the state file is deleted when the card completes), and posts a kanban_comment on the card when a model change fails; when a human set merge_enabled and listed the repository in merge_repos, `hermes conveyor merge run` runs `gh pr merge` for an approved pull request, which is the plugin's only network access and uses the gh login of the machine; doctor reads the config.yaml and plugins directory of every profile under the Hermes home; the skills tell a worker to run the card's VERIFY commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's AGENTS.md says so."
 author: conveyor contributors
 license: MIT
 requires_hermes: ">=0.23.0"
@@ -13,10 +13,10 @@ provides_hooks:
   - post_tool_call
   - kanban_task_completed
 config_schema:
-  default_reviewer:
-    type: str
-    default: ""
-    description: "Profile that reviews a card when the worker's kanban_request_review call names no reviewer. Set it in each implementer profile. Empty turns the hook off for the profile."
+  review_chain:
+    type: list
+    default: []
+    description: "Ordered reviewer profiles for a card. The first reviews when the worker's kanban_request_review call names no reviewer, and each approval passes the card to the next. Set it in each implementer profile. Empty turns the hook off for the profile."
   review_model:
     type: str
     default: ""

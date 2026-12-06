@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 
-from . import doctor, merge, stage_model
+from . import chain, doctor, merge, stage_model
 from .reviewer import REVIEW_TOOL, route_review
 
 log = logging.getLogger("conveyor")
@@ -70,17 +70,44 @@ def register(ctx) -> None:
         if tool_name == stage_model.CHANGES_TOOL:
             remember(tool_name, stage(stage_model.before_tool_call, tool_name, args))
             return None
+        if tool_name == chain.COMPLETE_TOOL:
+            return chain.on_completion(
+                tool_name, args,
+                profile=ctx.profile_name,
+                session_source=ctx.session_source(),
+                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                directory=chain.chains_dir(),
+                runner=stage_model.run_subprocess,
+                comment=comment,
+            )
         if tool_name != REVIEW_TOOL:
             return None
+        review_chain = chain.read_setting(ctx.get_config)
         directive = route_review(
             tool_name, args,
-            default_reviewer=ctx.get_config("default_reviewer", default=""),
+            review_chain=review_chain,
             profile=ctx.profile_name,
             session_source=ctx.session_source(),
             own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
         )
         if directive and directive.get("action") == "block":
             return directive
+        try:
+            reviewer = chain.begin_review(
+                args,
+                review_chain=review_chain,
+                profile=ctx.profile_name,
+                session_source=ctx.session_source(),
+                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                directory=chain.chains_dir(),
+            )
+        except Exception as error:
+            log.warning("conveyor: review chain handoff failed: %s", type(error).__name__)
+            reviewer = ""
+        if reviewer and directive:
+            directive = {"action": "modify", "args": {"reviewer": reviewer}}
         final = dict(args) if isinstance(args, dict) else {}
         if directive and directive.get("action") == "modify":
             final.update(directive.get("args") or {})
@@ -99,14 +126,16 @@ def register(ctx) -> None:
             log.warning("conveyor: %s failed for board=%s card=%s run=%s: %s",
                         step, board, task_id, run_id, type(error).__name__)
 
+        name = (board.strip() if isinstance(board, str) else "") or os.environ.get("HERMES_KANBAN_BOARD", "")
+        task = task_id.strip() if isinstance(task_id, str) else ""
         try:
-            name = board.strip() if isinstance(board, str) else ""
-            stage_model.forget_card(
-                stage_model.state_dir(), name or os.environ.get("HERMES_KANBAN_BOARD", ""),
-                task_id.strip() if isinstance(task_id, str) else "",
-            )
+            stage_model.forget_card(stage_model.state_dir(), name, task)
         except Exception as error:
             warn("stage-model cleanup", error)
+        try:
+            chain.forget_card(chain.chains_dir(), name, task)
+        except Exception as error:
+            warn("review-chain cleanup", error)
         try:
             if merge.settings_from(ctx.get_config).enabled:
                 merge.enqueue(doctor.hermes_root(), board=board, task_id=task_id, run_id=run_id,

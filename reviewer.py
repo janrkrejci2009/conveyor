@@ -1,12 +1,13 @@
 """Route `kanban_request_review` away from the implementer's own profile.
 
 Hermes sends a review with no reviewer to the card's current assignee, which is
-the implementer. A profile opts in by setting `default_reviewer`.
+the implementer. A profile opts in by setting `review_chain`, whose first entry
+reviews first. `chain.py` decides which entry a later round goes to.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 REVIEW_TOOL = "kanban_request_review"
 WORKER_SESSION = "kanban"
@@ -20,10 +21,11 @@ def _same(left: str, right: str) -> bool:
     return left.lower() == right.lower()
 
 
-def route_review(tool_name: Any, args: Any, *, default_reviewer: Any, profile: Any, session_source: Any, own_task: Any = "") -> Optional[dict]:
+def route_review(tool_name: Any, args: Any, *, review_chain: Sequence[Any], profile: Any, session_source: Any, own_task: Any = "") -> Optional[dict]:
     """Return a pre_tool_call directive, or None to leave the call as it is."""
-    default, own = _text(default_reviewer), _text(profile)
-    if tool_name != REVIEW_TOOL or not default or session_source != WORKER_SESSION:
+    first = _text(review_chain[0]) if review_chain else ""
+    own = _text(profile)
+    if tool_name != REVIEW_TOOL or not first or session_source != WORKER_SESSION:
         return None
     target = _text(args.get("task_id")) if isinstance(args, dict) else ""
     mine = _text(own_task)
@@ -38,10 +40,10 @@ def route_review(tool_name: Any, args: Any, *, default_reviewer: Any, profile: A
                            "Call kanban_request_review again with no reviewer, or with the REVIEWER the brief names.",
             }
         return None
-    if own and _same(default, own):
+    if own and _same(first, own):
         return {
             "action": "block",
-            "message": "default_reviewer names this same profile, so Hermes would send the review back to the implementer. "
-                       "The operator must set plugins.entries.conveyor.settings.default_reviewer to a different profile.",
+            "message": "review_chain starts with this same profile, so Hermes would send the review back to the implementer. "
+                       "The operator must set plugins.entries.conveyor.settings.review_chain to start with a different profile.",
         }
-    return {"action": "modify", "args": {"reviewer": default}}
+    return {"action": "modify", "args": {"reviewer": first}}
