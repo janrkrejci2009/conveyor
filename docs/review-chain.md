@@ -1,6 +1,6 @@
 # Review a card with a chain of reviewers
 
-A chain sends one card through several reviewer profiles, one after the other, on the same card. The implementer's handoff pins the chain and the commit. Each approval but the last returns the card to the implementer, whose next run relays it to the next reviewer. A return from any reviewer goes back to the implementer. The card is done when the last reviewer approves, and that completion carries the proof that every reviewer approved the same commit in order. No model decides who reviews next.
+A chain sends one card through several reviewer profiles, one after the other, on the same card. The implementer's handoff pins the chain and the commit, in the handoff run that Hermes stores. Each approval but the last returns the card to the implementer, whose next run relays it to the next reviewer. A return from any reviewer goes back to the implementer. The card is done when the last reviewer approves, and that completion carries the proof that every reviewer approved the same commit in order. No model decides who reviews next.
 
 ## Set it up
 
@@ -16,41 +16,63 @@ A chain sends one card through several reviewer profiles, one after the other, o
 
 When the implementer profile sets no `review_chain`, a `kanban_request_review` call that names a reviewer is a chain of that one reviewer. When the profile sets a chain, a call that names a reviewer other than the next one is refused with a message that names the next one.
 
+A profile whose role is `review` never calls `kanban_request_review`: conveyor refuses the call and tells the reviewer to approve with `kanban_complete` or return the card with `kanban_request_changes`. conveyor reads the role from the profile's `skills.auto_load`, the way `hermes conveyor doctor` does.
+
 ## What you see on the card
 
 For `review_chain: [qa, sec]`, the card shows this sequence.
 
-1. The implementer calls `kanban_request_review` with `metadata.head_sha`. conveyor sends it to `qa`. The card is in `review`, and a `review_requested` event names `qa`.
-2. `qa` approves with `kanban_complete`, `review_outcome: "approved"`, and `approved_head_sha` equal to the handed-off `head_sha`. conveyor stops that call and runs the native `kanban_request_changes` in the `qa` run, with the reason `conveyor: approved by qa at <sha>; the implementer hands the card to sec`. The card goes back to the implementer, and the `qa` run ends. The card is not done.
+1. The implementer calls `kanban_request_review` with `metadata.head_sha`. conveyor sends it to `qa` and adds `conveyor_required: {"chain": ["qa", "sec"], "head_sha": "<sha>"}` to the call's metadata, so Hermes stores it in the implementer's run. The card is in `review`, and a `review_requested` event names `qa`.
+2. `qa` approves with `kanban_complete`, `review_outcome: "approved"`, and `approved_head_sha` equal to the handed-off `head_sha`. conveyor stops that call, records the approval, and then runs the native `kanban_request_changes` in the `qa` run, with the reason `conveyor: approved by qa at <sha>; the implementer hands the card to sec`. The card goes back to the implementer, and the `qa` run ends. The card is not done.
 3. The dispatcher starts an implementer run. The `implement` skill tells it that a latest return reason starting with `conveyor: approved by` is a relay: it changes nothing and calls `kanban_request_review` with the same `head_sha`. conveyor sends that call to `sec`.
 4. `sec` reviews the same card. If `sec` approves the same commit, the completion goes through, conveyor adds `conveyor_chain` to its metadata, and the card is done. If `sec` returns the card, it goes back to the implementer, as with any reviewer.
 
 Each approval but the last costs one extra implementer run, the relay. It has one `kanban_show`, one `kanban_request_review`, and no edit. A chain of two reviewers takes one relay, a chain of three takes two.
 
-The relay goes through the implementer, and not from one reviewer straight to the next, because Hermes records the profile that calls `kanban_request_review` as the card's implementer. A reviewer that called it would become the implementer, and a later return would go to that reviewer.
+The relay goes through the implementer, and not from one reviewer straight to the next, because Hermes records the profile that calls `kanban_request_review` as the card's implementer. A reviewer that called it would become the implementer, could name a shorter chain, and a later return would go to that reviewer. That is why conveyor refuses the call from a review profile.
 
 ## What decides the next reviewer
 
-conveyor keeps one file per card in `<hermes home>/plugin-data/conveyor/chains/`. It holds the implementer, the chain, the pinned `head_sha`, and the reviewers that approved that commit so far, in order. The file is deleted when the card completes.
+Two records pin the chain.
 
-- A `kanban_request_review` by the implementer must carry `metadata.head_sha`; without it, the call is refused with a message that asks for it. When the file has the same chain and the same `head_sha`, the approvals stay, and the call goes to the next reviewer after them. Any other commit or chain starts again at the first reviewer with no approvals. conveyor fills the call's `reviewer` before the call runs, and writes the file only after Hermes accepted the call, so a rejected call changes nothing.
+- The required chain: `conveyor_required` in the metadata of the implementer's handoff run. Hermes stores it with the run, and a reviewer cannot rewrite an earlier run. The chain in play is the one in the newest `review_requested` run whose profile has the `implement` role and whose metadata has `conveyor_required`. A run of a review profile never counts. conveyor writes the key itself: a call that already carries it gets conveyor's value, and a call with no chain in play that carries it is refused.
+- The approvals so far: one file per card in `<hermes home>/plugin-data/conveyor/chains/`, with the implementer, the chain, the pinned `head_sha`, and the reviewers that approved that commit, in order. The file is deleted when the card completes.
+
+The rules:
+
+- A `kanban_request_review` by the implementer must carry `metadata.head_sha`; without it, the call is refused with a message that asks for it. When the file has the same chain and the same `head_sha`, the approvals stay, and the call goes to the next reviewer after them. Any other commit or chain starts again at the first reviewer with no approvals. conveyor fills the call's `reviewer` and `conveyor_required` before the call runs, and writes the file only after Hermes accepted the call, so a rejected call changes nothing.
 - A return by a reviewer changes nothing in the file. The next handoff decides.
-- A `kanban_complete` by a profile in the chain, on the worker's own card, acts as follows. A profile that is not the next reviewer is refused, and the message names the next one. For the next reviewer, conveyor first checks that the run is still the card's active run. If it is not, conveyor does nothing and Hermes rejects the stale call. Then the call must carry `review_outcome: "approved"` and an `approved_head_sha` equal to the pinned commit; otherwise it is refused with a message that says what is missing or which commit to review. A reviewer that wants to return the card calls `kanban_request_changes` instead.
-- An approval that is not the last records itself only after the native `kanban_request_changes` succeeded. If that call fails, nothing is recorded, and the reviewer is told to call `kanban_complete` again.
-- The last approval adds `conveyor_chain: {"chain": [...], "head_sha": "...", "approvals": [...]}` to the completion metadata, with every reviewer of the chain in `approvals`. The merge queue merges only a card whose completion carries that proof in full; see [merge.md](merge.md).
+- A `kanban_complete` by a worker on its own card first runs `hermes kanban show --json`. If the card cannot be read, the call is refused with a message to call it again. If the run is no longer the card's active run, conveyor does nothing and Hermes rejects the stale call. If no handoff carries `conveyor_required`, the call goes through unchanged.
+- Otherwise the required chain decides. A profile outside it is refused. When the file is missing, unreadable, or holds another chain or another `head_sha`, the call is refused, and the reviewer is told to return the card with `kanban_request_changes` and the reason `conveyor: the chain record is missing; the implementer hands the card over again`. The implementer's next handoff writes the file again.
+- For the next reviewer, the call must carry `review_outcome: "approved"` and an `approved_head_sha` equal to the pinned commit; otherwise it is refused with a message that says what is missing or which commit to review. A reviewer that wants to return the card calls `kanban_request_changes` instead.
+- An approval that is not the last is written to the file first, and the native `kanban_request_changes` runs after. If the write fails, nothing runs, and the reviewer is told to call `kanban_complete` again. If the return fails, the approval stays, and the reviewer is told to call `kanban_complete` again. On that retry, the reviewer whose approval is the last one recorded for the pinned commit, in a run that is still active, gets the return run again, not a message that another reviewer is next.
+- A reviewer of the chain that is neither the next one nor the last approver is refused, and told to return the card so the implementer hands it over again.
+- The last approval adds `conveyor_chain: {"chain": [...], "head_sha": "...", "approvals": [...]}` to the completion metadata, with every reviewer of the chain in `approvals`. The merge queue compares that proof with `conveyor_required` of the implementer's handoff, and takes the pull request and the head from that handoff, never from the completion; see [merge.md](merge.md).
 
 ## What the relay guarantees
 
-- A card is done through conveyor only when every reviewer of the pinned chain approved the pinned commit, in chain order. A new commit at any handoff clears the approvals.
+- A card is done through conveyor only when every reviewer of the chain the implementer pinned approved the pinned commit, in chain order. A new commit at any handoff clears the approvals.
+- No reviewer can replace the chain: a reviewer cannot request review, and the required chain comes from a run that only an implement profile wrote.
 - A return from any reviewer reaches the original implementer, because only the implementer ever calls `kanban_request_review`.
-- No chain or model side effect comes from a stale run. The reviewer's hook checks that its run is the card's active run before it calls `kanban_request_changes` or records an approval, and the model step makes the same check before every `set-model` (see [review-model.md](review-model.md)). The implementer's file write happens after Hermes accepted the handoff, and Hermes rejects a stale run's handoff.
-- A failed hand-back records nothing, so retrying the same approval is safe. A recorded approval with a failed write only costs a second review by the same reviewer.
+- The implementer's relay run reads an approval that is already recorded, because the approval is written before the card goes back.
+- A completion fails closed: a missing or mismatched chain file, or a completing profile outside the required chain, stops the completion. The merge queue repeats the check against the handoff run, so a completion that passed without conveyor is still not merged.
 
-The active-run check runs `hermes kanban --board <board> show <task> --json`. That output has no `current_run_id`, so conveyor treats the worker's run (from `HERMES_KANBAN_RUN_ID`) as active when the `runs` list has that id with no `ended_at`. Hermes keeps exactly the active run open. If the card cannot be read, the completion is refused with a message to call it again.
+The active-run check runs `hermes kanban --board <board> show <task> --json`. That output has no `current_run_id`, so conveyor treats the worker's run (from `HERMES_KANBAN_RUN_ID`) as active when the `runs` list has that id with no `ended_at`. Hermes keeps exactly the active run open.
+
+## Live runs
+
+Two cards ran a chain of two reviewers through this relay on live Hermes workers. On both, the implementer handed over a commit, the first reviewer approved it and conveyor returned the card with the `conveyor: approved by` reason, the implementer's next run changed nothing and handed the same commit over again, and the second reviewer approved that commit. The final completion carried the full proof, and the merge queue merged the pull request and posted the `MERGE:` comment. On one of the two cards, the second reviewer first returned the card with a finding, the implementer answered it at the same commit and handed it over again, and the second reviewer then approved the same commit; the first reviewer's approval stayed.
+
+Those runs predate `conveyor_required` and the reviewer refusal. They followed the intended path only. They did not exercise a missing or unreadable chain file, a failed or late chain-file write, a failed return, a retry after a failed return, a completion by a profile outside the chain, a reviewer that requests review, a stale run, or a refused merge.
 
 ## Limits
 
-- The chain has not run on a live card yet. The tests drive the plugin's callbacks with a fake command runner and a fake `dispatch_tool`.
+- The tests drive the plugin's callbacks with a fake command runner and a fake `dispatch_tool`. The live runs above did not cover the current version.
+- A card handed over before `conveyor_required` existed has no required chain, so its completion passes through without a proof and the merge queue rejects it with `no-handoff`. Hand such a card over again.
+- The active-run check and the model change are separate operations. Hermes has no write that applies only while a given run is active, so a run can pass `show`, lose its claim to a successor, and still run `set-model` on the card. See [upstream.md](upstream.md), item 14.
+- A delayed `post_tool_call` of the implementer's handoff can write the chain file after a successor run already finished and the file was deleted. The leftover file is not deleted. If the card is handed over again, that handoff replaces or keeps it by the same rules, and a completion checks it against the required chain.
 - `kanban_request_changes` runs through `ctx.dispatch_tool`, which runs no `pre_tool_call` or `post_tool_call` hook. So the switch back to the implementer's model does not run for a relay: the relay run uses the review model when `review_model` is set, and the implementer profile's own model when it is empty. The relay changes no code, so the model matters little there.
 - conveyor refuses a reviewer's completion that is not an approval of the pinned commit. If the reviewer keeps calling `kanban_complete` after a refusal, conveyor keeps refusing. The review skill tells it to repeat the call once with the same metadata when the message says so, and to follow the message otherwise.
-- `conveyor_chain` is completion metadata. conveyor adds it, but a profile that does not load conveyor could write one by hand. The merge queue therefore also checks that the completing profile has the review role and ran as a dispatched worker.
+- A refused call is a tool error to Hermes, not a stop. The messages that say the run is over are sent only after the native return succeeded.
+- `conveyor_chain` is completion metadata. conveyor adds it, but a profile that does not load conveyor could write one by hand. The merge queue therefore also checks that the completing profile has the review role and ran as a dispatched worker, and that the proof matches the implementer's `conveyor_required`.
+- The role check reads each profile's `config.yaml`. A review profile whose config cannot be read is not refused at `kanban_request_review`; its handoff run does not count as the required chain, because its profile does not have the `implement` role.

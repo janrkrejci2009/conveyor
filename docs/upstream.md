@@ -60,7 +60,7 @@ Gap: The skills of an existing card cannot be changed. Skills are fixed when the
 Gap: When a review run hands the card to another reviewer, the first reviewer is recorded as the implementer. A later `kanban_request_changes` returns the card to the first reviewer, not to the original implementer.
 
 - Evidence: `request_review` takes the implementer from the profile of the current run (`hermes_cli/kanban_db.py:3289-3296`). Setting `reviewer` assigns the card to that reviewer (`:3299`). `request_changes` (`:3397`) reads the implementer from the latest `review_requested` event. The reviewer run is the current run when it hands off, so its profile is recorded.
-- Conveyor workaround: `reviewer.py` blocks a reviewer name that equals the worker's own profile. `chain.py` returns the card to the implementer between reviewers, so the implementer is the only profile that calls `kanban_request_review` (see `docs/review-chain.md`).
+- Conveyor workaround: `reviewer.py` blocks a reviewer name that equals the worker's own profile. `chain.py` returns the card to the implementer between reviewers, refuses `kanban_request_review` from a profile with the review role, and pins the required chain in the implementer's handoff run, so the implementer is the only profile that calls `kanban_request_review` (see `docs/review-chain.md`).
 - Smallest upstream change: when the current run was opened by `claim_review_task` (`source_status` is `review`), keep the implementer from the latest `review_requested` event, and record the reviewer run's profile only as the reviewer.
 - Related open items: #159432, #156724.
 
@@ -125,9 +125,17 @@ Gap: Every review run loads the bundled skill `sdlc-review` in addition to the c
 - Conveyor workaround: none. conveyor's review role is `conveyor:review` in `skills.auto_load`, and `sdlc-review` is loaded alongside it without a conveyor reference.
 - Smallest upstream change: a `kanban.review_skills` list, defaulting to `["sdlc-review"]`, read by both sites.
 
+### 14. No model change is conditional on the active run
+
+Gap: `hermes kanban set-model` changes a card's override by task id alone. A plugin that must change the model only while its own run is the card's active run has to read the run first and write second, and a successor run can start between the two.
+
+- Evidence: `set_model_override` (`hermes_cli/kanban_db.py:1446`) passes `UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?` to `_set_task_override`, with no `current_run_id` condition. `_cmd_set_model` (`hermes_cli/kanban.py:581`) takes no run id. By contrast, `request_review` adds `AND current_run_id = ?` when it gets `expected_run_id`.
+- Conveyor workaround: `stage_model.py` runs `hermes kanban show --json` and checks that the worker's run is open before each `set-model`. The window between the two calls stays open (see `docs/review-chain.md`, Limits).
+- Smallest upstream change: an `expected_run_id` parameter on `set_model_override`, applied as `AND current_run_id = ?` in the same `UPDATE`, and a `--run-id` option on `hermes kanban set-model` that passes it and exits nonzero when no row changed.
+
 ## Not confirmed
 
-None. All thirteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
+None. All fourteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
 
 ## Open upstream items
 
