@@ -32,6 +32,7 @@ LOCK_NAME = ".lock"
 HEAD_CHANGED = "head branch was modified"
 LEAK_EXIT_CODE = 2
 VIEW_FIELDS = "state,mergeCommit,headRefName,baseRefName,isCrossRepository"
+CHAIN_PROOF = "conveyor_chain"
 
 # Entry files store only these fixed texts, never the command's stderr.
 REASONS = {
@@ -270,6 +271,21 @@ def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
     return {"claimed", "worker_bound"} <= kinds
 
 
+def _chain_complete(proof: Any, profile: str, approved: str) -> bool:
+    """The review chain's proof in the completion metadata: every reviewer approved `approved`, in order.
+
+    The proof is completion metadata, which a model can write, so `decide` still checks the
+    completing profile's role and worker evidence on its own.
+    """
+    if not isinstance(proof, dict):
+        return False
+    chain, approvals = proof.get("chain"), proof.get("approvals")
+    if not isinstance(chain, list) or not chain or not all(_text(name) for name in chain):
+        return False
+    return (approvals == chain and _text(proof.get("head_sha")).lower() == approved.lower()
+            and _text(chain[-1]).lower() == profile.lower())
+
+
 def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], Sequence[doctor.Role]], *,
            task_id: str = "", run_id: Any = None) -> Decision:
     """Pure decision. `reviewer_roles(profile)` returns the roles a profile loads.
@@ -323,6 +339,9 @@ def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], 
         return reject("head-sha-malformed", "head_sha is not a 40-character hex string")
     if head.lower() != approved.lower():
         return reject("sha-mismatch", f"approved_head_sha {approved} differs from the handed-off head_sha {head}")
+    if not _chain_complete(last.metadata.get(CHAIN_PROOF), last.profile, approved):
+        return reject("chain-incomplete", "conveyor_chain does not show every reviewer of the chain approving "
+                                          "the approved head in order, the last one being the completing profile")
     found = _PR_URL.match(url)
     if not found:
         return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")

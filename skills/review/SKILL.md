@@ -59,6 +59,6 @@ Take the first case that applies. Make one terminal call.
 1. **A human decision or an outside prerequisite is missing.** Call `kanban_block`.
 2. **A blocking finding remains, and three earlier rounds already returned this card.** Call `kanban_block` with the open findings and your recommendation. A fourth return means that the brief or the approach needs a human.
 3. **A blocking finding remains.** Post the findings with `kanban_comment`, with the commands you ran and their exit codes. Then call `kanban_request_changes`.
-4. **No blocking finding.** Call `kanban_complete`. Put `review_outcome: "approved"`, `approved_head_sha`, `verify`, and `not_verified` in `metadata`. `approved_head_sha` is the handoff's `head_sha`, which you checked in step 1. If the answer says conveyor handed the card to the next reviewer, your review is done: call no other Kanban tool and stop.
+4. **No blocking finding.** Call `kanban_complete`. Put `review_outcome: "approved"`, `approved_head_sha`, `verify`, and `not_verified` in `metadata`. `approved_head_sha` is the handoff's `head_sha`, which you checked in step 1. If the answer says conveyor recorded your approval and returned the card to the implementer, your review is done: call no other Kanban tool and stop. If it names another commit or a missing field, follow it. If it says to call `kanban_complete` again, do that once more with the same metadata.
 
 In round 2 and later, confirm that each earlier blocking finding is resolved, and review the code the correction changed.

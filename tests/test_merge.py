@@ -33,12 +33,17 @@ def worker_events(run_id):
 
 
 def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="rev", extra_runs=(),
-              task="t_1", status="done", review_run=REVIEW_RUN, evidence=True):
+              task="t_1", status="done", review_run=REVIEW_RUN, evidence=True, proof="default"):
+    if proof == "default":
+        proof = {"chain": [reviewer], "head_sha": approved, "approvals": [reviewer]}
+    approval = {"review_outcome": outcome, "approved_head_sha": approved}
+    if proof is not None:
+        approval["conveyor_chain"] = proof
     runs = [
         {"id": 7, "profile": "impl", "status": "review", "outcome": "review_requested", "worker_pid": None,
          "metadata": {"pr": pr, "head_sha": head} if pr else {}},
         {"id": review_run, "profile": reviewer, "status": "done", "outcome": "completed", "worker_pid": None,
-         "metadata": {"review_outcome": outcome, "approved_head_sha": approved}},
+         "metadata": approval},
         *extra_runs,
     ]
     events = worker_events(review_run) if evidence else [{"kind": "completed", "run_id": review_run}]
@@ -187,6 +192,39 @@ def test_reject_moves_file_to_failed_with_code_and_reason_and_runs_no_gh(world, 
     assert (failed["code"], failed["reason"]) == (code, reason)
 
 
+CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain approving the approved head in order, "
+                    "the last one being the completing profile")
+
+
+@pytest.mark.parametrize(
+    "proof",
+    [
+        None,
+        "qa,rev",
+        {"chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["rev"]},
+        {"chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["rev", "qa"]},
+        {"chain": ["qa", "rev"], "head_sha": OTHER_SHA, "approvals": ["qa", "rev"]},
+        {"chain": ["rev", "qa"], "head_sha": SHA, "approvals": ["rev", "qa"]},
+        {"chain": [], "head_sha": SHA, "approvals": []},
+    ],
+    ids=["missing", "not-a-mapping", "partial", "out-of-order", "head-mismatch", "last-is-not-the-completer", "empty"],
+)
+def test_completion_without_the_full_ordered_chain_proof_is_rejected(world, proof):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(proof=proof))
+    assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", CHAIN_INCOMPLETE)
+    assert saved(world.root, "failed")["code"] == "chain-incomplete"
+    assert runner.calls == [SHOW]
+
+
+def test_a_two_reviewer_chain_proof_at_the_handed_off_head_merges(world):
+    world.add("qa", auto_load=REVIEW)
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(proof={"chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["qa", "rev"]}))
+    assert (outcome.decision, outcome.action) == ("merge", "merged")
+    assert GH_MERGE in runner.calls
+
+
 def test_pr_with_no_head_sha_anywhere_is_rejected_as_no_handoff(world):
     queue(world.root)
     card = json.loads(card_json())
@@ -211,7 +249,8 @@ def test_pr_and_head_sha_come_from_one_run_the_newest_with_both(world):
         {"id": 6, "profile": "impl", "outcome": "review_requested",
          "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA}},
         {"id": REVIEW_RUN, "profile": "rev", "outcome": "completed",
-         "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA}},
+         "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA,
+                      "conveyor_chain": {"chain": ["rev"], "head_sha": OTHER_SHA, "approvals": ["rev"]}}},
     ]})
     _, runner = run(world, card)
     assert ["gh", "pr", "merge", "https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA] in runner.calls

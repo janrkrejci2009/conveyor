@@ -77,9 +77,10 @@ def register(ctx) -> None:
                 session_source=ctx.session_source(),
                 own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=chain.chains_dir(),
                 runner=stage_model.run_subprocess,
-                comment=comment,
+                dispatch=ctx.dispatch_tool,
             )
         if tool_name != REVIEW_TOOL:
             return None
@@ -94,27 +95,34 @@ def register(ctx) -> None:
         if directive and directive.get("action") == "block":
             return directive
         try:
-            reviewer = chain.begin_review(
-                args,
-                review_chain=review_chain,
-                profile=ctx.profile_name,
-                session_source=ctx.session_source(),
-                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
-                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
-                directory=chain.chains_dir(),
-            )
+            handoff = chain.on_handoff(args, review_chain=review_chain, **chain_scope())
         except Exception as error:
             log.warning("conveyor: review chain handoff failed: %s", type(error).__name__)
-            reviewer = ""
-        if reviewer and directive:
-            directive = {"action": "modify", "args": {"reviewer": reviewer}}
+            handoff = None
+        if handoff and handoff.get("action") == "block":
+            return handoff
+        directive = handoff or directive
         final = dict(args) if isinstance(args, dict) else {}
         if directive and directive.get("action") == "modify":
             final.update(directive.get("args") or {})
         remember(tool_name, stage(stage_model.before_tool_call, tool_name, final))
         return directive
 
+    def chain_scope() -> dict:
+        return {
+            "profile": ctx.profile_name,
+            "session_source": ctx.session_source(),
+            "own_task": os.environ.get("HERMES_KANBAN_TASK", ""),
+            "board": os.environ.get("HERMES_KANBAN_BOARD", ""),
+            "directory": chain.chains_dir(),
+        }
+
     def on_post_tool_call(tool_name=None, args=None, result=None, **kwargs):
+        if tool_name == REVIEW_TOOL:
+            try:
+                chain.after_handoff(args, result, review_chain=chain.read_setting(ctx.get_config), **chain_scope())
+            except Exception as error:
+                log.warning("conveyor: review chain handoff failed: %s", type(error).__name__)
         if tool_name in (REVIEW_TOOL, stage_model.CHANGES_TOOL) and \
                 (os.environ.get("HERMES_KANBAN_TASK", ""), tool_name) in changed:
             changed.discard((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))

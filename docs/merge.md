@@ -31,7 +31,7 @@ plugins:
 | `merge_secret_scan` | Scan the pull request patch with `gitleaks` before merging. Anything other than a clear true or false keeps the default. | `true` |
 | `merge_delete_branch` | Delete the head branch on GitHub after a verified merge. Anything other than a clear true or false keeps the default. | `true` |
 
-The card must follow the conveyor handoff: the implementer's review request carries `metadata.pr` and `metadata.head_sha`, and the reviewer's completion carries `metadata.review_outcome: approved` and `metadata.approved_head_sha`.
+The card must follow the conveyor handoff: the implementer's review request carries `metadata.pr` and `metadata.head_sha`, and the reviewer's completion carries `metadata.review_outcome: approved` and `metadata.approved_head_sha`. The card must also go through a review chain (see [review-chain.md](review-chain.md)): the last reviewer's completion carries `metadata.conveyor_chain`, which conveyor adds. A card whose implementer profile sets no `review_chain` and whose handoff names no `reviewer` has no chain, and the queue rejects it.
 
 ## Run it by hand
 
@@ -92,6 +92,7 @@ The runner merges only when every check passes. Each failed check rejects the en
 - A real review run: the last completed run has both a `claimed` and a `worker_bound` event under its run id. A dispatched worker leaves both. A completion made with `hermes kanban complete` on a card nobody claimed gets a synthesized run with neither, so it is rejected.
 - Reviewer: the profile of that run has review as its one role, `review_outcome` is `approved`, and `approved_head_sha` is 40 hex characters.
 - One handoff: the pull request URL and `head_sha` come from the same run, the newest run whose metadata has both `pr` and `head_sha`. `approved_head_sha` equals that `head_sha`. No later run may carry a different `pr`, and the handoff must come before the approval.
+- The full chain: the last completed run's `metadata.conveyor_chain` has a non-empty `chain`, `approvals` equal to `chain` in the same order, a `head_sha` equal to `approved_head_sha`, and a last entry equal to the profile that completed the card. Anything else, including no `conveyor_chain` at all, is `chain-incomplete`. The reviewer role check above stays, because `conveyor_chain` is completion metadata that a model can also write: conveyor adds it, but a profile without conveyor could write one by hand.
 - The URL is `https://github.com/<owner>/<repo>/pull/<number>` and the repository is in `merge_repos`.
 
 ## What each outcome means
@@ -123,7 +124,7 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
 | `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
 | `unreadable-entry` | The queue file is not valid. Rejected. |
-| `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `no-handoff`, `pr-changed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
+| `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `no-handoff`, `pr-changed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `chain-incomplete`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
 
 ## Limits
 
