@@ -12,11 +12,12 @@ import os
 import re
 import subprocess
 import tempfile
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
 from . import doctor
 
@@ -29,6 +30,8 @@ PENDING, DONE, FAILED = "pending", "done", "failed"
 STATES = (PENDING, DONE, FAILED)
 LOCK_NAME = ".lock"
 HEAD_CHANGED = "head branch was modified"
+LEAK_EXIT_CODE = 2
+VIEW_FIELDS = "state,mergeCommit,headRefName,baseRefName,isCrossRepository"
 
 # Entry files store only these fixed texts, never the command's stderr.
 REASONS = {
@@ -38,6 +41,8 @@ REASONS = {
     "not-merged": "not merged directly",
     "show-failed": "hermes kanban show failed",
     "head-changed": "the pull request head changed after approval",
+    "secret-found": "the secret scan found a secret in the pull request diff",
+    "scan-failed": "the secret scan could not run",
     "unreadable-entry": "unreadable queue file",
 }
 
@@ -53,6 +58,8 @@ class MergeSettings:
     repos: tuple[str, ...] = ()
     method: str = DEFAULT_METHOD
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    secret_scan: bool = True
+    delete_branch: bool = True
 
 
 @dataclass(frozen=True)
@@ -124,7 +131,23 @@ class Outcome:
         return self.action in ("rejected", "failed")
 
 
-Runner = Callable[[Sequence[str]], CommandResult]
+class Runner(Protocol):
+    """Runs one command. `stdin` is passed only to the secret scanner."""
+
+    def __call__(self, argv: Sequence[str], stdin: Optional[str] = None) -> CommandResult: ...
+
+
+@dataclass(frozen=True)
+class View:
+    """What `gh pr view` said after the merge call. `status` is `merged`, `not-merged`, or `view-failed`."""
+    status: str
+    commit: str = ""
+    stderr: str = ""
+    head: str = ""
+    base: str = ""
+    same_repo: bool = False
+
+
 Clock = Callable[[], datetime]
 
 
@@ -132,9 +155,9 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def run_command(argv: Sequence[str]) -> CommandResult:
+def run_command(argv: Sequence[str], stdin: Optional[str] = None) -> CommandResult:
     try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False)
+        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False, input=stdin)
     except FileNotFoundError:
         return CommandResult(127, "", f"command not found: {argv[0]}")
     except subprocess.TimeoutExpired:
@@ -144,6 +167,17 @@ def run_command(argv: Sequence[str]) -> CommandResult:
 
 def _bool(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() in ("true", "yes", "on", "1"))
+
+
+def _flag(value: Any, default: bool) -> bool:
+    """A true or false setting where anything unreadable keeps the safe default."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "yes", "on", "1"):
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("false", "no", "off", "0"):
+        return False
+    return default
 
 
 def settings_from(get: Callable[..., Any]) -> MergeSettings:
@@ -163,6 +197,8 @@ def settings_from(get: Callable[..., Any]) -> MergeSettings:
         repos=tuple(item.strip() for item in repos if isinstance(item, str) and item.strip()),
         method=method if method in METHODS else DEFAULT_METHOD,
         max_attempts=attempts,
+        secret_scan=_flag(get("merge_secret_scan", default=True), True),
+        delete_branch=_flag(get("merge_delete_branch", default=True), True),
     )
 
 
@@ -428,23 +464,57 @@ class _ShowFailed(Exception):
         self.stderr = stderr
 
 
-def _view(runner: Runner, url: str) -> tuple[str, str, str]:
-    """Run `gh pr view` after a merge call. Returns (status, merge commit sha or "", stderr) where
-    status is `merged`, `not-merged`, or `view-failed`."""
-    result = runner(["gh", "pr", "view", url, "--json", "state,mergeCommit"])
+def _view(runner: Runner, url: str) -> View:
+    result = runner(["gh", "pr", "view", url, "--json", VIEW_FIELDS])
     if result.returncode != 0:
-        return "view-failed", "", result.stderr
+        return View("view-failed", stderr=result.stderr)
     try:
         data = json.loads(result.stdout)
     except ValueError:
-        return "view-failed", "", ""
+        return View("view-failed")
     if not isinstance(data, dict):
-        return "view-failed", "", ""
+        return View("view-failed")
     if data.get("state") != "MERGED":
-        return "not-merged", "", ""
+        return View("not-merged")
     commit = data.get("mergeCommit")
     oid = _text(commit.get("oid")) if isinstance(commit, dict) else ""
-    return "merged", oid if _SHA.match(oid) else "", ""
+    return View("merged", oid if _SHA.match(oid) else "", head=_text(data.get("headRefName")),
+                base=_text(data.get("baseRefName")), same_repo=data.get("isCrossRepository") is False)
+
+
+def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
+    """Scan the pull request patch with gitleaks. Returns (`clean`, `leak`, or `scan-failed`, exit code, text for
+    the terminal). The patch stays in memory; gitleaks `--exit-code 2` tells a leak from its own errors, which exit 1."""
+    diff = runner(["gh", "pr", "diff", url, "--patch"])
+    if diff.returncode != 0:
+        return "scan-failed", diff.returncode, diff.stderr
+    scan = runner(["gitleaks", "stdin", "--no-banner", "--redact", "--exit-code", str(LEAK_EXIT_CODE)], stdin=diff.stdout)
+    text = scan.stdout + scan.stderr
+    if scan.returncode == 0:
+        return "clean", None, ""
+    if scan.returncode == LEAK_EXIT_CODE:
+        return "leak", scan.returncode, text
+    return "scan-failed", scan.returncode, text
+
+
+def _delete_branch(runner: Runner, url: str, view: View) -> bool:
+    """Delete the head branch of a merged same-repository pull request. Never raises, never changes the outcome."""
+    found = _PR_URL.match(url)
+    segments = view.head.split("/")
+    if not found or not view.head or not view.same_repo or view.head == view.base:
+        return False
+    if any(part in ("", ".", "..") for part in segments):
+        return False
+    ref = urllib.parse.quote(view.head, safe="/")
+    result = runner(["gh", "api", "-X", "DELETE", f"repos/{found.group(1)}/{found.group(2)}/git/refs/heads/{ref}"])
+    return result.returncode == 0
+
+
+def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
+    if not (view.commit and view.head and view.base):
+        return False
+    text = f"MERGE: {view.commit} ({view.head} -> {view.base}) {url}"
+    return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
 
 
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
@@ -500,21 +570,29 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     if dry_run:
         return Outcome(entry.board, entry.task_id, "merge", "dry-run",
                        " ".join(gh_command(decision, settings.method)), entry.attempts)
+    if settings.secret_scan:
+        verdict, scan_code, scan_text = _scan(runner, decision.url)
+        if verdict == "leak":
+            return fail_now("secret-found", REASONS["secret-found"], "reject", scan_text)
+        if verdict == "scan-failed":
+            return retry("scan-failed", scan_code, scan_text)
     result = runner(gh_command(decision, settings.method))
     if result.returncode != 0:
         if HEAD_CHANGED in result.stderr.lower():
             return fail_now("head-changed", REASONS["head-changed"], "reject", result.stderr)
         return retry("gh-timeout" if result.returncode == 124 else "gh-failed", result.returncode, result.stderr)
-    view_state, commit, view_stderr = _view(runner, decision.url)
-    if view_state == "view-failed":
-        return fail_now("view-failed", REASONS["view-failed"], "merge", view_stderr)
-    if view_state == "not-merged":
+    view = _view(runner, decision.url)
+    if view.status == "view-failed":
+        return fail_now("view-failed", REASONS["view-failed"], "merge", view.stderr)
+    if view.status == "not-merged":
         # The PR may sit on auto-merge or in a merge queue: take it off so a later push cannot merge it.
         runner(["gh", "pr", "merge", decision.url, "--disable-auto"])
         return fail_now("not-merged", REASONS["not-merged"], "merge")
     done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
-    if commit:
-        done["merge_commit"] = commit
+    if view.commit:
+        done["merge_commit"] = view.commit
+    done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
+    done["commented"] = _comment(runner, entry, decision.url, view)
     finish(entry, DONE, done)
     return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
@@ -540,7 +618,7 @@ def render_run(outcomes: Sequence[Outcome], as_json: bool) -> str:
             for o in outcomes
         ], indent=2)
     if not outcomes:
-        return "Nothing is pending."
+        return ""
     lines = []
     for o in outcomes:
         lines.append(f"{o.action:8} {o.board}/{o.task_id} {o.decision}: {o.detail}")
@@ -603,7 +681,9 @@ def handle(args, settings: MergeSettings, *, root: Optional[Path] = None, runner
         except Busy:
             print("Another merge run is in progress. Nothing was read or changed.")
             return 0
-        print(render_run(outcomes, bool(args.json)))
+        text = render_run(outcomes, bool(args.json))
+        if text:
+            print(text)
         return 1 if any(o.bad for o in outcomes) else 0
     print("Usage: hermes conveyor merge {run [--dry-run] [--json] | status [--json]}")
     return 2
