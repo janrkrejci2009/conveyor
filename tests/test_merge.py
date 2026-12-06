@@ -16,8 +16,10 @@ REVIEW = ["conveyor:worker-contract", "conveyor:review"]
 IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 SETTINGS = merge.MergeSettings(enabled=True, repos=("acme/shop",))
-MERGED = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}})
+MERGED = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "feature/x",
+                     "baseRefName": "main", "isCrossRepository": False})
 REVIEW_RUN = 9
+PATCH = "diff --git a/f b/f\n+hello\n"
 
 
 def clock():
@@ -44,14 +46,26 @@ def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="r
 
 
 class FakeRunner:
-    def __init__(self, show, gh=(0, ""), view=(0, MERGED), disable=(0, ""), show_code=0, show_err="", on_call=None):
+    def __init__(self, show, gh=(0, ""), view=(0, MERGED), disable=(0, ""), show_code=0, show_err="", on_call=None,
+                 diff=(0, PATCH, ""), leaks=(0, "", ""), api=(0, ""), comment=(0, "")):
         self.show, self.gh, self.view, self.disable = show, gh, view, disable
         self.show_code, self.show_err, self.on_call, self.calls = show_code, show_err, on_call, []
+        self.diff, self.leaks, self.api, self.comment, self.stdin = diff, leaks, api, comment, []
 
-    def __call__(self, argv):
+    def __call__(self, argv, stdin=None):
         self.calls.append(list(argv))
+        if stdin is not None:
+            self.stdin.append(stdin)
         if self.on_call:
             self.on_call(list(argv))
+        if argv[0] == "gitleaks":
+            return merge.CommandResult(self.leaks[0], self.leaks[1], self.leaks[2])
+        if argv[0] == "gh" and argv[2] == "diff":
+            return merge.CommandResult(self.diff[0], self.diff[1], self.diff[2])
+        if argv[0] == "gh" and argv[1] == "api":
+            return merge.CommandResult(self.api[0], "", self.api[1])
+        if argv[0] == "hermes" and argv[4] == "comment":
+            return merge.CommandResult(self.comment[0], "", self.comment[1])
         if argv[0] == "gh" and argv[2] == "view":
             return merge.CommandResult(self.view[0], self.view[1], "view stderr" if self.view[0] else "")
         if argv[0] == "gh" and "--disable-auto" in argv:
@@ -96,7 +110,11 @@ def everything_on_disk(root):
 
 
 GH_MERGE = ["gh", "pr", "merge", URL, "--squash", "--match-head-commit", SHA]
-GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit"]
+GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit,headRefName,baseRefName,isCrossRepository"]
+GH_DIFF = ["gh", "pr", "diff", URL, "--patch"]
+GITLEAKS = ["gitleaks", "stdin", "--no-banner", "--redact", "--exit-code", "2"]
+GH_DELETE = ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/feature/x"]
+COMMENT = ["hermes", "kanban", "--board", "main", "comment", "t_1", f"MERGE: {COMMIT} (feature/x -> main) {URL}"]
 GH_DISABLE = ["gh", "pr", "merge", URL, "--disable-auto"]
 SHOW = ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"]
 
@@ -104,11 +122,13 @@ SHOW = ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"]
 def test_merge_runs_the_exact_gh_commands_and_moves_file_to_done(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json())
-    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
+    assert runner.stdin == [PATCH]
     assert (outcome.decision, outcome.action, outcome.detail) == ("merge", "merged", URL)
     assert files(world.root, "pending") == [] and files(world.root, "done") == ["main--t_1--9.json"]
     done = saved(world.root, "done")
     assert (done["merged_at"], done["merged_head_sha"], done["merge_commit"]) == ("2026-01-02T03:04:05Z", SHA, COMMIT)
+    assert (done["branch_deleted"], done["commented"]) == (True, True)
 
 
 @pytest.mark.parametrize("method", ["merge", "rebase"])
@@ -116,7 +136,7 @@ def test_method_setting_picks_the_gh_flag(world, method):
     queue(world.root)
     settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), method=method)
     _, runner = run(world, card_json(), settings)
-    assert runner.calls[1][4] == f"--{method}"
+    assert GH_MERGE[:4] + [f"--{method}"] + GH_MERGE[5:] in runner.calls
 
 
 def test_card_without_pr_is_skipped_and_file_removed(world):
@@ -194,7 +214,7 @@ def test_pr_and_head_sha_come_from_one_run_the_newest_with_both(world):
          "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA}},
     ]})
     _, runner = run(world, card)
-    assert runner.calls[1][3:] == ["https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA]
+    assert ["gh", "pr", "merge", "https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA] in runner.calls
 
 
 def test_approval_of_the_older_commit_does_not_merge_the_newer_handoff(world):
@@ -295,14 +315,14 @@ def test_head_changed_at_github_is_a_reject_at_once_not_a_retry(world):
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", "the pull request head changed after approval")
     assert files(world.root, "pending") == [] and saved(world.root, "failed")["code"] == "head-changed"
     assert saved(world.root, "failed")["attempts"] == 0
-    assert runner.calls == [SHOW, GH_MERGE]
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE]
 
 
 def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})),
                              disable=(1, "cannot disable"))
-    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW, GH_DISABLE]
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DISABLE]
     assert (outcome.action, outcome.detail) == ("rejected", "not merged directly")
     assert files(world.root, "done") == [] and files(world.root, "pending") == []
     failed = saved(world.root, "failed")
@@ -312,7 +332,7 @@ def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
 def test_view_failure_after_the_merge_call_fails_the_entry_and_does_not_retry_the_merge(world, capsys):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(1, ""))
-    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
     assert (outcome.action, outcome.stderr) == ("rejected", "view stderr")
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["reason"]) == ("view-failed", "gh pr view failed after the merge call")
@@ -552,10 +572,13 @@ def test_hook_twice_leaves_one_pending_file_under_the_hermes_root(monkeypatch, w
 
 def test_settings_parse_once_from_config():
     config = {"plugins": {"entries": {"conveyor": {"settings": {
-        "merge_enabled": True, "merge_repos": ["acme/shop", " ", 3], "merge_method": "Rebase", "merge_max_attempts": 3}}}}}
+        "merge_enabled": True, "merge_repos": ["acme/shop", " ", 3], "merge_method": "Rebase", "merge_max_attempts": 3,
+        "merge_secret_scan": False, "merge_delete_branch": "false"}}}}}
     assert merge.settings_from_config(config) == merge.MergeSettings(
-        enabled=True, repos=("acme/shop",), method="rebase", max_attempts=3)
-    assert merge.settings_from_config({}) == merge.MergeSettings(False, (), "squash", 5)
+        enabled=True, repos=("acme/shop",), method="rebase", max_attempts=3, secret_scan=False, delete_branch=False)
+    assert merge.settings_from_config({}) == merge.MergeSettings(False, (), "squash", 5, True, True)
+    garbage = {"plugins": {"entries": {"conveyor": {"settings": {"merge_secret_scan": [], "merge_delete_branch": 7}}}}}
+    assert merge.settings_from_config(garbage) == merge.MergeSettings(False, (), "squash", 5, True, True)
     bad = {"plugins": {"entries": {"conveyor": {"settings": {"merge_method": "force", "merge_max_attempts": 0}}}}}
     assert merge.settings_from_config(bad) == merge.MergeSettings(False, (), "squash", 5)
 
@@ -587,9 +610,19 @@ def test_handle_run_exits_0_when_nothing_failed(world, capsys):
     assert capsys.readouterr().out == f"merged   main/t_1 merge: {URL}\n"
 
 
-def test_handle_run_exits_0_when_queue_is_empty(world, capsys):
+def test_handle_run_prints_nothing_when_queue_is_empty(world, capsys):
     assert merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock) == 0
-    assert capsys.readouterr().out == "Nothing is pending.\n"
+    assert capsys.readouterr().out == ""
+
+
+def test_handle_run_json_on_an_empty_queue_still_prints_an_empty_list(world, capsys):
+    merge.handle(parse("merge", "run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
+    assert capsys.readouterr().out == "[]\n"
+
+
+def test_handle_run_prints_nothing_for_a_dry_run_of_an_empty_queue(world, capsys):
+    merge.handle(parse("merge", "run", "--dry-run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
+    assert capsys.readouterr().out == ""
 
 
 def test_handle_run_exits_1_on_a_reject(world, capsys):
@@ -639,3 +672,168 @@ def test_handle_without_subcommand_prints_usage(capsys):
     args = parse("merge")
     assert merge.handle(args, SETTINGS) == 2
     assert capsys.readouterr().out.startswith("Usage: hermes conveyor merge")
+
+
+def merge_calls(runner):
+    return [call for call in runner.calls if call[:3] == ["gh", "pr", "merge"]]
+
+
+def test_a_clean_scan_lets_the_merge_run_with_the_patch_on_stdin_only(world):
+    queue(world.root)
+    patch = "diff --git a/f b/f\n+value\n"
+    (outcome,), runner = run(world, card_json(), diff=(0, patch, ""))
+    assert outcome.action == "merged"
+    assert runner.calls[1:3] == [GH_DIFF, GITLEAKS]
+    assert runner.stdin == [patch]
+    assert patch not in everything_on_disk(world.root)
+
+
+def test_a_leak_rejects_at_once_runs_no_merge_and_keeps_the_leak_off_disk(world):
+    queue(world.root)
+    redacted = "WRN leaks found: 1"
+    (outcome,), runner = run(world, card_json(), diff=(0, "+key AKIASECRETVALUE0000\n", ""),
+                             leaks=(2, "", redacted + " ghp_" + "A" * 36))
+    assert (outcome.decision, outcome.action, outcome.detail) == (
+        "reject", "rejected", "the secret scan found a secret in the pull request diff")
+    assert outcome.stderr == redacted + " [redacted]"
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS]
+    assert files(world.root, "pending") == [] and files(world.root, "done") == []
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["attempts"]) == ("secret-found", 0)
+    disk = everything_on_disk(world.root)
+    assert "AKIASECRETVALUE0000" not in disk and "leaks found" not in disk
+
+
+def test_a_gitleaks_error_is_a_retry_not_a_leak(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), leaks=(1, "", "fatal: bad config"))
+    assert (outcome.action, outcome.detail, outcome.attempts, outcome.stderr) == ("retry", "scan-failed", 1, "fatal: bad config")
+    assert merge_calls(runner) == []
+    data = json.loads(pending(world.root).read_text())
+    assert (data["last_error"], data["last_exit_code"]) == ("scan-failed", 1)
+    assert "fatal" not in everything_on_disk(world.root)
+
+
+def test_a_missing_gitleaks_binary_is_a_retry_with_exit_code_127(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), leaks=(127, "", "command not found: gitleaks"))
+    assert (outcome.action, outcome.detail) == ("retry", "scan-failed")
+    assert json.loads(pending(world.root).read_text())["last_exit_code"] == 127
+    assert merge_calls(runner) == []
+
+
+def test_a_failing_gh_pr_diff_is_a_retry_and_gitleaks_never_runs(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), diff=(1, "", "HTTP 502"))
+    assert (outcome.action, outcome.detail, outcome.stderr) == ("retry", "scan-failed", "HTTP 502")
+    assert runner.calls == [SHOW, GH_DIFF]
+
+
+def test_scan_failures_end_in_failed_with_the_scan_code_after_max_attempts(world):
+    queue(world.root)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=2)
+    actions = [run(world, card_json(), settings, leaks=(1, "", "x"))[0][0].action for _ in range(2)]
+    assert actions == ["retry", "failed"]
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == ("scan-failed", "the secret scan could not run with exit code 1")
+
+
+def test_scan_off_runs_no_diff_and_no_gitleaks(world):
+    queue(world.root)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), secret_scan=False)
+    (outcome,), runner = run(world, card_json(), settings, leaks=(2, "", "leak"))
+    assert outcome.action == "merged"
+    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
+
+
+def test_dry_run_runs_no_scan(world):
+    queue(world.root)
+    _, runner = run(world, card_json(), dry_run=True)
+    assert runner.calls == [SHOW]
+
+
+def test_branch_delete_off_runs_no_delete_and_records_false(world):
+    queue(world.root)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), delete_branch=False)
+    (outcome,), runner = run(world, card_json(), settings)
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, COMMENT]
+    assert (outcome.action, saved(world.root, "done")["branch_deleted"]) == ("merged", False)
+
+
+def test_a_failed_branch_delete_keeps_the_entry_done_with_branch_deleted_false(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), api=(1, "HTTP 422"))
+    assert (outcome.action, outcome.attempts) == ("merged", 0)
+    assert runner.calls[-2:] == [GH_DELETE, COMMENT]
+    done = saved(world.root, "done")
+    assert (done["branch_deleted"], done["commented"]) == (False, True)
+    assert "422" not in everything_on_disk(world.root)
+
+
+@pytest.mark.parametrize("view", [
+    {"headRefName": "feature/x", "baseRefName": "main", "isCrossRepository": True},
+    {"headRefName": "feature/x", "baseRefName": "main"},
+    {"headRefName": "main", "baseRefName": "main", "isCrossRepository": False},
+    {"headRefName": "a/../b", "baseRefName": "main", "isCrossRepository": False},
+    {"headRefName": "", "baseRefName": "main", "isCrossRepository": False},
+])
+def test_the_branch_is_not_deleted_for_a_fork_an_unknown_origin_or_the_base_branch(world, view):
+    queue(world.root)
+    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, **view})
+    (outcome,), runner = run(world, card_json(), view=(0, body))
+    assert outcome.action == "merged"
+    assert [call for call in runner.calls if call[:2] == ["gh", "api"]] == []
+    assert saved(world.root, "done")["branch_deleted"] is False
+
+
+def test_a_branch_name_is_percent_encoded_in_the_delete_path(world):
+    queue(world.root)
+    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "fix/a#1 b",
+                       "baseRefName": "main", "isCrossRepository": False})
+    _, runner = run(world, card_json(), view=(0, body))
+    assert ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/fix/a%231%20b"] in runner.calls
+
+
+def test_a_failed_comment_keeps_the_entry_done_with_commented_false(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), comment=(1, "no such task"))
+    assert outcome.action == "merged"
+    assert runner.calls[-1] == COMMENT
+    done = saved(world.root, "done")
+    assert (done["commented"], done["branch_deleted"]) == (False, True)
+    assert "no such task" not in everything_on_disk(world.root)
+
+
+def test_no_comment_when_the_view_has_no_merge_commit(world):
+    queue(world.root)
+    body = json.dumps({"state": "MERGED", "mergeCommit": None, "headRefName": "feature/x",
+                       "baseRefName": "main", "isCrossRepository": False})
+    (outcome,), runner = run(world, card_json(), view=(0, body))
+    assert outcome.action == "merged"
+    assert runner.calls[-1] == GH_DELETE
+    assert saved(world.root, "done")["commented"] is False
+
+
+def test_the_comment_goes_to_the_board_and_task_of_the_entry(world):
+    merge.enqueue(world.root, board="ops", task_id="t_9", run_id=4, clock=clock)
+    card = json.loads(card_json(task="t_9", review_run=4))
+    runner = FakeRunner(json.dumps(card))
+    merge.run_queue(world.root, SETTINGS, runner=runner, clock=clock)
+    assert runner.calls[-1] == ["hermes", "kanban", "--board", "ops", "comment", "t_9",
+                                f"MERGE: {COMMIT} (feature/x -> main) {URL}"]
+
+
+def test_a_not_merged_pull_request_gets_no_delete_and_no_comment(world):
+    queue(world.root)
+    _, runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})))
+    assert runner.calls[-1] == GH_DISABLE
+    assert [call for call in runner.calls if call[:2] == ["gh", "api"] or "comment" in call] == []
+
+
+def test_run_command_passes_stdin_to_the_process():
+    assert merge.run_command(["cat"], stdin="patch text") == merge.CommandResult(0, "patch text", "")
+
+
+def test_run_command_reports_a_missing_binary_as_exit_127():
+    result = merge.run_command(["conveyor-no-such-binary-xyz"])
+    assert (result.returncode, result.stderr) == (127, "command not found: conveyor-no-such-binary-xyz")

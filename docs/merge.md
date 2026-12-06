@@ -2,7 +2,7 @@
 
 When a reviewer completes a card, conveyor can queue a merge request. A command with no LLM then merges the pull request at the commit the reviewer approved, and retries when `gh` fails.
 
-conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The runner needs `gh` already logged in on the machine that runs it. conveyor never logs in for you.
+conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The runner needs `gh` already logged in on the machine that runs it, and `gitleaks` on the `PATH` unless `merge_secret_scan` is `false`. conveyor never logs in for you.
 
 ## Turn it on
 
@@ -18,6 +18,8 @@ plugins:
           - acme/shop
         merge_method: squash
         merge_max_attempts: 5
+        merge_secret_scan: true
+        merge_delete_branch: true
 ```
 
 | Setting | Meaning | Default |
@@ -26,6 +28,8 @@ plugins:
 | `merge_repos` | Allow-list of `owner/repo`. A pull request in any other repository is rejected. An empty list rejects everything. | empty |
 | `merge_method` | `squash`, `merge`, or `rebase`. Any other value falls back to `squash`. | `squash` |
 | `merge_max_attempts` | Failed `gh` calls before the request moves to `failed/`. | `5` |
+| `merge_secret_scan` | Scan the pull request patch with `gitleaks` before merging. Anything other than a clear true or false keeps the default. | `true` |
+| `merge_delete_branch` | Delete the head branch on GitHub after a verified merge. Anything other than a clear true or false keeps the default. | `true` |
 
 The card must follow the conveyor handoff: the implementer's review request carries `metadata.pr` and `metadata.head_sha`, and the reviewer's completion carries `metadata.review_outcome: approved` and `metadata.approved_head_sha`.
 
@@ -40,6 +44,8 @@ hermes conveyor merge status          # counts and entries of pending, done, fai
 
 `merge run` exits 0 when nothing was rejected or failed for good in this pass. It exits 1 when any entry was rejected or moved to `failed/`. A retry that is not final does not make it exit 1. With `--dry-run`, a rejection does not make it exit 1, because the run moves no file.
 
+When the queue is empty and the lock was free, `merge run` prints nothing and exits 0, so a scheduler that forwards stdout to a chat stays silent. With entries it prints one line per entry. `--json` still prints `[]` for an empty queue. The disabled and in-progress messages below are still printed.
+
 When `merge_enabled` is not `true`, `merge run` prints that merging is disabled and exits 0. It reads no entry, moves no file, and calls neither `hermes` nor `gh`. Turning the setting off therefore stops entries that are already queued.
 
 One runner works at a time. `merge run` takes an exclusive, non-blocking `flock` on `<queue>/.lock` and holds it until it finishes. A second runner that cannot take the lock prints that another merge run is in progress and exits 0 without touching any entry. `merge status` does not lock.
@@ -48,11 +54,34 @@ For a pull request that passes every check, the runner runs, in order:
 
 ```sh
 hermes kanban --board <board> show <task_id> --json
+gh pr diff https://github.com/acme/shop/pull/7 --patch
+gitleaks stdin --no-banner --redact --exit-code 2
 gh pr merge https://github.com/acme/shop/pull/7 --squash --match-head-commit <approved_head_sha>
-gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit
+gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit,headRefName,baseRefName,isCrossRepository
+gh api -X DELETE repos/acme/shop/git/refs/heads/<head branch>
+hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head branch> -> <base branch>) <pr url>"
 ```
 
+The `gh pr diff` and `gitleaks` lines run only when `merge_secret_scan` is `true`. The `gh api` line runs only when `merge_delete_branch` is `true`.
+
 `--match-head-commit` makes GitHub refuse the merge if the branch moved after the review. The entry moves to `done/` only when `gh pr view` reports `state` `MERGED`. If the state is anything else, GitHub may have put the pull request on auto-merge or in a merge queue. The runner then runs `gh pr merge <url> --disable-auto`, ignores its result, and moves the entry to `failed/` with the reason `not merged directly`. If `gh pr view` itself fails, the entry moves to `failed/` with `view-failed` and the merge is not retried, because it may already have happened. Check the pull request by hand.
+
+## Secret scan
+
+Before `gh pr merge`, the runner runs `gh pr diff <url> --patch` and gives its output to `gitleaks stdin --no-banner --redact --exit-code 2` on standard input. The patch lives in memory only. Nothing of it is written to a file. `--exit-code 2` makes gitleaks exit 2 for a leak, so the runner can tell a leak from a gitleaks error, which exits 1.
+
+- Exit 0: the merge goes on.
+- Exit 2: a leak. The entry is rejected with `secret-found`, never retried, and no merge runs. The terminal shows gitleaks' own redacted output and nothing else about the leak.
+- Any other exit, a missing `gitleaks` binary (exit 127), or a failing `gh pr diff`: a retry with `scan-failed`, counted like a failed `gh pr merge`.
+
+The scan runs on the patch GitHub serves for the pull request at that moment. `--match-head-commit` still decides whether the merge happens. `--dry-run` runs no scan.
+
+## After a verified merge
+
+When `gh pr view` reports `MERGED`, the entry is `done`. Two follow-up steps then run, and neither can change that outcome. Each result is recorded in the `done/` file.
+
+- Delete the branch (`merge_delete_branch`): `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<head branch>`. The runner skips it, and records `branch_deleted: false`, when the pull request comes from a fork or the view does not say it comes from the same repository, when the head branch is the base branch, or when the branch name has an empty, `.` or `..` part. A failed call also records `false`. The branch name is percent-encoded in the path.
+- Comment on the card: `hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head branch> -> <base branch>) <pr url>"`. The head and base branches come from the same `gh pr view` call that checked the state. The runner skips the comment when the view gives no merge commit, head branch, or base branch. A skipped or failed comment records `commented: false`.
 
 ## What the runner checks
 
@@ -89,6 +118,8 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `gh-timeout` | `gh pr merge` timed out (exit code 124). Retried. |
 | `show-failed` | `hermes kanban show` failed or printed no card. Retried. |
 | `head-changed` | GitHub said the head branch was modified. Rejected. |
+| `secret-found` | `gitleaks` found a secret in the pull request patch. Rejected, never retried, no merge. |
+| `scan-failed` | `gh pr diff` failed, or `gitleaks` is missing or failed without reporting a leak. Retried. |
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
 | `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
 | `unreadable-entry` | The queue file is not valid. Rejected. |
@@ -108,7 +139,7 @@ The base branch of the pull request is not checked. A pull request retargeted af
   failed/<board>--<task_id>--<run_id>.json
 ```
 
-`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, and `merge_commit` when `gh` reported one.
+`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, `merge_commit` when `gh` reported one, `branch_deleted`, and `commented`.
 
 ## Schedule it
 
@@ -179,3 +210,27 @@ ExecStart=/path/to/hermes conveyor merge run
 ```
 
 Enable with `systemctl --user enable --now conveyor-merge.path`. A pending request that keeps failing keeps the directory non-empty, so systemd may stop the path unit after repeated triggers. Check `systemctl --user status conveyor-merge.path`.
+
+### Hermes cron: a script job, no LLM
+
+Hermes cron can run a script on a schedule with no agent and deliver its standard output. An empty output is a silent run, so an empty queue sends nothing. This example was not executed. The flags come from `hermes cron create --help` and the Hermes cron docs on script-only jobs. It assumes the script directory is `~/.hermes/scripts/`, which is where `--script` must point.
+
+Create `~/.hermes/scripts/conveyor-merge.sh`, using the full path of `hermes` on your machine, because a cron job may have a shorter `PATH` than your shell:
+
+```sh
+#!/usr/bin/env bash
+exec /path/to/hermes conveyor merge run
+```
+
+Make it executable and schedule it:
+
+```sh
+chmod +x ~/.hermes/scripts/conveyor-merge.sh
+hermes cron create "every 5m" --no-agent --script conveyor-merge.sh --name conveyor-merge --deliver local
+hermes cron list
+hermes cron run <job id>
+```
+
+`--deliver` takes `local` here so that nothing is sent anywhere until you check the output. Change it to a chat target such as `telegram` when you want the lines in a chat.
+
+How the job behaves, from the cron docs: empty output is silent, non-empty output is delivered as written, and a nonzero exit code delivers an error alert. `merge run` exits 1 when an entry was rejected or moved to `failed/`, so that run sends both its lines and an alert. The job needs `gh` logged in and `gitleaks` reachable for the user that runs Hermes. The cron docs say a script does not inherit provider credentials from the Hermes process environment. A `GH_TOKEN` set only in your shell therefore may not reach `gh`, so use a `gh auth login` credential instead. That last point was not tested.
