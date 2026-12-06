@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import chain, doctor, merge, stage_model
 from .reviewer import REVIEW_TOOL, route_review
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins import PluginContext
 
 log = logging.getLogger("conveyor")
 
@@ -22,13 +27,13 @@ def skill_files() -> dict[str, Path]:
     }
 
 
-def setup_cli(subparser) -> None:
+def setup_cli(subparser: argparse.ArgumentParser) -> None:
     commands = subparser.add_subparsers(dest="conveyor_command")
     doctor.setup_parser(commands)
     merge.setup_parser(commands)
 
 
-def handle_cli(args) -> int:
+def handle_cli(args: argparse.Namespace) -> int:
     command = getattr(args, "conveyor_command", None)
     if command == "doctor":
         return doctor.handle(args)
@@ -38,7 +43,7 @@ def handle_cli(args) -> int:
     return 2
 
 
-def register(ctx) -> None:
+def register(ctx: PluginContext) -> None:
     for name, path in skill_files().items():
         ctx.register_skill(name, path)
 

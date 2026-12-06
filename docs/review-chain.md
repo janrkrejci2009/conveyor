@@ -36,7 +36,7 @@ The relay goes through the implementer, and not from one reviewer straight to th
 Two records pin the chain.
 
 - The required chain: `conveyor_required` in the metadata of the implementer's handoff run. Hermes stores it with the run, and a reviewer cannot rewrite an earlier run. The chain in play is the one in the newest `review_requested` run whose profile has the `implement` role and whose metadata has `conveyor_required`. A run of a review profile never counts. conveyor writes the key itself: a call that already carries it gets conveyor's value, and a call with no chain in play that carries it is refused.
-- The approvals so far: one file per card in `<hermes home>/plugin-data/conveyor/chains/`, with the implementer, the chain, the pinned `head_sha`, and the reviewers that approved that commit, in order. The file is deleted when the card completes.
+- The approvals so far: one file per card in `<hermes root>/plugin-data/conveyor/chains/`, with the implementer, the chain, the pinned `head_sha`, and the reviewers that approved that commit, in order. The file is deleted when the card completes.
 
 The rules:
 
