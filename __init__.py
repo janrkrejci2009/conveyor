@@ -19,22 +19,9 @@ def skill_files() -> dict[str, Path]:
     }
 
 
-class _Shared:
-    """Lets `doctor.setup_parser` add its command to subparsers that `merge` shares."""
-
-    def __init__(self, commands):
-        self._commands = commands
-
-    def add_subparsers(self, **kwargs):
-        return self._commands
-
-    def set_defaults(self, **kwargs) -> None:
-        pass
-
-
 def setup_cli(subparser) -> None:
     commands = subparser.add_subparsers(dest="conveyor_command")
-    doctor.setup_parser(_Shared(commands))
+    doctor.setup_parser(commands)
     merge.setup_parser(commands)
 
 

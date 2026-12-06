@@ -254,12 +254,10 @@ def render_json(reports: list[Report]) -> str:
     ], indent=2)
 
 
-def setup_parser(subparser) -> None:
-    commands = subparser.add_subparsers(dest="conveyor_command")
-    doctor = commands.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
+def setup_parser(subparsers) -> None:
+    doctor = subparsers.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
     doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: each profile that auto-loads a conveyor skill, and each default_reviewer they name.")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON")
-    subparser.set_defaults(func=handle)
 
 
 def handle(args) -> int:
