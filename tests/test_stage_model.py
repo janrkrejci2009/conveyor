@@ -18,8 +18,9 @@ STATE = {"implementer": {"model": "sonnet", "provider": "anthropic"},
          "review": {"model": "gpt-x", "provider": "openai-codex"}}
 
 
-def shown(model=None, provider=None):
-    return json.dumps({"task": {"id": "t_1", "model_override": model, "provider_override": provider}})
+def shown(model=None, provider=None, run_ended=None):
+    return json.dumps({"task": {"id": "t_1", "model_override": model, "provider_override": provider},
+                       "runs": [{"id": 41, "ended_at": 1700000000}, {"id": 42, "ended_at": run_ended}]})
 
 
 class FakeContext:
@@ -77,6 +78,7 @@ def runner(monkeypatch):
 def worker(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "shop")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "42")
 
 
 @pytest.fixture
@@ -116,10 +118,10 @@ def test_first_review_of_a_card_without_override_stores_empty_implementer(ctx, r
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
-def test_second_review_switches_to_the_stored_review_override_with_no_show(ctx, runner):
+def test_second_review_switches_to_the_stored_review_override_after_one_liveness_read(ctx, runner):
     write_state({**STATE, "review": {"model": "stored-model", "provider": ""}})
     pre(ctx)
-    assert runner.argvs == [BASE + ["set-model", "t_1", "stored-model"]]
+    assert runner.argvs == [SHOW, BASE + ["set-model", "t_1", "stored-model"]]
     assert json.loads(state_file().read_text())["review"]["model"] == "stored-model"
 
 
@@ -157,9 +159,9 @@ def test_failed_review_after_a_switch_in_the_same_call_rolls_back(ctx, runner):
     write_state()
     pre(ctx)
     post(ctx, FAILED)
-    assert runner.argvs == [TO_REVIEW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, TO_SONNET]
     post(ctx, FAILED)
-    assert runner.argvs == [TO_REVIEW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, TO_SONNET]
 
 
 def test_failed_changes_after_a_restore_in_the_same_call_switches_back(ctx, runner):
@@ -167,14 +169,14 @@ def test_failed_changes_after_a_restore_in_the_same_call_switches_back(ctx, runn
     write_state()
     pre(ctx, tool="kanban_request_changes")
     post(ctx, FAILED, tool="kanban_request_changes")
-    assert runner.argvs == [TO_SONNET, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW, TO_REVIEW]
 
 
 def test_changes_in_a_reviewer_session_without_review_model_restores_the_implementer(ctx, runner):
     ctx.settings = {}
     write_state()
     assert pre(ctx, tool="kanban_request_changes", args={"reason": "fix"}) is None
-    assert runner.calls == [(TO_SONNET, 12)]
+    assert runner.calls == [(SHOW, 12), (TO_SONNET, 12)]
     assert state_file().exists()
 
 
@@ -182,7 +184,7 @@ def test_changes_of_a_card_that_had_no_override_clears_it(ctx, runner):
     ctx.settings = {}
     write_state({**STATE, "implementer": {"model": "", "provider": ""}})
     pre(ctx, tool="kanban_request_changes")
-    assert runner.argvs == [TO_NONE]
+    assert runner.argvs == [SHOW, TO_NONE]
 
 
 def test_changes_with_no_state_does_nothing(ctx, runner):
@@ -205,7 +207,7 @@ def test_failed_review_puts_the_implementer_override_back(ctx, runner):
     pre(ctx)
     runner.calls.clear()
     post(ctx, FAILED)
-    assert runner.argvs == [TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET]
 
 
 def test_failed_changes_puts_the_review_override_back(ctx, runner):
@@ -214,7 +216,7 @@ def test_failed_changes_puts_the_review_override_back(ctx, runner):
     pre(ctx, tool="kanban_request_changes")
     runner.calls.clear()
     post(ctx, FAILED, tool="kanban_request_changes")
-    assert runner.argvs == [TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW]
 
 
 @pytest.mark.parametrize("tool", ["kanban_request_review", "kanban_request_changes"])
@@ -229,7 +231,7 @@ def test_result_that_is_not_json_counts_as_failed(ctx, runner):
     pre(ctx)
     runner.calls.clear()
     post(ctx, "Error: nope")
-    assert runner.argvs == [TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET]
 
 
 def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runner):
@@ -248,12 +250,39 @@ def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
     assert len(ctx.dispatched) == 1
 
 
-def test_failing_show_posts_one_comment_and_does_not_switch(ctx, runner):
+def test_failing_show_changes_nothing_and_posts_nothing(ctx, runner):
     runner.fail = ("show",)
     assert pre(ctx) is None
     assert runner.argvs == [SHOW]
-    assert [name for name, _ in ctx.dispatched] == ["kanban_comment"]
+    assert ctx.dispatched == []
     assert not state_file().exists()
+
+
+@pytest.mark.parametrize("tool, state", [("kanban_request_review", True), ("kanban_request_review", False),
+                                          ("kanban_request_changes", True)])
+@pytest.mark.parametrize("current, run_id", [(shown(run_ended=1700000100), "42"), (shown(), "41"),
+                                              (shown(), "99"), (shown(), "")])
+def test_a_stale_run_changes_nothing_and_posts_nothing(ctx, runner, monkeypatch, tool, state, current, run_id):
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run_id)
+    runner.current = current
+    ctx.settings = {} if tool == "kanban_request_changes" else ctx.settings
+    if state:
+        write_state()
+    assert pre(ctx, tool=tool) is None
+    assert runner.argvs == [SHOW]
+    assert ctx.dispatched == []
+    assert json.loads(state_file().read_text()) == STATE if state else not state_file().exists()
+    assert post(ctx, FAILED, tool=tool) is None
+    assert runner.argvs == [SHOW]
+
+
+def test_a_run_that_went_stale_before_the_undo_does_not_undo(ctx, runner):
+    write_state()
+    pre(ctx)
+    runner.current = shown(run_ended=1700000100)
+    runner.calls.clear()
+    post(ctx, FAILED)
+    assert runner.argvs == [SHOW]
 
 
 def test_failing_restore_posts_a_comment(ctx, runner):
@@ -333,14 +362,14 @@ def test_return_after_a_cleared_review_restores_the_pinned_override(ctx, runner)
     ctx.settings = {}
     write_state({**STATE, "review": {"model": "", "provider": ""}})
     pre(ctx, tool="kanban_request_changes")
-    assert runner.argvs == [TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET]
 
 
-def test_second_review_with_empty_review_model_clears_again_with_no_show(ctx, runner):
+def test_second_review_with_empty_review_model_clears_again_without_storing_the_override(ctx, runner):
     ctx.settings = {}
     write_state({**STATE, "review": {"model": "", "provider": ""}})
     pre(ctx)
-    assert runner.argvs == [TO_NONE]
+    assert runner.argvs == [SHOW, TO_NONE]
 
 
 def test_empty_review_model_and_unpinned_card_runs_show_only_and_writes_no_state(ctx, runner):
@@ -357,7 +386,7 @@ def test_failed_review_after_a_cleared_override_puts_the_pinned_one_back(ctx, ru
     pre(ctx)
     runner.calls.clear()
     post(ctx, FAILED)
-    assert runner.argvs == [TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET]
 
 
 def test_review_model_set_still_moves_a_pinned_card_to_it(ctx, runner):

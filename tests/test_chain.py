@@ -133,21 +133,23 @@ def test_a_two_reviewer_card_relays_through_the_implementer_and_merges(make, run
 
     assert hand_over(impl) == {"action": "modify", "args": {"reviewer": "qa"}}
     assert stored() == FRESH
+    assert runner.argvs == [SHOW]
 
     assert complete(qa) == RELAYED
     assert qa.dispatched == [("kanban_request_changes", {"task_id": "t_1", "reason": REASON})]
-    assert runner.argvs == [SHOW]
+    assert runner.argvs == [SHOW, SHOW]
     assert stored() == AFTER_QA
 
     assert hand_over(impl) == {"action": "modify", "args": {"reviewer": "sec"}}
     assert stored() == AFTER_QA
+    assert runner.argvs == [SHOW, SHOW, SHOW]
 
     final = complete(sec)
     assert final == {"action": "modify", "args": {"metadata": {
         "review_outcome": "approved", "approved_head_sha": SHA,
         "conveyor_chain": {"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]}}}}
     assert sec.dispatched == []
-    assert runner.argvs == [SHOW, SHOW]
+    assert runner.argvs == [SHOW, SHOW, SHOW, SHOW]
 
     card = merge.parse_card(json.dumps({
         "task": {"id": "t_1", "status": "done"},
@@ -394,7 +396,8 @@ def test_a_profile_with_no_chain_is_left_alone(make, runner):
     assert hand_over(ctx) is None
     assert complete(ctx) is None
     assert not state_file().exists()
-    assert runner.calls == []
+    assert ctx.dispatched == []
+    assert runner.calls == [(SHOW, 12)]
 
 
 @pytest.mark.parametrize("value, expected", [

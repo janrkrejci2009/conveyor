@@ -7,7 +7,8 @@ override is cleared, so each reviewer runs on its own profile's model. Both
 overrides live in one file per card under the Hermes home, because the implementer
 and the reviewer are different profiles and only the implementer's profile reads
 `review_model`. No model decides any of it, and a failed change never stops the
-tool call.
+tool call. Every side effect waits for proof that the calling run is still the
+card's active run, so a stale run changes nothing.
 """
 
 from __future__ import annotations
@@ -150,6 +151,36 @@ def parse_override(output: str) -> Optional[Override]:
         return None
 
 
+def _first_object(text: str) -> Any:
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(text):
+        if char == "{":
+            try:
+                return decoder.raw_decode(text[start:])[0]
+            except ValueError:
+                continue
+    return None
+
+
+def run_is_live(show_output: str, run_id: str) -> Optional[bool]:
+    """Whether `run_id` is the card's active run, from `hermes kanban show --json`; None when unreadable.
+
+    `show --json` has no `current_run_id`. Hermes keeps exactly the active run open
+    (`current_run_id IS NULL` if and only if the run row is terminal), so an open
+    run with this id is the active one.
+    """
+    data = _first_object(show_output)
+    runs = data.get("runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        return None
+    if not run_id:
+        return False
+    for run in runs:
+        if isinstance(run, dict) and str(run.get("id")) == run_id:
+            return run.get("ended_at") is None
+    return False
+
+
 def state_dir(root: Optional[Path] = None) -> Path:
     return (hermes_root() if root is None else root) / "plugin-data" / "conveyor" / "cards"
 
@@ -202,26 +233,37 @@ def _ran(runner: Runner, argv: list[str]) -> Optional[Any]:
     return outcome if outcome.returncode == 0 else None
 
 
+def _live_card(runner: Runner, board: str, task: str, run_id: str) -> Optional[str]:
+    """The card's `show --json` output when `run_id` is its active run; None when it is not or the card is unreadable."""
+    outcome = _ran(runner, show_argv(board, task))
+    if outcome is None or run_is_live(outcome.stdout, run_id) is not True:
+        return None
+    return outcome.stdout
+
+
 def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task: str, board: str,
-                     session_source: Any, directory: Path, runner: Runner, comment: Commenter) -> Decision:
-    """Change the card's model before the tool call commits. Never raises."""
+                     session_source: Any, run_id: str, directory: Path, runner: Runner,
+                     comment: Commenter) -> Decision:
+    """Change the card's model before the tool call commits, when `run_id` is the card's active run. Never raises."""
     try:
-        return _before_tool_call(tool_name, args, settings, own_task, board, session_source,
+        return _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id,
                                  directory, runner, comment)
     except Exception:
         return NOTHING
 
 
-def _before_tool_call(tool_name, args, settings, own_task, board, session_source, directory, runner, comment):
+def _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id, directory, runner, comment):
     path = state_path(directory, board, own_task)
     if path is None:
         return NOTHING
     decision = decide_before(tool_name, args, settings, own_task, session_source, read_state(path))
     if decision.action is Action.NOTHING:
         return decision
+    shown = _live_card(runner, board, own_task, run_id)
+    if shown is None:
+        return NOTHING
     if decision.record:
-        shown = _ran(runner, show_argv(board, own_task))
-        current = parse_override(shown.stdout) if shown else None
+        current = parse_override(shown)
         if current is None:
             _report(comment, own_task, "read the card's current model, so the review model was not set")
             return NOTHING
@@ -237,15 +279,17 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
 
 
 def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Settings, own_task: str, board: str,
-                    session_source: Any, directory: Path, runner: Runner, comment: Commenter) -> Decision:
+                    session_source: Any, run_id: str, directory: Path, runner: Runner,
+                    comment: Commenter) -> Decision:
     """Undo `before_tool_call` when the tool call failed. Never raises."""
     try:
         path = state_path(directory, board, own_task)
         if path is None:
             return NOTHING
         decision = decide_after(tool_name, args, result, settings, own_task, session_source, read_state(path))
-        if decision.action is not Action.NOTHING:
-            _change(runner, comment, board, own_task, decision.target, decision.action)
+        if decision.action is Action.NOTHING or _live_card(runner, board, own_task, run_id) is None:
+            return NOTHING
+        _change(runner, comment, board, own_task, decision.target, decision.action)
         return decision
     except Exception:
         return NOTHING

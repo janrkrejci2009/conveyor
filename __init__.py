@@ -55,6 +55,7 @@ def register(ctx) -> None:
                 own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                 session_source=ctx.session_source(),
+                run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=stage_model.state_dir(),
                 runner=stage_model.run_subprocess,
                 comment=comment,

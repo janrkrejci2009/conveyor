@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 from .doctor import hermes_root
 from .reviewer import WORKER_SESSION
-from .stage_model import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, show_argv, tool_succeeded
+from .stage_model import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, run_is_live, show_argv, tool_succeeded
 
 COMPLETE_TOOL = "kanban_complete"
 APPROVED = "approved"
@@ -195,36 +195,6 @@ def after_handoff(args: Any, result: Any, *, review_chain: tuple[str, ...], prof
                         own_task=own_task, previous=read_chain(path))
     if plan is not None and plan.state is not None and not plan.refusal:
         write_chain(path, plan.state)
-
-
-def _first_object(text: str) -> Any:
-    decoder = json.JSONDecoder()
-    for start, char in enumerate(text):
-        if char == "{":
-            try:
-                return decoder.raw_decode(text[start:])[0]
-            except ValueError:
-                continue
-    return None
-
-
-def run_is_live(show_output: str, run_id: str) -> Optional[bool]:
-    """Whether `run_id` is the card's active run, from `hermes kanban show --json`; None when unreadable.
-
-    `show --json` has no `current_run_id`. Hermes keeps exactly the active run open
-    (`current_run_id IS NULL` if and only if the run row is terminal), so an open
-    run with this id is the active one.
-    """
-    data = _first_object(show_output)
-    runs = data.get("runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list):
-        return None
-    if not run_id:
-        return False
-    for run in runs:
-        if isinstance(run, dict) and str(run.get("id")) == run_id:
-            return run.get("ended_at") is None
-    return False
 
 
 def approval_refusal(metadata: dict, state: Chain) -> str:
