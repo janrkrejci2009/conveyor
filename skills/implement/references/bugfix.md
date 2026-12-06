@@ -41,4 +41,4 @@ This step is done when one cause explains the symptom and the evidence rules out
 3. Run the loop. It passes.
 4. When evidence refutes a theory, undo what the theory motivated.
 
-Paste the loop's failing output and its passing output into your handoff summary. Then continue with step 4 of `implement`.
+Put the lines that show the loop's failing verdict and its passing verdict into your handoff summary. Remove credentials and personal data from those lines first. Then continue with step 4 of `implement`.

@@ -6,7 +6,7 @@ Version 0.1 gives you three things:
 
 - Three skills written for Kanban workers: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that each role profile loads its skills.
-- A default reviewer, so that a card never goes to review under the profile that implemented it.
+- A default reviewer. A review request that names no reviewer goes to the profile you chose, where Hermes alone would send it to the profile that implemented the card.
 
 conveyor uses only the public plugin API and the native Kanban tools. It was built and tested against Hermes Agent 0.23.6.
 
@@ -67,7 +67,7 @@ Hermes loads a user plugin from the plugins directory of the profile that runs i
 6. Check the result.
 
 	```bash
-	hermes -p implementer conveyor doctor
+	hermes -p implementer conveyor doctor implementer reviewer
 	```
 
 	```text
@@ -125,7 +125,7 @@ Both role skills end with a Kanban call whose `metadata` a reader can check agai
 
 ## Doctor findings
 
-`hermes conveyor doctor [profile ...] [--json]` checks every profile whose `skills.auto_load` names a conveyor skill, or the profiles you name. It exits with code 1 when any profile has an error.
+`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile one of them names as `default_reviewer`. It exits with code 1 when any profile has an error. Name your role profiles when you can: a profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
 
 A missing skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
@@ -140,10 +140,27 @@ A missing skill does not stop a Hermes worker. The worker starts without the ski
 | `skill-not-loaded` | error | `skills.auto_load` does not list a required skill. |
 | `skill-missing` | error | The installed plugin lacks a required skill. |
 | `skill-disabled` | error | A required skill is in `skills.disabled`. |
+| `not-a-list` | error | `skills.auto_load` or another list key holds a value that is not a YAML list. Hermes ignores such a value. |
 | `self-review` | error | `default_reviewer` is the implementer profile itself. |
+| `reviewer-not-found` | error | `default_reviewer` names a profile that has no `config.yaml`. |
+| `reviewer-without-role` | error | `default_reviewer` names a profile whose one role is not `review`. |
 | `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
+
+## The default reviewer
+
+The hook acts only in a Kanban worker session of a profile that sets `default_reviewer`. In that session:
+
+- A `kanban_request_review` call with no reviewer gets the default reviewer.
+- A `kanban_request_review` call that names the worker's own profile is refused, with a message that tells the worker what to call instead.
+- A call that names another profile passes unchanged.
+
+The hook does not know which review round a card is in. After a returned card, Hermes alone would send the next review to the reviewer that returned it. With `default_reviewer` set, the next review with no reviewer named goes to the default reviewer. To keep a card with one specific reviewer, put `REVIEWER` in the brief.
+
+## What the skills tell a worker to do
+
+The skills are instructions, and a worker acts on them with the tools and permissions of its profile. They tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says that the repository works through pull requests. They tell a reviewer to read and run, and to change no file. No skill tells a worker to merge.
 
 ## Limits of version 0.1
 

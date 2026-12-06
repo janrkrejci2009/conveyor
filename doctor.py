@@ -42,21 +42,28 @@ class ProfileFacts:
     config_found: bool
     plugins_enabled: frozenset[str] = frozenset()
     plugins_disabled: frozenset[str] = frozenset()
+    plugin_loadable: bool = False
     installed_skills: frozenset[str] = frozenset()
     auto_load: tuple[str, ...] = ()
     skills_disabled: frozenset[str] = frozenset()
     default_reviewer: str = ""
+    not_lists: tuple[str, ...] = ()
 
 
 def qualified(skill: str) -> str:
     return f"{PLUGIN}:{skill}"
 
 
+def same_profile(left: str, right: str) -> bool:
+    return left.strip().lower() == right.strip().lower()
+
+
 def roles_of(facts: ProfileFacts) -> list[Role]:
     return [role for role in Role if qualified(role.value) in facts.auto_load]
 
 
-def check_profile(facts: ProfileFacts) -> list[Finding]:
+def check_profile(facts: ProfileFacts, reviewer: Optional[ProfileFacts] = None) -> list[Finding]:
+    """Findings for one profile. `reviewer` holds the facts of its default_reviewer, when it names one."""
     if not facts.config_found:
         return [Finding(Level.ERROR, "no-config", "The profile has no config.yaml.")]
 
@@ -65,12 +72,15 @@ def check_profile(facts: ProfileFacts) -> list[Finding]:
     def error(code: str, message: str) -> None:
         findings.append(Finding(Level.ERROR, code, message))
 
+    for key in facts.not_lists:
+        error("not-a-list", f"{key} is not a YAML list, so Hermes ignores it. Write one entry per line, each starting with `- `.")
+
     if PLUGIN in facts.plugins_disabled:
         error("plugin-disabled", f"`{PLUGIN}` is in plugins.disabled. Remove it from that list.")
     elif PLUGIN not in facts.plugins_enabled:
         error("plugin-not-enabled", f"`{PLUGIN}` is not in plugins.enabled. Run `hermes -p {facts.name} plugins enable {PLUGIN}`.")
-    if not facts.installed_skills:
-        error("plugin-not-installed", f"The profile has no plugins/{PLUGIN}/skills directory. Install or link the plugin into this profile.")
+    if not facts.plugin_loadable:
+        error("plugin-not-installed", f"The profile has no plugins/{PLUGIN} directory with a plugin.yaml and an __init__.py. Install or link the plugin into this profile.")
 
     roles = roles_of(facts)
     if not roles:
@@ -78,25 +88,35 @@ def check_profile(facts: ProfileFacts) -> list[Finding]:
     if len(roles) > 1:
         error("two-roles", "skills.auto_load names both role skills. A profile holds one role, because review on the same card needs a reviewer profile that differs from the implementer.")
 
-    required = [CONTRACT_SKILL, *(role.value for role in roles)]
-    for skill in required:
+    for skill in [CONTRACT_SKILL, *(role.value for role in roles)]:
         name = qualified(skill)
         if name not in facts.auto_load:
             error("skill-not-loaded", f"skills.auto_load does not list `{name}`.")
-        if facts.installed_skills and skill not in facts.installed_skills:
+        if facts.plugin_loadable and skill not in facts.installed_skills:
             error("skill-missing", f"The installed plugin has no `{skill}` skill. Update the plugin in this profile.")
         if name in facts.skills_disabled or skill in facts.skills_disabled:
             error("skill-disabled", f"`{name}` is in skills.disabled. Remove it from that list.")
 
     if roles == [Role.IMPLEMENT]:
-        if facts.default_reviewer == facts.name:
-            error("self-review", "default_reviewer is this profile. Name a different profile, or the implementer reviews its own card.")
-        elif not facts.default_reviewer:
-            findings.append(Finding(
-                Level.WARNING, "no-default-reviewer",
-                f"plugins.entries.{PLUGIN}.settings.default_reviewer is empty. A card with no REVIEWER field goes to review under this same profile.",
-            ))
+        findings += _check_default_reviewer(facts, reviewer)
     return findings
+
+
+def _check_default_reviewer(facts: ProfileFacts, reviewer: Optional[ProfileFacts]) -> list[Finding]:
+    setting = f"plugins.entries.{PLUGIN}.settings.default_reviewer"
+    if not facts.default_reviewer:
+        return [Finding(Level.WARNING, "no-default-reviewer",
+                        f"{setting} is empty. A card with no REVIEWER field goes to review under this same profile.")]
+    if same_profile(facts.default_reviewer, facts.name):
+        return [Finding(Level.ERROR, "self-review",
+                        "default_reviewer is this profile. Name a different profile, or the implementer reviews its own card.")]
+    if reviewer is None or not reviewer.config_found:
+        return [Finding(Level.ERROR, "reviewer-not-found",
+                        f"default_reviewer names `{facts.default_reviewer}`, and no profile with that name has a config.yaml.")]
+    if roles_of(reviewer) != [Role.REVIEW]:
+        return [Finding(Level.ERROR, "reviewer-without-role",
+                        f"default_reviewer names `{facts.default_reviewer}`, and that profile does not load `{qualified(Role.REVIEW.value)}` as its one role.")]
+    return []
 
 
 def hermes_root(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -106,15 +126,7 @@ def hermes_root(env: Optional[Mapping[str, str]] = None) -> Path:
 
 
 def profile_dir(root: Path, name: str) -> Path:
-    return root if name == DEFAULT_PROFILE else root / "profiles" / name
-
-
-def _strings(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [part.strip() for part in value.split(",") if part.strip()]
-    if isinstance(value, (list, tuple)):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return []
+    return root if same_profile(name, DEFAULT_PROFILE) else root / "profiles" / name
 
 
 def _section(config: Any, *keys: str) -> Any:
@@ -133,7 +145,20 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
     if not config_path.is_file():
         return ProfileFacts(name=name, config_found=False)
     config = YAML(typ="safe").load(config_path.read_text(encoding="utf-8")) or {}
-    skills_dir = directory / "plugins" / PLUGIN / "skills"
+
+    not_lists: list[str] = []
+
+    def strings(*keys: str) -> list[str]:
+        value = _section(config, *keys)
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            not_lists.append(".".join(keys))
+            return []
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+    plugin_dir = directory / "plugins" / PLUGIN
+    skills_dir = plugin_dir / "skills"
     installed = frozenset(
         child.name for child in skills_dir.iterdir() if (child / "SKILL.md").is_file()
     ) if skills_dir.is_dir() else frozenset()
@@ -141,26 +166,40 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
     return ProfileFacts(
         name=name,
         config_found=True,
-        plugins_enabled=frozenset(_strings(_section(config, "plugins", "enabled"))),
-        plugins_disabled=frozenset(_strings(_section(config, "plugins", "disabled"))),
+        plugins_enabled=frozenset(strings("plugins", "enabled")),
+        plugins_disabled=frozenset(strings("plugins", "disabled")),
+        plugin_loadable=(plugin_dir / "plugin.yaml").is_file() and (plugin_dir / "__init__.py").is_file(),
         installed_skills=installed,
-        auto_load=tuple(_strings(_section(config, "skills", "auto_load"))),
-        skills_disabled=frozenset(_strings(_section(config, "skills", "disabled"))),
+        auto_load=tuple(strings("skills", "auto_load")),
+        skills_disabled=frozenset(strings("skills", "disabled")),
         default_reviewer=reviewer.strip() if isinstance(reviewer, str) else "",
+        not_lists=tuple(not_lists),
     )
 
 
 def role_profiles(root: Path) -> list[str]:
-    """Profiles whose skills.auto_load names any conveyor skill."""
+    """Profiles that load a conveyor skill, plus each profile one of them names as default_reviewer.
+
+    A reviewer that lost its skills.auto_load loads no conveyor skill, so the implementer that
+    names it is the only way to find it.
+    """
     names = [DEFAULT_PROFILE]
     profiles = root / "profiles"
     if profiles.is_dir():
         names += sorted(child.name for child in profiles.iterdir() if child.is_dir())
     prefix = f"{PLUGIN}:"
-    return [
-        name for name in names
-        if any(skill.startswith(prefix) for skill in read_profile(root, name).auto_load)
-    ]
+    found: list[str] = []
+    for name in names:
+        facts = read_profile(root, name)
+        if any(skill.startswith(prefix) for skill in facts.auto_load):
+            found.append(name)
+            if facts.default_reviewer:
+                found.append(facts.default_reviewer)
+    unique: list[str] = []
+    for name in found:
+        if not any(same_profile(name, seen) for seen in unique):
+            unique.append(name)
+    return unique
 
 
 @dataclass(frozen=True)
@@ -178,7 +217,8 @@ def run(root: Path, names: list[str]) -> list[Report]:
     reports = []
     for name in names or role_profiles(root):
         facts = read_profile(root, name)
-        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(check_profile(facts))))
+        reviewer = read_profile(root, facts.default_reviewer) if facts.default_reviewer else None
+        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(check_profile(facts, reviewer))))
     return reports
 
 
@@ -212,7 +252,7 @@ def render_json(reports: list[Report]) -> str:
 def setup_parser(subparser) -> None:
     commands = subparser.add_subparsers(dest="conveyor_command")
     doctor = commands.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
-    doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: every profile that auto-loads a conveyor skill.")
+    doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: each profile that auto-loads a conveyor skill, and each default_reviewer they name.")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     subparser.set_defaults(func=handle)
 

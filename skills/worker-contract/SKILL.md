@@ -6,6 +6,8 @@ license: MIT
 
 # Worker contract
 
+This skill applies when the dispatcher started you for a Kanban card. In any other session it asks for no action.
+
 You work one Kanban card with no human in the session. The card body is the **brief**. The Kanban guidance already in your context covers the lifecycle: orient, heartbeat, block, hand off. This skill adds how to read the brief, the limits that always hold, and the evidence your handoff carries.
 
 ## Read the brief
@@ -50,7 +52,7 @@ When `ACCEPTANCE` lists its own failure cases, that list replaces this one. Data
 
 ## Evidence in every handoff
 
-Your final Kanban call carries evidence a reader can check again. Put it in `metadata`:
+Your final Kanban call carries evidence a reader can check again. Put it in `metadata`. `kanban_request_changes` takes no metadata, so a reviewer who returns a card puts the evidence in the `kanban_comment` that lists the findings.
 
 | Key | Content |
 |---|---|

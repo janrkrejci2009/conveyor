@@ -13,8 +13,9 @@ Two other skills are in your context. `sdlc-review` gives the Kanban review rite
 ## 1. Pin what you review
 
 1. Call `kanban_show`. Read the brief and the latest `review_requested` handoff.
-2. In the workspace, run `git rev-parse HEAD`. Compare it with the handoff's `head_sha`. If they differ, review `HEAD` and report both values.
-3. Read the diff with `git diff <base>...HEAD`.
+2. In the workspace, run `git status --short` and `git rev-parse HEAD`. You review the handoff's `head_sha` on a clean working tree.
+3. If `HEAD` differs from `head_sha`, or the working tree has uncommitted changes, the handoff does not describe the workspace. Record that as a blocking finding with both values, and go to step 5.
+4. Read the diff with `git diff <base>...HEAD`.
 
 This step is done when you can name the commit you review and list the changed paths. A changed path outside `SCOPE` is a blocking finding.
 
@@ -49,9 +50,11 @@ A blocking finding states where the defect is, how to reproduce it, why it break
 
 ## 5. Give the verdict
 
-- **Any blocking finding.** Post the findings with `kanban_comment`. Then call `kanban_request_changes`.
-- **No blocking finding.** Call `kanban_complete`. Put `review_outcome: "approved"`, `approved_head_sha`, `verify`, and `not_verified` in `metadata`. `approved_head_sha` is the commit you reviewed.
-- **The round is 4 or later.** Call `kanban_block` with the open findings and your recommendation. Three returned rounds mean the brief or the approach needs a human.
-- **A missing decision or prerequisite.** Call `kanban_block`.
+Take the first case that applies. Make one terminal call.
+
+1. **A human decision or an outside prerequisite is missing.** Call `kanban_block`.
+2. **A blocking finding remains, and three earlier rounds already returned this card.** Call `kanban_block` with the open findings and your recommendation. A fourth return means that the brief or the approach needs a human.
+3. **A blocking finding remains.** Post the findings with `kanban_comment`, with the commands you ran and their exit codes. Then call `kanban_request_changes`.
+4. **No blocking finding.** Call `kanban_complete`. Put `review_outcome: "approved"`, `approved_head_sha`, `verify`, and `not_verified` in `metadata`. `approved_head_sha` is the handoff's `head_sha`, which you checked in step 1.
 
 In round 2 and later, confirm that each earlier blocking finding is resolved, and review the code the correction changed.

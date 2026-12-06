@@ -55,8 +55,8 @@ This step is done when you have an exit code for each command. A command you cou
 ## 6. Hand off
 
 1. Read the whole diff with `git diff <base>...HEAD`. Every changed path is inside `SCOPE`. The diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
-2. If a commit on the branch ever held data that must stay private, rewrite the branch so that no commit carries the data.
-3. If the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
-4. Call `kanban_request_review` with the evidence `worker-contract` lists. Pass `reviewer` when the brief has a `REVIEWER` field.
+2. If a commit on the branch holds data that must stay private, and the branch was never pushed, rewrite the branch so that no commit carries the data. If the branch was pushed, block the card and say what was published. A rewrite does not remove published data.
+3. When the brief or the repository's `AGENTS.md` says that the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
+4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists. Pass `reviewer` when the brief has a `REVIEWER` field.
 
-The card is yours until a reviewer completes it. A reviewer returns the card to you when a finding blocks approval.
+After `kanban_request_review`, the card is yours until a reviewer completes it. A reviewer returns the card to you when a finding blocks approval.

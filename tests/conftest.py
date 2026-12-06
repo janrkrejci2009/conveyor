@@ -23,25 +23,24 @@ plugin_module = _load_plugin()
 ALL_SKILLS = ("implement", "review", "worker-contract")
 
 
-@pytest.fixture
-def plugin():
-    return plugin_module
+class Home:
+    """A Hermes home on disk. `add(name, ...)` writes one profile."""
 
+    def __init__(self, root: Path):
+        self.root = root
 
-@pytest.fixture
-def home(tmp_path):
-    """Build a Hermes home on disk. `add(name, ...)` writes one profile."""
-    root = tmp_path / "hermes"
-    root.mkdir()
-
-    def add(name, *, enabled=("conveyor",), disabled=(), auto_load=(), skills_disabled=(),
-            installed=ALL_SKILLS, default_reviewer=None, config=True):
-        directory = root if name == "default" else root / "profiles" / name
-        directory.mkdir(parents=True, exist_ok=True)
+    def add(self, name, *, enabled=("conveyor",), disabled=(), auto_load=(), skills_disabled=(),
+            installed=ALL_SKILLS, loadable=True, default_reviewer=None, config=True):
+        directory = self.root if name == "default" else self.root / "profiles" / name
+        plugin_dir = directory / "plugins" / "conveyor"
         for skill in installed:
-            skill_dir = directory / "plugins" / "conveyor" / "skills" / skill
-            skill_dir.mkdir(parents=True)
-            (skill_dir / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
+            (plugin_dir / "skills" / skill).mkdir(parents=True, exist_ok=True)
+            (plugin_dir / "skills" / skill / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
+        if loadable:
+            plugin_dir.mkdir(parents=True, exist_ok=True)
+            (plugin_dir / "plugin.yaml").write_text("name: conveyor\n", encoding="utf-8")
+            (plugin_dir / "__init__.py").write_text("", encoding="utf-8")
+        directory.mkdir(parents=True, exist_ok=True)
         if not config:
             return directory
         data = {
@@ -54,5 +53,14 @@ def home(tmp_path):
             YAML(typ="safe").dump(data, stream)
         return directory
 
-    add.root = root
-    return add
+
+@pytest.fixture
+def plugin():
+    return plugin_module
+
+
+@pytest.fixture
+def home(tmp_path):
+    root = tmp_path / "hermes"
+    root.mkdir()
+    return Home(root)

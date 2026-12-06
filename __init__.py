@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import doctor
-from .reviewer import fill_reviewer
+from .reviewer import REVIEW_TOOL, route_review
 
 SKILLS_DIR = Path(__file__).parent / "skills"
 
@@ -23,7 +23,14 @@ def register(ctx) -> None:
         ctx.register_skill(name, path)
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
-        return fill_reviewer(tool_name, args, ctx.get_config("default_reviewer", default=""))
+        if tool_name != REVIEW_TOOL:
+            return None
+        return route_review(
+            tool_name, args,
+            default_reviewer=ctx.get_config("default_reviewer", default=""),
+            profile=ctx.profile_name,
+            session_source=ctx.session_source(),
+        )
 
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_cli_command(
