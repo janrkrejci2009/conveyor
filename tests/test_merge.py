@@ -315,12 +315,12 @@ def test_reject_reason_and_file_never_hold_a_rejected_value(world, show_kwargs):
 
 def test_failing_gh_keeps_entry_pending_with_a_code_and_the_exit_code_only(world):
     queue(world.root)
-    (outcome,), _ = run(world, card_json(), gh=(1, "network down for bob@example.com"))
+    (outcome,), _ = run(world, card_json(), gh=(1, "network down for private-marker-7"))
     assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "gh-failed")
-    assert outcome.stderr == "network down for bob@example.com"
+    assert outcome.stderr == "network down for private-marker-7"
     data = json.loads(pending(world.root).read_text())
     assert (data["attempts"], data["last_error"], data["last_exit_code"]) == (1, "gh-failed", 1)
-    assert "bob@example.com" not in everything_on_disk(world.root)
+    assert "private-marker-7" not in everything_on_disk(world.root)
 
 
 def test_gh_timeout_retries_with_its_own_code(world):
