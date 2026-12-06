@@ -34,6 +34,8 @@ A **method skill** is any skill loaded in your session that is not a conveyor sk
 
 Replace a method step that assumes a human with a Kanban call. To ask a question, call `kanban_block`. To write the final reply, write the handoff summary. Open a pull request only as `implement` allows. Never merge.
 
+The native `sdlc-review` skill is a method skill that Hermes loads into every review run. It supplies round counting and review lenses only. The `review` skill's verdict call and its `metadata` win over any call that `sdlc-review` shows.
+
 When the two conflict on anything else, the brief wins, then the repository's `AGENTS.md`, then the method skill, then the conveyor default steps.
 
 ## Standing limits

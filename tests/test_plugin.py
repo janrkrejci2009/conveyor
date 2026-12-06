@@ -286,6 +286,16 @@ def test_worker_contract_states_the_precedence_of_a_conflict():
     ) in text.splitlines()
 
 
+def test_review_skill_blocks_approval_when_verify_changed_a_tracked_file():
+    text = (ROOT / "skills" / "review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "If a command changed a tracked file, that is a blocking finding that names the files." in text
+
+
+def test_worker_contract_ranks_the_review_skill_above_sdlc_review():
+    text = (ROOT / "skills" / "worker-contract" / "SKILL.md").read_text(encoding="utf-8")
+    assert "The `review` skill's verdict call and its `metadata` win over any call that `sdlc-review` shows." in text
+
+
 def test_readme_documents_every_doctor_finding_code():
     source = (ROOT / "doctor.py").read_text(encoding="utf-8")
     emitted = set(re.findall(r'(?:error\(|Finding\(Level\.\w+,\s*)"([a-z-]+)"', source))

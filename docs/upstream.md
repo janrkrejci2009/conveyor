@@ -13,10 +13,10 @@ This document lists what Hermes Agent does not provide for the conveyor plugin. 
 
 ### 1. Review requests and changes fire no Kanban hook
 
-Gap: No Kanban hook fires when a card moves to review through `kanban_request_review`, or back to the implementer through `kanban_request_changes`.
+Gap: No native Kanban hook fires when a card moves to review through `kanban_request_review`, or back to the implementer through `kanban_request_changes`. The generic `pre_tool_call` and `post_tool_call` hooks do fire for both tools, and conveyor uses those two.
 
 - Evidence: the Kanban hook names are listed at `hermes_cli/plugins.py:174` and `:188-189`. The bodies of `request_review` (`hermes_cli/kanban_db.py:3218`) and `request_changes` (`:3367`) contain no call to `_fire_task_hook` or `notify_task_updated`. The card-lifecycle hook calls are at `kanban_db.py:2161` (claim), `:2702` (complete) and `:3170` (block).
-- Generic `pre_tool_call` and `post_tool_call` do run for these tool names (`agent/tool_executor.py`, `tools/calls.py:192-196`). They receive the tool name and arguments, not the card transition.
+- Generic `pre_tool_call` and `post_tool_call` do run for these tool names (`agent/tool_executor.py`, `tools/calls.py:192-196`). They receive the tool name and arguments, not the card transition, and they fire before the tool commits, so conveyor cannot see whether the transition happened.
 - Conveyor workaround: `reviewer.py` and the `on_pre_tool_call` hook in `__init__.py` rewrite the reviewer argument of `kanban_request_review` before the handler runs. `stage_model.py` runs `set-model` from the same `pre_tool_call` hook before `kanban_request_review` and `kanban_request_changes` commit, and from `post_tool_call` when the call failed.
 - Smallest upstream change: fire `on_kanban_review_requested` and `on_kanban_changes_requested` after commit, with `task_id`, `run_id`, `implementer`, `reviewer` and `status`.
 
@@ -34,7 +34,7 @@ Gap: The model, provider and reasoning values on the card apply to the review ru
 
 - Evidence: `gateway/session_kanban.py:52` calls `kanban_launch_policy` for every claimed run, with no lane check. `kanban_launch_policy` (`:65-72`) copies `task.model_override`, `task.provider_override` and `task.reasoning_effort` from the card row. `hermes_cli/kanban_worker_preflight.py` `task_model` resolves the profile model only when no override is set.
 - The override persists after the review. A later implementer run on the same card uses it too (same code path; `set_model_override` at `hermes_cli/kanban_db.py:1446`).
-- Conveyor workaround: `stage_model.py` sets the card's override to `review_model` before `kanban_request_review` commits and restores the implementer's override before `kanban_request_changes` commits (`docs/review-model.md`). Without `review_model`, the review run uses the card's model (`README.md`, "Limits of version 0.1").
+- Conveyor workaround: `stage_model.py` sets the card's override to `review_model` before `kanban_request_review` commits and restores the implementer's override before `kanban_request_changes` commits. Do not switch the model by hand while a card is in review, because the restore overwrites the change. See `docs/review-model.md`. Without `review_model`, the review run uses the card's model (`README.md`, "Limits of version 0.1").
 - Smallest upstream change: a per-lane override, for example a `kanban.review_model` key, read in `kanban_launch_policy` when `_retry_status_for_run` (`hermes_cli/kanban_db.py`, `_retry_status_for_run`) returns `review` (the same test used at `gateway/session_kanban.py:45-47`).
 - Related open items: #138109, #128256, #128276.
 

@@ -108,9 +108,11 @@ Create the card with the native command. The model is a field of the card, so on
 ```bash
 hermes kanban create "Reject discounts outside 0 to 100" \
 	--body-file brief.md --assignee implementer \
-	--workspace worktree --branch card/discount-guard \
+	--workspace "worktree:/path/to/repo" --branch card/discount-guard \
 	--model <model> --provider <provider>
 ```
+
+Replace `/path/to/repo` with the absolute path of the repository. Hermes starts a new worktree at that repository's current `HEAD`, not at the base the brief names, so check out the base in the repository first. Without a path, Hermes uses the board's `default_workdir`, and it fails to start the card when the board has none.
 
 ## Choosing a method
 
@@ -134,10 +136,16 @@ For every run of one card, implementer and reviewer alike, repeat `--skill` when
 ```bash
 hermes kanban create "Reject discounts outside 0 to 100" \
 	--body-file brief.md --assignee implementer \
+	--workspace "worktree:/path/to/repo" --branch card/discount-guard \
 	--skill pstack:tdd --skill pstack:reflect
 ```
 
-conveyor does not check method skills, and `hermes conveyor doctor` looks at the conveyor skills only. A method skill whose name is missing is dropped with a warning in the Hermes log, and the run continues.
+conveyor does not check method skills, and `hermes conveyor doctor` looks at the conveyor skills only. Hermes treats a card's `--skill` entries in two ways:
+
+- If some entries cannot be loaded and at least one loads, Hermes skips the missing ones and the run continues. It does not stop the run, and the card gives no sign of the skipped skill.
+- If every entry is missing or disabled, the run fails with `kanban_skills_unavailable`.
+
+A skill missing from `skills.auto_load` is a separate case: the worker starts without it and Hermes logs a warning.
 
 ## What a handoff carries
 
@@ -155,7 +163,7 @@ Both role skills end with a Kanban call whose `metadata` a reader can check agai
 
 `hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile one of them names as `default_reviewer`. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
 
-A missing skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
+A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
 | Code | Level | Meaning |
 |---|---|---|
