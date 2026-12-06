@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+import conveyor
 from conveyor import merge
 
 SHA = "a" * 40
@@ -497,6 +498,7 @@ def test_run_queue_with_merging_disabled_returns_nothing(world):
 class Ctx:
     def __init__(self, config):
         self.config, self.hooks = config, {}
+        self.profile_name = "impl"
 
     def get_config(self, key, default=None):
         return self.config.get(key, default)
@@ -504,23 +506,35 @@ class Ctx:
     def register_hook(self, name, callback):
         self.hooks[name] = callback
 
+    def register_skill(self, name, path):
+        pass
+
+    def register_cli_command(self, name, help, setup_fn, handler_fn):
+        pass
+
+    def session_source(self):
+        return "kanban"
+
+    def dispatch_tool(self, name, args):
+        return "{}"
+
 
 def completed(ctx, **extra):
     ctx.hooks["kanban_task_completed"](
         task_id="t_1", profile_name="rev", board="main", assignee="rev", run_id=9, summary="done", **extra)
 
 
-def test_register_adds_only_the_completed_hook(monkeypatch, world):
+def test_register_installs_the_completed_hook(monkeypatch, world):
     monkeypatch.setenv("HERMES_HOME", str(world.root))
     ctx = Ctx({"merge_enabled": True})
-    merge.register(ctx)
-    assert list(ctx.hooks) == ["kanban_task_completed"]
+    conveyor.register(ctx)
+    assert "kanban_task_completed" in ctx.hooks
 
 
 def test_hook_with_merge_enabled_false_writes_nothing(monkeypatch, world):
     monkeypatch.setenv("HERMES_HOME", str(world.root))
     ctx = Ctx({})
-    merge.register(ctx)
+    conveyor.register(ctx)
     completed(ctx)
     assert not merge.queue_dir(world.root).exists()
 
@@ -529,7 +543,7 @@ def test_hook_twice_leaves_one_pending_file_under_the_hermes_root(monkeypatch, w
     profile_home = world.root / "profiles" / "rev"
     monkeypatch.setenv("HERMES_HOME", str(profile_home))
     ctx = Ctx({"merge_enabled": True})
-    merge.register(ctx)
+    conveyor.register(ctx)
     completed(ctx)
     completed(ctx)
     assert files(world.root, "pending") == ["main--t_1--9.json"]

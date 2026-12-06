@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 from . import doctor, merge, stage_model
 from .reviewer import REVIEW_TOOL, route_review
+
+log = logging.getLogger("conveyor")
 
 SKILLS_DIR = Path(__file__).parent / "skills"
 
@@ -42,9 +45,11 @@ def register(ctx) -> None:
     def comment(task: str, body: str) -> None:
         ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
 
-    def stage(call, tool_name, args, *extra) -> None:
+    changed: set[tuple[str, str]] = set()
+
+    def stage(call, tool_name, args, *extra) -> stage_model.Decision:
         try:
-            call(
+            return call(
                 tool_name, args, *extra,
                 settings=stage_model.read_settings(ctx.get_config),
                 own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
@@ -55,11 +60,15 @@ def register(ctx) -> None:
                 comment=comment,
             )
         except Exception:
-            pass
+            return stage_model.NOTHING
+
+    def remember(tool_name, decision) -> None:
+        if decision.action is not stage_model.Action.NOTHING:
+            changed.add((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
         if tool_name == stage_model.CHANGES_TOOL:
-            stage(stage_model.before_tool_call, tool_name, args)
+            remember(tool_name, stage(stage_model.before_tool_call, tool_name, args))
             return None
         if tool_name != REVIEW_TOOL:
             return None
@@ -75,29 +84,35 @@ def register(ctx) -> None:
         final = dict(args) if isinstance(args, dict) else {}
         if directive and directive.get("action") == "modify":
             final.update(directive.get("args") or {})
-        stage(stage_model.before_tool_call, tool_name, final)
+        remember(tool_name, stage(stage_model.before_tool_call, tool_name, final))
         return directive
 
     def on_post_tool_call(tool_name=None, args=None, result=None, **kwargs):
-        if tool_name in (REVIEW_TOOL, stage_model.CHANGES_TOOL):
+        if tool_name in (REVIEW_TOOL, stage_model.CHANGES_TOOL) and \
+                (os.environ.get("HERMES_KANBAN_TASK", ""), tool_name) in changed:
+            changed.discard((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
             stage(stage_model.after_tool_call, tool_name, args, result)
         return None
 
     def on_task_completed(task_id=None, profile_name=None, board=None, run_id=None, **kwargs):
+        def warn(step, error):
+            log.warning("conveyor: %s failed for board=%s card=%s run=%s: %s",
+                        step, board, task_id, run_id, type(error).__name__)
+
         try:
             name = board.strip() if isinstance(board, str) else ""
             stage_model.forget_card(
                 stage_model.state_dir(), name or os.environ.get("HERMES_KANBAN_BOARD", ""),
                 task_id.strip() if isinstance(task_id, str) else "",
             )
-        except Exception:
-            pass
+        except Exception as error:
+            warn("stage-model cleanup", error)
         try:
             if merge.settings_from(ctx.get_config).enabled:
                 merge.enqueue(doctor.hermes_root(), board=board, task_id=task_id, run_id=run_id,
                               profile_name=profile_name)
-        except Exception:
-            pass
+        except Exception as error:
+            warn("merge enqueue", error)
         return None
 
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
