@@ -4,20 +4,22 @@ conveyor is for people who run Hermes agents on their repositories and want each
 
 ## Quick start
 
-Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8 and 10 and the two `auth status` checks of step 3 need a network, a sign-in, or a live card, and have not been run end to end.
+Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8, 10 and 11, and the three sign-in checks of step 3, need a network, a sign-in, or a live card, and have not been run end to end.
 
-You need Hermes Agent 0.23.0 or newer, a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
+You need Hermes Agent 0.23.0 or newer (`hermes --version` prints it), a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
+
+Hermes keeps its files in `"${HERMES_HOME:-$HOME/.hermes}"`: the value of `HERMES_HOME` when you set it, `~/.hermes` when you do not. This README calls that directory the Hermes home. A profile lives in `profiles/<name>` under it. No command below needs the path, because `hermes` finds it.
 
 The example uses one big subscription and one small one. Claude, the big one, runs the implementer and the second reviewer. ChatGPT, the small one, runs the first reviewer, so a model from a different family checks the work first. The second reviewer is Opus rather than a security-focused Sonnet, because conveyor ships no security skill and the last check should use the strongest Claude model you have.
 
-1. Get conveyor and go to the checkout. Use the address of the conveyor repository.
+1. Get conveyor and go to the checkout. The repository is not published yet. Once it is, its address will be `https://github.com/<owner>/conveyor`, and this clones it. If you already have a local checkout, skip the clone and `cd` into it.
 
    ```bash
-   git clone <conveyor repository URL> conveyor
+   git clone https://github.com/<owner>/conveyor
    cd conveyor
    ```
 
-2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile.
+2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile. It also shares the default profile's logins and subscriptions, so the new profiles are signed in when the default profile is.
 
    ```bash
    hermes profile create implementer --clone
@@ -25,7 +27,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes profile create reviewer-opus --clone
    ```
 
-3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then check that the reviewers can reach their sign-ins.
+3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then ask each profile's model for one reply. Doctor in step 9 reads configuration files only. It does not check sign-in or model access, so this is the only check that does.
 
    ```bash
    hermes -p implementer config set model.provider anthropic
@@ -34,17 +36,18 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes -p reviewer-gpt config set model.default gpt-6.2-sol
    hermes -p reviewer-opus config set model.provider anthropic
    hermes -p reviewer-opus config set model.default claude-opus-5-5
-   hermes -p reviewer-gpt auth status openai-codex
-   hermes -p reviewer-opus auth status anthropic
+   hermes -p implementer chat -Q -q "Reply with: ok"
+   hermes -p reviewer-gpt chat -Q -q "Reply with: ok"
+   hermes -p reviewer-opus chat -Q -q "Reply with: ok"
    ```
 
-4. Install conveyor into the three profiles and enable it. The symlink points at this checkout, so an edit here reaches all three profiles. `hermes plugins install` takes a Git URL, not a local path, so use it instead once the repository is published: `hermes -p <profile> plugins install <Git URL> --enable`.
+   Each command prints a short reply that contains `ok`. When one fails or reports a login error, run `hermes -p <profile> model` and sign in to that profile's provider. Then run the check again. `hermes auth --help` lists the other credential commands, and `hermes -p <profile> auth status <provider>` shows one provider's state.
+
+4. Install conveyor into the three profiles and enable it. `hermes plugins install` accepts a Git URL, and a `file://` URL works too, so this installs a copy of the last commit of your local checkout. Uncommitted edits are not in the copy. After a new commit, run the loop again with `--force` added to the install command. When the repository is published, install from its address instead: `hermes -p <profile> plugins install https://github.com/<owner>/conveyor --enable`.
 
    ```bash
    for profile in implementer reviewer-gpt reviewer-opus; do
-     mkdir -p ~/.hermes/profiles/$profile/plugins
-     ln -sfn "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor
-     hermes -p $profile plugins enable conveyor
+     hermes -p $profile plugins install "file://$PWD" --enable
    done
    ```
 
@@ -75,7 +78,9 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes gateway run
    ```
 
-9. Check the setup from the implementer profile. The `conveyor` command exists only in profiles that have the plugin enabled, so the `-p` flag is required. Doctor exits 1 and names the fix for any profile with an error.
+   A working gateway prints the `Hermes Gateway Starting...` box and then waits. A line `No messaging platforms enabled` is a warning you can ignore, because conveyor needs no chat platform. In a second terminal, `hermes gateway status` prints `Gateway is running`. The gateway's built-in dispatcher (`kanban.dispatch_in_gateway`, on by default) looks for ready cards every 60 seconds (`kanban.dispatch_interval_seconds`), so a new card starts within about a minute.
+
+9. Check the setup from the implementer profile. The `conveyor` command exists only in profiles that have the plugin enabled, so the `-p` flag is required. Doctor exits 1 and names the fix for any profile with an error. Doctor checks configuration only. It does not check sign-in or model access, which is what step 3 does.
 
    ```bash
    hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus
@@ -109,6 +114,8 @@ The example uses one big subscription and one small one. Claude, the big one, ru
     ```
 
     Hermes starts the worktree at the repository's current HEAD, not at the base the brief names, so check out the base branch first. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor returns the card to the implementer for a short relay run, which hands it to reviewer-opus. The card is done when reviewer-opus approves.
+
+11. Optional: merge approved pull requests. This does nothing until you set `merge_enabled`, list your repository in `merge_repos`, and schedule `hermes conveyor merge run`. It needs `gh` logged in and `gitleaks` on the `PATH`. [docs/merge.md](docs/merge.md) gives the settings and the launchd, systemd, and Hermes cron schedules.
 
 ## How the parts fit
 
