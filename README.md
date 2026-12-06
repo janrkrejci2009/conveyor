@@ -1,0 +1,163 @@
+# conveyor
+
+Skill packs such as pstack teach an agent how to work in a session with you. conveyor runs that work through the [Hermes Agent](https://github.com/NousResearch/hermes-agent) Kanban, where no human is in the session.
+
+Version 0.1 gives you three things:
+
+- Three skills written for Kanban workers: `worker-contract`, `implement`, and `review`.
+- `hermes conveyor doctor`, which checks that each role profile loads its skills.
+- A default reviewer, so that a card never goes to review under the profile that implemented it.
+
+conveyor uses only the public plugin API and the native Kanban tools. It was built and tested against Hermes Agent 0.23.6.
+
+## How the parts fit
+
+A profile is a role. A card is a task.
+
+| Part | Holds |
+|---|---|
+| Profile | The role skills, in `skills.auto_load`. Tools and permissions. |
+| Card | The brief in the card body. The model, the provider, and the reasoning effort, in the card's native fields. |
+| Plugin | The skills, the doctor check, and the default reviewer. |
+
+One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
+
+The role lives in the profile for a reason. Hermes passes a card's `skills` to every run on that card, the review run included. A card that listed `implement` would hand the implementer's instructions to its own reviewer.
+
+## Set up two role profiles
+
+Hermes loads a user plugin from the plugins directory of the profile that runs it. Install conveyor in each role profile.
+
+1. Create the profiles. This example clones your active profile, so the new profiles keep its model login.
+
+	```bash
+	hermes profile create implementer --clone
+	hermes profile create reviewer --clone
+	```
+
+2. Put the plugin in each profile and enable it. From a local checkout of this repository:
+
+	```bash
+	for profile in implementer reviewer; do
+		mkdir -p ~/.hermes/profiles/$profile/plugins
+		ln -s "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor
+		hermes -p $profile plugins enable conveyor
+	done
+	```
+
+3. Give each profile its role. In `~/.hermes/profiles/implementer/config.yaml`:
+
+	```yaml
+	skills:
+	  auto_load:
+	    - conveyor:worker-contract
+	    - conveyor:implement
+	```
+
+	In `~/.hermes/profiles/reviewer/config.yaml`, list `conveyor:worker-contract` and `conveyor:review`.
+
+4. Name the default reviewer in the implementer profile.
+
+	```bash
+	hermes -p implementer config set plugins.entries.conveyor.settings.default_reviewer reviewer
+	```
+
+5. In the config of the profile that runs your dispatcher, add both profiles to `kanban.dispatch_profiles` and set `kanban.review_dispatch: true`.
+
+6. Check the result.
+
+	```bash
+	hermes -p implementer conveyor doctor
+	```
+
+	```text
+	OK   implementer (implement)
+	OK   reviewer (review)
+	```
+
+## Write a card
+
+The card body is the brief. A worker cannot ask you a question, so the brief has to answer it.
+
+```text
+GOAL        apply_discount rejects a percent outside the range 0 to 100.
+SCOPE       pricing.py and tests/test_pricing.py. No other file.
+ACCEPTANCE
+- apply_discount(200, 101) raises ValueError.
+- apply_discount(200, -1) raises ValueError.
+- apply_discount(200, 25) still returns 150.
+VERIFY      python3 -m unittest discover -s tests -v
+CONTEXT     Bug report: a 150 percent coupon produced a negative price. The base branch is main.
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `GOAL` | Yes | The outcome, in one sentence. |
+| `ACCEPTANCE` | Yes | Checkable criteria, one per line. |
+| `VERIFY` | Yes, unless the repository's `AGENTS.md` names a verification command | Exact commands that prove the work. |
+| `SCOPE` | No | Paths the worker may write. |
+| `CONTEXT` | No | Pointers to files, pull requests, and parent cards. |
+| `REVIEWER` | No | The profile that reviews this card. Overrides the default reviewer. |
+| `FORBIDDEN` | No | Bans for this card. |
+
+A worker blocks a card whose brief has no `GOAL` or no `ACCEPTANCE`.
+
+Create the card with the native command. The model is a field of the card, so one profile can run different models on different cards.
+
+```bash
+hermes kanban create "Reject discounts outside 0 to 100" \
+	--body-file brief.md --assignee implementer \
+	--workspace worktree --branch card/discount-guard \
+	--model <model> --provider <provider>
+```
+
+## What a handoff carries
+
+Both role skills end with a Kanban call whose `metadata` a reader can check again.
+
+| Key | Written by | Content |
+|---|---|---|
+| `branch`, `base`, `head_sha` | Implementer | The card's branch, its base, and the commit at handoff. |
+| `verify` | Both | Each `VERIFY` command the worker ran, with its exit code. |
+| `acceptance` | Implementer | One line per criterion, with the test or command that satisfies it. |
+| `not_verified` | Both | Each thing the worker could not check, with the reason. |
+| `review_outcome`, `approved_head_sha` | Reviewer | The verdict and the commit the reviewer approved. |
+
+## Doctor findings
+
+`hermes conveyor doctor [profile ...] [--json]` checks every profile whose `skills.auto_load` names a conveyor skill, or the profiles you name. It exits with code 1 when any profile has an error.
+
+A missing skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
+
+| Code | Level | Meaning |
+|---|---|---|
+| `no-config` | error | The profile has no `config.yaml`. |
+| `plugin-not-enabled` | error | `conveyor` is not in `plugins.enabled`. |
+| `plugin-disabled` | error | `conveyor` is in `plugins.disabled`. |
+| `plugin-not-installed` | error | The profile has no `plugins/conveyor/skills` directory. |
+| `no-role` | error | `skills.auto_load` names neither role skill. |
+| `two-roles` | error | `skills.auto_load` names both role skills. |
+| `skill-not-loaded` | error | `skills.auto_load` does not list a required skill. |
+| `skill-missing` | error | The installed plugin lacks a required skill. |
+| `skill-disabled` | error | A required skill is in `skills.disabled`. |
+| `self-review` | error | `default_reviewer` is the implementer profile itself. |
+| `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. |
+
+Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
+
+## Limits of version 0.1
+
+- The review run uses the card's model. To review with a different model, run `hermes kanban set-model <card> <model>` while the card waits in review.
+- conveyor does not merge. A reviewer records `approved_head_sha`, and you merge that commit.
+- A card has one reviewer. A chain of reviewers on one card is not supported yet.
+
+## Run the tests
+
+```bash
+uv run --no-project --python 3.12 --with pytest --with "ruamel.yaml==0.18.16" python -m pytest tests -q
+hermes plugins validate .
+```
+
+## Credits and license
+
+conveyor is MIT licensed. Its skills adapt ideas from pstack by Lauren Tan and from Matt Pocock's skills. [NOTICE.md](NOTICE.md) lists what came from where.
