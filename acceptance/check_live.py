@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-HOP = re.compile(r"^conveyor: approved by (\S+) at ([0-9a-f]{7,40}); review (\d+) of (\d+) passes to (\S+)$")
+HOP = re.compile(r"^conveyor: approved by (\S+) at ([0-9a-f]{7,40}); the implementer hands the card to (\S+)$")
 HOP_PREFIX = "conveyor: approved by"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 MERGED = "MERGED"
@@ -72,8 +72,6 @@ class Hop:
     """A `conveyor: approved by` return: one reviewer's approval that passed the card on."""
     reviewer: str
     head_sha: str
-    number: int
-    total: int
     next_reviewer: str
 
 
@@ -133,7 +131,7 @@ def hops_of(card: Card) -> tuple[Hop, ...]:
     for event in card.events_of("changes_requested"):
         match = HOP.match(_text(event.payload.get("reason")))
         if match:
-            hops.append(Hop(match[1], match[2], int(match[3]), int(match[4]), match[5]))
+            hops.append(Hop(match[1], match[2], match[3]))
     return tuple(hops)
 
 
@@ -183,11 +181,15 @@ def check_chain(card: Card, models: Mapping[int, Optional[str]]) -> list[Fact]:
         final_ok and len(names) >= 2 and len(set(names)) == len(names) and implementer not in names,
         f"final run approved {final_sha or 'nothing'}; approvals at that commit by {names}"))
 
-    numbered = [(hop.number, hop.total) for hop in same] == [(index + 1, len(same) + 1) for index in range(len(same))]
+    proof = final.metadata.get("conveyor_chain") if final else None
+    proof = proof if isinstance(proof, Mapping) else {}
     passed_on = [hop.next_reviewer for hop in same] == names[1:]
+    in_order = (list(proof.get("approvals") or []) == names == list(proof.get("chain") or [])
+                and proof.get("head_sha") == final_sha)
     facts.append(Fact("the approvals came in review order, each handing the card to the next reviewer",
-                      numbered and passed_on,
-                      f"hops {[(hop.number, hop.total, hop.next_reviewer) for hop in same]}, reviewers {names}"))
+                      passed_on and in_order,
+                      f"hops {[(hop.reviewer, hop.next_reviewer) for hop in same]}, reviewers {names}, "
+                      f"completion proof {dict(proof)}"))
 
     facts.append(_returns_fact(card, implementer))
 

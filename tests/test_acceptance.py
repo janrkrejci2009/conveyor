@@ -64,14 +64,15 @@ RETURN_ROUND_MODELS = {14: "haiku", 15: "sonnet", 16: "haiku", 17: "sonnet"}
 
 
 def hop_reason(reviewer, sha, number, total, following):
-    return f"conveyor: approved by {reviewer} at {sha}; review {number} of {total} passes to {following}"
+    return f"conveyor: approved by {reviewer} at {sha}; the implementer hands the card to {following}"
 
 
 def chain_card(*, final_profile="sec", final_sha=SHA, hop_sha=SHA, hop_next="sec", hop_implementer="impl",
                extra_runs=(), task="t_bbbbbbbb", creator=None, status="done"):
     runs = [run(1, "impl", "review_requested", head_sha=SHA, pr=PR),
             run(2, "qa", "changes_requested"),
-            run(3, final_profile, "completed", review_outcome="approved", approved_head_sha=final_sha, head_sha=SHA, pr=PR),
+            run(3, final_profile, "completed", review_outcome="approved", approved_head_sha=final_sha, head_sha=SHA, pr=PR,
+                conveyor_chain={"chain": ["qa", final_profile], "head_sha": final_sha, "approvals": ["qa", final_profile]}),
             *extra_runs]
     events = [event("changes_requested", 2, reason=hop_reason("qa", hop_sha, 1, 2, hop_next),
                     implementer=hop_implementer, reviewer="qa", status="ready")]
@@ -162,7 +163,8 @@ def test_a_return_by_the_later_reviewer_passes_when_the_implementer_ran_next():
                     run(3, "sec", "changes_requested"),
                     run(4, "impl", "review_requested", head_sha=SHA, pr=PR),
                     run(5, "qa", "changes_requested"),
-                    run(6, "sec", "completed", review_outcome="approved", approved_head_sha=SHA, pr=PR)]
+                    run(6, "sec", "completed", review_outcome="approved", approved_head_sha=SHA, pr=PR,
+                        conveyor_chain={"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]})]
     card["events"] = [item for item in card["events"] if item["kind"] != "changes_requested"] + [
         event("changes_requested", 2, reason=hop_reason("qa", OTHER, 1, 2, "sec"), implementer="impl", reviewer="qa"),
         returned,
