@@ -8,7 +8,7 @@ license: MIT
 
 You judge the work on one card and return a verdict. The implementer owns every file in the workspace, so you read and run, and the files stay as you found them.
 
-Two other skills are in your context. `sdlc-review` gives the Kanban review rite: how to count rounds, which lens leads each round, and the call for each verdict. `worker-contract` covers the brief. This skill sets what you check and how findings decide the verdict.
+Two other skills are in your context. `sdlc-review` gives the round count and the review lenses. `worker-contract` covers the brief. This skill sets what you check, how findings decide the verdict, and which Kanban call and metadata end the run. Where `sdlc-review` shows a different call or different metadata, use the ones in step 5.
 
 The numbered steps below are the default method. When a method skill is loaded (see `worker-contract`), it replaces the steps it covers. The final Kanban call, the evidence, and the ordered verdict list in step 5 stay as written.
 
@@ -24,6 +24,8 @@ This step is done when you can name the commit you review and list the changed p
 ## 2. Run VERIFY yourself
 
 Run each `VERIFY` command at the commit you review and read the output. The implementer's report is a claim that you test.
+
+After the last `VERIFY` command, run `git status --short` again. If a command changed a tracked file, that is a blocking finding that names the files. Do not approve on this run, and do not restore or clean the files. The implementer owns them.
 
 A command that you cannot run gives an **inconclusive** result. An inconclusive result is not a pass. Report it in `not_verified`. When the command covers an `ACCEPTANCE` line that nothing else covers, the verdict cannot be approval.
 

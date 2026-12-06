@@ -57,7 +57,7 @@ This step is done when you have an exit code for each command. A command you cou
 ## 6. Hand off
 
 1. Read the whole diff with `git diff <base>...HEAD`. Confirm that every changed path is inside `SCOPE`. Confirm that the diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
-2. If a commit on the branch holds data that must stay private, and the branch was never pushed, rewrite the branch so that no commit carries the data. If the branch was pushed, block the card and say what was published. A rewrite does not remove published data.
+2. Before you push, read the patch of every outgoing commit with `git log -p <base>..HEAD`. A commit that adds private data and a later commit that removes it both publish the data, and the final diff shows neither. If any commit holds data that must stay private, do not push. If the branch was never pushed, rewrite it so that no commit carries the data, then repeat this check. If the branch was already pushed, block the card. In your comment name only the commit and the path, never the data. A rewrite does not remove published data.
 3. When the brief or the repository's `AGENTS.md` says that the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
 4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists. Pass `reviewer` when the brief has a `REVIEWER` field.
 

@@ -24,7 +24,9 @@ The implementer's profile is the only one that reads these settings. The conveyo
 
 ## Why the change happens before the tool call
 
-Hermes reads a card's model override once, when it admits a run. After `kanban_request_review` commits, the dispatcher may claim the card within seconds, and one `hermes kanban show` takes several seconds. A change made after the commit can lose that race. So conveyor changes the override in the `pre_tool_call` hook, before the tool commits, and uses `post_tool_call` only to undo the change when the tool failed. Hermes allows a `pre_tool_call` callback 30 seconds and blocks the tool call when it runs out, so each subprocess has a 12 second timeout.
+Hermes reads a card's model override once, when it admits a run. After `kanban_request_review` commits, the dispatcher may claim the card within seconds, and one `hermes kanban show` takes several seconds. A change made after the commit can lose that race. So conveyor changes the override in the `pre_tool_call` hook, before the tool commits, and uses `post_tool_call` only to undo the change when the tool failed. Hermes allows a `pre_tool_call` callback 30 seconds by default and blocks the tool call when it runs out, so each subprocess has a 12 second timeout.
+
+Keep `plugins.hook_callback_timeout` at 30 seconds or more. When the callback runs past a shorter timeout, Hermes blocks the handoff while conveyor's `set-model` call is still running. That call can finish late and leave the card on the review model with no review transition. A shorter budget also leaves no time to post the failure comment described below.
 
 ## What happens at each step
 
@@ -46,6 +48,7 @@ A failed `set-model` or `show` never stops the tool call. The hook posts one `ka
 - **The reviewer profile needs credentials for the review provider.** The review run uses the reviewer profile's credentials, not the implementer's.
 - **A fallback chain in the reviewer profile can hide missing credentials.** If the reviewer profile lacks credentials for the review provider and has a fallback provider chain configured, Hermes may silently run the review on another provider. Check the card's run to see which model ran.
 - **Reasoning effort is not set.** No `hermes kanban` command or Kanban tool sets a card's reasoning effort after the card exists, so conveyor leaves it alone.
+- **`plugins.hook_callback_timeout` must stay at 30 seconds or more.** See "Why the change happens before the tool call".
 - A card keeps one override for all runs. Any change you make to the card's model by hand while it is in review is overwritten when the card is returned.
 
 ## Where the state files are
