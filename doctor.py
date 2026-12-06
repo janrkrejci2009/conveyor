@@ -116,6 +116,11 @@ def _check_default_reviewer(facts: ProfileFacts, reviewer: Optional[ProfileFacts
     if roles_of(reviewer) != [Role.REVIEW]:
         return [Finding(Level.ERROR, "reviewer-without-role",
                         f"default_reviewer names `{facts.default_reviewer}`, and that profile does not load `{qualified(Role.REVIEW.value)}` as its one role.")]
+    broken = [finding.code for finding in check_profile(reviewer) if finding.level is Level.ERROR]
+    if broken:
+        return [Finding(Level.ERROR, "reviewer-broken",
+                        f"default_reviewer names `{facts.default_reviewer}`, and that profile has errors: {', '.join(broken)}. "
+                        f"Run `hermes {PLUGIN} doctor {facts.default_reviewer}`.")]
     return []
 
 

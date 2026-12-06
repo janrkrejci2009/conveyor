@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import doctor
@@ -30,6 +31,7 @@ def register(ctx) -> None:
             default_reviewer=ctx.get_config("default_reviewer", default=""),
             profile=ctx.profile_name,
             session_source=ctx.session_source(),
+            own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
         )
 
     ctx.register_hook("pre_tool_call", on_pre_tool_call)

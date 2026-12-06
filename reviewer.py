@@ -22,10 +22,14 @@ def _same(left: str, right: str) -> bool:
     return left.lower() == right.lower()
 
 
-def route_review(tool_name: Any, args: Any, *, default_reviewer: Any, profile: Any, session_source: Any) -> Optional[dict]:
+def route_review(tool_name: Any, args: Any, *, default_reviewer: Any, profile: Any, session_source: Any, own_task: Any = "") -> Optional[dict]:
     """Return a pre_tool_call directive, or None to leave the call as it is."""
     default, own = _text(default_reviewer), _text(profile)
     if tool_name != REVIEW_TOOL or not default or session_source != WORKER_SESSION:
+        return None
+    target = _text(args.get("task_id")) if isinstance(args, dict) else ""
+    mine = _text(own_task)
+    if target and mine and target != mine:
         return None
     named = _text(args.get("reviewer")) if isinstance(args, dict) else ""
     if named:
@@ -37,5 +41,9 @@ def route_review(tool_name: Any, args: Any, *, default_reviewer: Any, profile: A
             }
         return None
     if own and _same(default, own):
-        return None
+        return {
+            "action": "block",
+            "message": "default_reviewer names this same profile, so Hermes would send the review back to the implementer. "
+                       "The operator must set plugins.entries.conveyor.settings.default_reviewer to a different profile.",
+        }
     return {"action": "modify", "args": {"reviewer": default}}

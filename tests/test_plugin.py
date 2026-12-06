@@ -17,6 +17,11 @@ REFUSE = {
     "message": "`IMPL` implemented this card and cannot review it. "
                "Call kanban_request_review again with no reviewer, or with the REVIEWER the brief names.",
 }
+SAME = {
+    "action": "block",
+    "message": "default_reviewer names this same profile, so Hermes would send the review back to the implementer. "
+               "The operator must set plugins.entries.conveyor.settings.default_reviewer to a different profile.",
+}
 
 
 class FakeContext:
@@ -76,7 +81,7 @@ def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin):
         ("kanban_request_review", {"reviewer": "impl"}, "", "impl", "kanban", None),
         ("kanban_request_review", {"summary": "s"}, "", "impl", "kanban", None),
         ("kanban_request_review", {"summary": "s"}, None, "impl", "kanban", None),
-        ("kanban_request_review", {"summary": "s"}, "Impl", "impl", "kanban", None),
+        ("kanban_request_review", {"summary": "s"}, "Impl", "impl", "kanban", SAME),
         ("kanban_request_review", {"summary": "s"}, "rev", "impl", "cli", None),
         ("kanban_request_review", {"summary": "s"}, "rev", "impl", "", None),
         ("kanban_complete", {"summary": "s"}, "rev", "impl", "kanban", None),
@@ -84,6 +89,39 @@ def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin):
 )
 def test_route_review(tool, args, default, profile, source, expected):
     assert route_review(tool, args, default_reviewer=default, profile=profile, session_source=source) == expected
+
+
+@pytest.mark.parametrize(
+    "args, own_task, expected",
+    [
+        ({"task_id": "t2", "summary": "s"}, "t1", None),
+        ({"task_id": "t1", "summary": "s"}, "t1", FILL),
+        ({"task_id": "t2", "summary": "s"}, "", FILL),
+        ({"summary": "s"}, "t1", FILL),
+        ({"task_id": "t2", "reviewer": "IMPL"}, "t1", None),
+    ],
+)
+def test_route_review_leaves_another_card_alone(args, own_task, expected):
+    result = route_review("kanban_request_review", args, default_reviewer="rev", profile="impl",
+                          session_source="kanban", own_task=own_task)
+    assert result == expected
+
+
+def test_default_reviewer_equal_to_own_profile_blocks_a_call_with_no_reviewer():
+    result = route_review("kanban_request_review", {"summary": "s"}, default_reviewer="IMPL", profile="impl",
+                          session_source="kanban", own_task="t1")
+    assert result == SAME
+
+
+def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch):
+    ctx = FakeContext(settings={"default_reviewer": "rev"})
+    plugin.register(ctx)
+    hook = ctx.hooks["pre_tool_call"]
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
+    assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) is None
+    assert hook(tool_name="kanban_request_review", args={"task_id": "t1"}) == FILL
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) == FILL
 
 
 def frontmatter(skill_dir):

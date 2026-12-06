@@ -89,6 +89,24 @@ def test_default_reviewer_that_is_another_implementer_fails(home):
     assert codes(home, "impl") == ["reviewer-without-role"]
 
 
+def test_reviewer_with_its_own_errors_fails_the_implementer(home):
+    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("rev", auto_load=REVIEW, enabled=(), loadable=False)
+    (report,) = doctor.run(home.root, ["impl"])
+    assert report.ok is False
+    assert [(f.code, f.message) for f in report.findings] == [(
+        "reviewer-broken",
+        "default_reviewer names `rev`, and that profile has errors: plugin-not-enabled, plugin-not-installed. "
+        "Run `hermes conveyor doctor rev`.",
+    )]
+
+
+def test_reviewer_without_role_takes_precedence_over_reviewer_broken(home):
+    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("rev", auto_load=[], enabled=())
+    assert codes(home, "impl") == ["reviewer-without-role"]
+
+
 def test_default_profile_lives_at_the_root(home):
     home.add("default", auto_load=REVIEW)
     (report,) = doctor.run(home.root, ["default"])

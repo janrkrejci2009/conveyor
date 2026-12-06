@@ -144,6 +144,7 @@ A missing skill does not stop a Hermes worker. The worker starts without the ski
 | `self-review` | error | `default_reviewer` is the implementer profile itself. |
 | `reviewer-not-found` | error | `default_reviewer` names a profile that has no `config.yaml`. |
 | `reviewer-without-role` | error | `default_reviewer` names a profile whose one role is not `review`. |
+| `reviewer-broken` | error | `default_reviewer` names a review profile that has errors of its own. The message lists their codes. |
 | `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
@@ -155,6 +156,8 @@ The hook acts only in a Kanban worker session of a profile that sets `default_re
 - A `kanban_request_review` call with no reviewer gets the default reviewer.
 - A `kanban_request_review` call that names the worker's own profile is refused, with a message that tells the worker what to call instead.
 - A call that names another profile passes unchanged.
+- A `kanban_request_review` call with no reviewer, when `default_reviewer` is the worker's own profile, is refused, with a message that tells the operator to set `plugins.entries.conveyor.settings.default_reviewer` to a different profile.
+- A call whose `task_id` names another card than the worker's own (`HERMES_KANBAN_TASK`) passes unchanged.
 
 The hook does not know which review round a card is in. After a returned card, Hermes alone would send the next review to the reviewer that returned it. With `default_reviewer` set, the next review with no reviewer named goes to the default reviewer. To keep a card with one specific reviewer, put `REVIEWER` in the brief.
 
