@@ -140,7 +140,7 @@ def test_approval_by_the_last_reviewer_passes_through_and_is_recorded(make, runn
 def test_a_single_entry_chain_passes_its_approval_through(make, runner):
     assert hand_over(make("impl", ["qa"])) == {"action": "modify", "args": {"reviewer": "qa"}}
     assert complete(make("qa", ["qa"])) is None
-    assert runner.calls == []
+    assert [argv[4:] for argv, _ in runner.calls] == [["show", "t_1", "--json"]]
 
 
 def test_new_head_sha_resets_position_and_approvals(make):

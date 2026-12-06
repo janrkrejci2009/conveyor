@@ -2,6 +2,11 @@
 
 conveyor can run a card's review on a different model than the one that implemented it. No model decides this. A hook changes the card's model when the card enters review and puts the implementer's model back when the card is returned.
 
+There are two modes, and the `review_model` setting picks one.
+
+- **`review_model` set: one review model.** Every review in the chain runs on that model.
+- **`review_model` empty (the default): each reviewer uses its own model.** A card that the implementer pinned to a model keeps that pin for the implementer only. When the card enters review, conveyor clears the pin, so each reviewer profile runs on the model in its own `config.yaml` (`model.default`, with `model.provider`). When the card is returned, conveyor puts the pin back. A card with no pin is left alone, because it already uses each profile's own model.
+
 **Status: not yet run on a live card.** The behaviour below follows from the Hermes source and from unit tests with a fake command runner. Run one card through it before you rely on it.
 
 ## Settings
@@ -17,8 +22,8 @@ plugins:
         review_provider: openai-codex
 ```
 
-- `review_model`: the model the review runs on. Empty (the default) turns the feature off.
-- `review_provider`: the provider for that model. Optional.
+- `review_model`: the model every review runs on. Empty (the default) means each reviewer runs on its own profile's model.
+- `review_provider`: the provider for that model. Optional. Ignored when `review_model` is empty.
 
 The implementer's profile is the only one that reads these settings. The conveyor plugin must be enabled in the implementer's profile and in the reviewer's profile: the reviewer's profile restores the implementer's model, and it does not need `review_model` for that.
 
@@ -30,7 +35,7 @@ Keep `plugins.hook_callback_timeout` at 30 seconds or more. When the callback ru
 
 ## What happens at each step
 
-1. The implementer calls `kanban_request_review`. Before it commits, the hook checks that this is the worker's own card. If no state file exists, it reads the card's override with `hermes kanban show <task> --json` and writes the state file with the implementer's override (possibly empty) and the review override. Then it runs `hermes kanban --board <board> set-model <task> <review_model> --provider <review_provider>`, with the review override from the state file.
+1. The implementer calls `kanban_request_review`. Before it commits, the hook checks that this is the worker's own card. If no state file exists, it reads the card's override with `hermes kanban show <task> --json`. With `review_model` empty and no override on the card, it stops there: no state file, no `set-model`. Otherwise it writes the state file with the implementer's override (possibly empty) and the review override, which is empty when `review_model` is empty. Then it runs `hermes kanban --board <board> set-model <task> <review_model> --provider <review_provider>`, or `set-model <task> none` when the review override is empty.
 2. The tool commits. The reviewer's run is admitted after that, so it runs on the review model.
 3. The reviewer calls `kanban_request_changes`. Before it commits, the hook runs `set-model` with the implementer's override from the state file, or `set-model <task> none` if the card had none. It reads no setting, because the reviewer's profile usually has no `review_model`. With no state file it does nothing. The state file stays, because the card will enter review again.
 4. A later review request finds the state file and switches to the review override stored in it, with no `show`.
@@ -38,6 +43,12 @@ Keep `plugins.hook_callback_timeout` at 30 seconds or more. When the callback ru
 6. When the card is completed, the hook deletes the state file. The card keeps its last override. This is harmless: the card is done.
 
 The hook acts only for the worker's own card (a call with no `task_id`, or a `task_id` equal to the worker's own) and only in a Kanban worker session. A model change never decides whether the tool call goes ahead. The review chain check (`review_chain`) runs first: when it refuses the call, no model changes.
+
+## Doctor warning
+
+`hermes conveyor doctor` checks the model of each reviewer against the implementer's. It reports this warning:
+
+- `same-model-review`: the implementer's `model.default` and `model.provider` equal those of a `review_chain` entry while `review_model` is empty (the warning names the entry), or `review_model` equals the implementer's `model.default` (reported once). The review then runs on the model that wrote the code.
 
 ## When a model change fails
 

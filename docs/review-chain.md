@@ -49,6 +49,6 @@ A hop takes about 3.5 seconds per command. Each command has a 12 second limit, w
 ## Limits
 
 - The merge queue checks only the last reviewer's approval. An earlier reviewer's approval of a different commit is not seen by it.
-- The model switch of `review_model` runs only on tool calls. A hop runs commands, so the card keeps the model override it had during the review, which is the one the next reviewer needs.
+- The model change of the review (see [review-model.md](review-model.md)) runs only on tool calls. A hop runs commands, so the card keeps the override it had during the first review. With `review_model` set, that is the review model for every reviewer. With it empty, the card has no override, so each reviewer runs on its own profile's model.
 - The end-to-end chain has not run on a live card yet. The tests drive the callbacks with a fake command runner. The Hermes behavior this design relies on was checked by hand on Hermes 0.23.6: `request-changes` works while a review run is active, and `request-review` on a card in `ready` records the card's assignee as the implementer.
 - If a hop fails and no one runs the commands from the comment, the card waits with the implementer until someone does.

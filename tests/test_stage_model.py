@@ -276,12 +276,10 @@ def test_a_runner_that_raises_does_not_escape(ctx, monkeypatch):
     assert post(ctx, FAILED) is None
 
 
-@pytest.mark.parametrize("setup", ["off", "outside_worker", "other_card", "unrelated_tool"])
+@pytest.mark.parametrize("setup", ["outside_worker", "other_card", "unrelated_tool"])
 def test_no_model_change(ctx, runner, setup):
     tool, args = "kanban_request_review", {}
-    if setup == "off":
-        ctx.settings = {"review_model": ""}
-    elif setup == "outside_worker":
+    if setup == "outside_worker":
         ctx.source = "cli"
     elif setup == "other_card":
         args = {"task_id": "t_2"}
@@ -320,6 +318,53 @@ def test_completion_without_state_is_quiet(ctx):
     assert ctx.hooks["kanban_task_completed"](task_id="t_1", board="shop") is None
 
 
+def test_empty_review_model_clears_the_pinned_override_and_records_it(ctx, runner):
+    ctx.settings = {"review_model": "", "review_provider": "openai-codex"}
+    runner.current = shown("sonnet", "anthropic")
+    assert pre(ctx) is None
+    assert runner.calls == [(SHOW, 12), (TO_NONE, 12)]
+    assert json.loads(state_file().read_text()) == {
+        "implementer": {"model": "sonnet", "provider": "anthropic"},
+        "review": {"model": "", "provider": ""}}
+
+
+def test_return_after_a_cleared_review_restores_the_pinned_override(ctx, runner):
+    ctx.settings = {}
+    write_state({**STATE, "review": {"model": "", "provider": ""}})
+    pre(ctx, tool="kanban_request_changes")
+    assert runner.argvs == [TO_SONNET]
+
+
+def test_second_review_with_empty_review_model_clears_again_with_no_show(ctx, runner):
+    ctx.settings = {}
+    write_state({**STATE, "review": {"model": "", "provider": ""}})
+    pre(ctx)
+    assert runner.argvs == [TO_NONE]
+
+
+def test_empty_review_model_and_unpinned_card_runs_show_only_and_writes_no_state(ctx, runner):
+    ctx.settings = {}
+    assert pre(ctx) is None
+    assert runner.argvs == [SHOW]
+    assert not state_file().exists()
+    assert ctx.dispatched == []
+
+
+def test_failed_review_after_a_cleared_override_puts_the_pinned_one_back(ctx, runner):
+    ctx.settings = {}
+    runner.current = shown("sonnet", "anthropic")
+    pre(ctx)
+    runner.calls.clear()
+    post(ctx, FAILED)
+    assert runner.argvs == [TO_SONNET]
+
+
+def test_review_model_set_still_moves_a_pinned_card_to_it(ctx, runner):
+    runner.current = shown("sonnet", "anthropic")
+    pre(ctx)
+    assert runner.argvs == [SHOW, TO_REVIEW]
+
+
 def test_decide_before_names_the_actions():
     on = Settings("gpt-x", "openai-codex")
     state = State(Override("a", "b"), Override("c", ""))
@@ -330,7 +375,7 @@ def test_decide_before_names_the_actions():
     assert call(state=state) == Decision(Action.SWITCH, Override("c", ""))
     assert call(tool_name="kanban_request_changes", state=state, settings=Settings()) == Decision(
         Action.RESTORE, Override("a", "b"))
-    assert call(settings=Settings()) == Decision(Action.NOTHING)
+    assert call(settings=Settings()) == Decision(Action.SWITCH, Override(), record=True)
 
 
 def test_decide_after_undoes_only_a_failure():
@@ -340,6 +385,7 @@ def test_decide_after_undoes_only_a_failure():
         "own_task": "t_1", "session_source": "kanban", "state": state, **kw})
     assert call() == Decision(Action.RESTORE, Override("a", "b"))
     assert call(tool_name="kanban_request_changes", settings=Settings()) == Decision(Action.SWITCH, Override("c", ""))
+    assert call(settings=Settings()) == Decision(Action.RESTORE, Override("a", "b"))
     assert call(result=OK) == Decision(Action.NOTHING)
 
 
