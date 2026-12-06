@@ -64,3 +64,11 @@ def home(tmp_path):
     root = tmp_path / "hermes"
     root.mkdir()
     return Home(root)
+
+
+@pytest.fixture(autouse=True)
+def isolated_hermes_home(tmp_path, monkeypatch):
+    """No test reads or writes the real Hermes home or acts as a Kanban worker."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "isolated-hermes"))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)

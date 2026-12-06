@@ -7,6 +7,7 @@ Version 0.1 gives you three things:
 - Three skills written for Kanban workers: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that each role profile loads its skills.
 - A default reviewer. A review request that names no reviewer goes to the profile you chose, where Hermes alone would send it to the profile that implemented the card.
+- Optional: a review on a different model than the implementation, and a merge queue that merges an approved pull request with no LLM.
 
 conveyor uses only the public plugin API and the native Kanban tools. It was built and tested against Hermes Agent 0.23.6.
 
@@ -17,8 +18,8 @@ A profile is a role. A card is a task.
 | Part | Holds |
 |---|---|
 | Profile | The role skills, in `skills.auto_load`. Tools and permissions. |
-| Card | The brief in the card body. The model, the provider, and the reasoning effort, in the card's native fields. |
-| Plugin | The skills, the doctor check, and the default reviewer. |
+| Card | The brief in the card body. The model and the provider, in the card's native fields. |
+| Plugin | The skills, the doctor check, the default reviewer, the review model, and the merge queue. |
 
 One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
 
@@ -102,7 +103,7 @@ CONTEXT     Bug report: a 150 percent coupon produced a negative price. The base
 
 A worker blocks a card whose brief has no `GOAL` or no `ACCEPTANCE`.
 
-Create the card with the native command. The model is a field of the card, so one profile can run different models on different cards.
+Create the card with the native command. The model is a field of the card, so one profile can run different models on different cards. The card also has a reasoning effort field, but no `hermes kanban` command or Kanban tool sets it after the card exists, so conveyor does not manage it.
 
 ```bash
 hermes kanban create "Reject discounts outside 0 to 100" \
@@ -161,14 +162,36 @@ The hook acts only in a Kanban worker session of a profile that sets `default_re
 
 The hook does not know which review round a card is in. After a returned card, Hermes alone would send the next review to the reviewer that returned it. With `default_reviewer` set, the next review with no reviewer named goes to the default reviewer. To keep a card with one specific reviewer, put `REVIEWER` in the brief.
 
+## Review on a different model
+
+Set `review_model` (and optionally `review_provider`) in the implementer profile, and conveyor changes the card's model override before `kanban_request_review` commits and puts the implementer's override back before `kanban_request_changes` commits. See [docs/review-model.md](docs/review-model.md).
+
+## Merge queue
+
+When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. See [docs/merge.md](docs/merge.md).
+
+## Upstream notes
+
+[docs/upstream.md](docs/upstream.md) records what conveyor relies on in Hermes Agent and the gaps found while building it.
+
+## Command reference
+
+| Command | Does |
+|---|---|
+| `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error. |
+| `hermes conveyor merge run [--dry-run] [--json]` | Processes the pending merge requests. Exits 1 when one is rejected or failed. |
+| `hermes conveyor merge status [--json]` | Lists pending, done, and failed merge requests. |
+
+`hermes conveyor` with no subcommand prints a usage line and exits 2.
+
 ## What the skills tell a worker to do
 
 The skills are instructions, and a worker acts on them with the tools and permissions of its profile. They tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says that the repository works through pull requests. They tell a reviewer to read and run, and to change no file. No skill tells a worker to merge.
 
 ## Limits of version 0.1
 
-- The review run uses the card's model. To review with a different model, run `hermes kanban set-model <card> <model>` while the card waits in review.
-- conveyor does not merge. A reviewer records `approved_head_sha`, and you merge that commit.
+- Without `review_model`, the review run uses the card's model.
+- conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
 - A card has one reviewer. A chain of reviewers on one card is not supported yet.
 
 ## Run the tests

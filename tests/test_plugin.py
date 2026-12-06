@@ -1,3 +1,5 @@
+import argparse
+import json
 import re
 from pathlib import Path
 
@@ -46,13 +48,17 @@ class FakeContext:
     def session_source(self):
         return self.source
 
+    def dispatch_tool(self, name, args):
+        return "{}"
+
 
 def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     ctx = FakeContext()
     plugin.register(ctx)
     assert sorted(ctx.skills) == ["implement", "review", "worker-contract"]
     assert all(path.is_file() for path in ctx.skills.values())
-    assert sorted(ctx.hooks) == MANIFEST["provides_hooks"] == ["pre_tool_call"]
+    assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
+        "kanban_task_completed", "post_tool_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
@@ -122,6 +128,103 @@ def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, mon
     assert hook(tool_name="kanban_request_review", args={"task_id": "t1"}) == FILL
     monkeypatch.delenv("HERMES_KANBAN_TASK")
     assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) == FILL
+
+
+def parse_with(ctx, argv):
+    setup, handler = ctx.cli["conveyor"]
+    parser = argparse.ArgumentParser(prog="hermes conveyor")
+    setup(parser)
+    return handler, parser.parse_args(argv)
+
+
+def test_merge_status_is_reachable_through_the_registered_command(plugin, tmp_path, monkeypatch, capsys):
+    pending = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "merge-queue" / "pending"
+    pending.mkdir(parents=True)
+    (pending / "shop--t_1.json").write_text(json.dumps({"board": "shop", "task_id": "t_1", "attempts": 2}))
+    ctx = FakeContext()
+    plugin.register(ctx)
+    handler, args = parse_with(ctx, ["merge", "status", "--json"])
+    assert handler(args) == 0
+    counts = json.loads(capsys.readouterr().out)["counts"]
+    assert counts == {"pending": 1, "done": 0, "failed": 0}
+
+
+def test_doctor_is_reachable_through_the_registered_command(plugin, home, monkeypatch, capsys):
+    home.add("impl", default_reviewer="rev")
+    home.add("rev")
+    monkeypatch.setenv("HERMES_HOME", str(home.root))
+    ctx = FakeContext()
+    plugin.register(ctx)
+    handler, args = parse_with(ctx, ["doctor", "rev", "--json"])
+    assert args.profiles == ["rev"]
+    assert handler(args) in (0, 1)
+    assert json.loads(capsys.readouterr().out)[0]["profile"] == "rev"
+
+
+def test_conveyor_with_no_subcommand_prints_usage_and_exits_2(plugin, capsys):
+    ctx = FakeContext()
+    plugin.register(ctx)
+    handler, args = parse_with(ctx, [])
+    assert handler(args) == 2
+    out = capsys.readouterr().out
+    assert out.startswith("Usage: hermes conveyor {doctor ")
+    assert "merge {run" in out
+
+
+def completed_hooks(plugin, monkeypatch, settings):
+    ctx = FakeContext(settings=settings)
+    plugin.register(ctx)
+    return ctx.hooks["kanban_task_completed"]
+
+
+def queued(tmp_path):
+    return sorted(path.name for path in (tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "merge-queue").rglob("*.json"))
+
+
+def test_completion_enqueues_a_merge_only_when_enabled(plugin, tmp_path, monkeypatch):
+    call = {"task_id": "t_1", "board": "shop", "profile_name": "rev", "run_id": 7}
+    completed_hooks(plugin, monkeypatch, {})(**call)
+    assert queued(tmp_path) == []
+    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(**call)
+    assert queued(tmp_path) == ["shop--t_1.json"]
+
+
+def test_completion_still_enqueues_when_the_state_cleanup_fails(plugin, tmp_path, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
+    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
+    assert queued(tmp_path) == ["shop--t_1.json"]
+
+
+def test_completion_still_cleans_the_state_when_the_enqueue_fails(plugin, tmp_path, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(plugin.merge, "enqueue", broken)
+    card = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "cards"
+    card.mkdir(parents=True)
+    (card / "shop--t_1.json").write_text("{}")
+    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
+    assert not (card / "shop--t_1.json").exists()
+
+
+SETTING_TYPES = {"review_model": "str", "review_provider": "str", "merge_enabled": "bool", "merge_repos": "list",
+                 "merge_method": "str", "merge_max_attempts": "int"}
+
+
+def test_manifest_declares_every_setting_the_code_reads():
+    schema = MANIFEST["config_schema"]
+    assert {key: schema[key]["type"] for key in SETTING_TYPES} == SETTING_TYPES
+    assert schema["merge_enabled"]["default"] is False
+    assert schema["merge_method"]["default"] == "squash"
+    assert schema["merge_max_attempts"]["default"] == 5
+    assert all(schema[key]["description"].strip() for key in schema)
+
+
+def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
+    text = MANIFEST["description"]
+    for phrase in ("hermes kanban show", "set-model", "plugin-data/conveyor", "kanban_comment", "gh pr merge"):
+        assert phrase in text, phrase
 
 
 def frontmatter(skill_dir):

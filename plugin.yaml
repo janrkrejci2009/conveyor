@@ -2,7 +2,7 @@ name: conveyor
 version: 0.1.0
 manifest_version: 2
 api_version: 1
-description: "Run software work through the Hermes Kanban. A profile is a role (implement or review) and carries its role skills; the card carries the brief and the model. Ships three skills written for workers with no human in the session, a `hermes conveyor doctor` check for role profiles, and a default reviewer for same-card review. Disclosure: in the Kanban worker sessions of a profile that sets default_reviewer, a pre_tool_call hook adds that reviewer to a kanban_request_review call that names none and refuses one that names the worker's own profile; doctor reads the config.yaml and plugins directory of every profile under the Hermes home; the skills tell a worker to run the card's VERIFY commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's AGENTS.md says so; the plugin's own code makes no network calls."
+description: "Run software work through the Hermes Kanban. A profile is a role (implement or review) and carries its role skills; the card carries the brief and the model. Ships three skills written for workers with no human in the session, a `hermes conveyor doctor` check for role profiles, a default reviewer for same-card review, a review run on a different model, and a merge queue. Disclosure: in the Kanban worker sessions of a profile that sets default_reviewer, a pre_tool_call hook adds that reviewer to a kanban_request_review call that names none and refuses one that names the worker's own profile; in the worker sessions of a profile that sets review_model, the plugin runs the `hermes kanban show` and `hermes kanban set-model` subprocesses to change the card's model before kanban_request_review and kanban_request_changes commit, keeps one state file per card and one queue file per completed card under <hermes home>/plugin-data/conveyor/ (the state file is deleted when the card completes), and posts a kanban_comment on the card when a model change fails; when a human set merge_enabled and listed the repository in merge_repos, `hermes conveyor merge run` runs `gh pr merge` for an approved pull request, which is the plugin's only network access and uses the gh login of the machine; doctor reads the config.yaml and plugins directory of every profile under the Hermes home; the skills tell a worker to run the card's VERIFY commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's AGENTS.md says so."
 author: conveyor contributors
 license: MIT
 requires_hermes: ">=0.23.0"
@@ -10,8 +10,34 @@ tags: [kanban, sdlc, review, skills]
 provides_tools: []
 provides_hooks:
   - pre_tool_call
+  - post_tool_call
+  - kanban_task_completed
 config_schema:
   default_reviewer:
     type: str
     default: ""
     description: "Profile that reviews a card when the worker's kanban_request_review call names no reviewer. Set it in each implementer profile. Empty turns the hook off for the profile."
+  review_model:
+    type: str
+    default: ""
+    description: "Model the review of a card runs on. Set it in each implementer profile, the only profile that reads it. Empty turns the feature off."
+  review_provider:
+    type: str
+    default: ""
+    description: "Provider for review_model. Set it in the same implementer profile. Optional."
+  merge_enabled:
+    type: bool
+    default: false
+    description: "Queue a merge request when a card completes. Set it in every profile that can complete a card and in the profile that runs `hermes conveyor merge run`."
+  merge_repos:
+    type: list
+    default: []
+    description: "Allow-list of owner/repo names whose pull requests may be merged. Set it in the profile that runs `hermes conveyor merge run`. Empty rejects every request."
+  merge_method:
+    type: str
+    default: squash
+    description: "How gh merges: squash, merge, or rebase. Set it in the profile that runs `hermes conveyor merge run`."
+  merge_max_attempts:
+    type: int
+    default: 5
+    description: "Failed gh calls before a merge request moves to failed. Set it in the profile that runs `hermes conveyor merge run`."

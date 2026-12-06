@@ -4,13 +4,17 @@ import subprocess
 import pytest
 
 from conveyor import stage_model
-from conveyor.stage_model import Action, Decision, Override, Settings
+from conveyor.stage_model import Action, Decision, Override, Settings, State
 
 OK = json.dumps({"ok": True, "task_id": "t_1", "status": "review"})
 FAILED = json.dumps({"error": "could not request review for t_1"})
-ENV = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_BOARD": "shop"}
-SWITCH = ["hermes", "kanban", "--board", "shop", "set-model", "t_1", "gpt-x", "--provider", "openai-codex"]
-SHOW = ["hermes", "kanban", "--board", "shop", "show", "t_1", "--json"]
+BASE = ["hermes", "kanban", "--board", "shop"]
+SHOW = BASE + ["show", "t_1", "--json"]
+TO_REVIEW = BASE + ["set-model", "t_1", "gpt-x", "--provider", "openai-codex"]
+TO_SONNET = BASE + ["set-model", "t_1", "sonnet", "--provider", "anthropic"]
+TO_NONE = BASE + ["set-model", "t_1", "none"]
+STATE = {"implementer": {"model": "sonnet", "provider": "anthropic"},
+         "review": {"model": "gpt-x", "provider": "openai-codex"}}
 
 
 def shown(model=None, provider=None):
@@ -18,14 +22,20 @@ def shown(model=None, provider=None):
 
 
 class FakeContext:
-    def __init__(self, settings=None, source="kanban"):
+    def __init__(self, settings=None, source="kanban", profile_name="impl"):
         self.settings = {"review_model": "gpt-x", "review_provider": "openai-codex"} if settings is None else settings
-        self.source = source
-        self.hooks, self.dispatched = {}, []
+        self.source, self.profile_name = source, profile_name
+        self.hooks, self.cli, self.dispatched = {}, {}, []
         self.comment_fails = False
+
+    def register_skill(self, name, path):
+        pass
 
     def register_hook(self, name, callback):
         self.hooks[name] = callback
+
+    def register_cli_command(self, name, help, setup_fn, handler_fn):
+        self.cli[name] = (setup_fn, handler_fn)
 
     def get_config(self, key, default=None):
         return self.settings.get(key, default)
@@ -50,200 +60,257 @@ class FakeRunner:
             return subprocess.CompletedProcess(argv, 2, "", "boom")
         return subprocess.CompletedProcess(argv, 0, self.current if "show" in argv else "", "")
 
+    @property
+    def argvs(self):
+        return [argv for argv, _ in self.calls]
+
 
 @pytest.fixture
-def ctx():
-    return FakeContext()
+def runner(monkeypatch):
+    fake = FakeRunner()
+    monkeypatch.setattr(stage_model, "run_subprocess", fake)
+    return fake
 
 
 @pytest.fixture
-def cards(tmp_path):
-    return tmp_path / "cards"
+def worker(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "shop")
 
 
-def hooks(ctx, cards, runner, env=ENV):
-    stage_model.register(ctx, env=env, directory=cards, runner=runner)
-    return ctx.hooks["post_tool_call"], ctx.hooks["kanban_task_completed"]
+@pytest.fixture
+def ctx(plugin, runner, worker):
+    context = FakeContext()
+    plugin.register(context)
+    return context
 
 
-def state_file(cards):
-    return cards / "shop--t_1.json"
+def state_file():
+    return stage_model.state_dir() / "shop--t_1.json"
 
 
-def test_register_adds_the_two_hooks(ctx, cards):
-    stage_model.register(ctx, env=ENV, directory=cards, runner=FakeRunner())
-    assert sorted(ctx.hooks) == ["kanban_task_completed", "post_tool_call"]
+def write_state(data=STATE):
+    state_file().parent.mkdir(parents=True, exist_ok=True)
+    state_file().write_text(json.dumps(data))
 
 
-def test_first_review_stores_the_implementer_override_then_switches(ctx, cards):
-    runner = FakeRunner(current=shown("sonnet", "anthropic"))
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_review", args={"summary": "done"}, result=OK)
-    assert json.loads(state_file(cards).read_text()) == {"model": "sonnet", "provider": "anthropic"}
-    assert runner.calls == [(SHOW, 20), (SWITCH, 20)]
+def pre(ctx, tool="kanban_request_review", args=None):
+    return ctx.hooks["pre_tool_call"](tool_name=tool, args={} if args is None else args)
 
 
-def test_first_review_of_a_card_without_override_stores_an_empty_record(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_review", args={}, result=OK)
-    assert json.loads(state_file(cards).read_text()) == {"model": "", "provider": ""}
-    assert runner.calls[-1][0] == SWITCH
+def post(ctx, result, tool="kanban_request_review", args=None):
+    return ctx.hooks["post_tool_call"](tool_name=tool, args={} if args is None else args, result=result)
 
 
-def test_second_review_keeps_the_state_and_switches_again(ctx, cards):
-    runner = FakeRunner(current=shown("gpt-x", "openai-codex"))
-    after, _ = hooks(ctx, cards, runner)
-    cards.mkdir()
-    state_file(cards).write_text(json.dumps({"model": "sonnet", "provider": "anthropic"}))
-    after(tool_name="kanban_request_review", args={}, result=OK)
-    assert json.loads(state_file(cards).read_text()) == {"model": "sonnet", "provider": "anthropic"}
-    assert runner.calls == [(SWITCH, 20)]
+def test_first_review_reads_and_switches_inside_pre_tool_call(ctx, runner):
+    runner.current = shown("sonnet", "anthropic")
+    assert pre(ctx) is None
+    assert runner.calls == [(SHOW, 12), (TO_REVIEW, 12)]
+    assert json.loads(state_file().read_text()) == STATE
 
 
-def test_return_restores_the_recorded_override_and_keeps_the_state(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    cards.mkdir()
-    state_file(cards).write_text(json.dumps({"model": "sonnet", "provider": "anthropic"}))
-    after(tool_name="kanban_request_changes", args={"reason": "fix"}, result=OK)
-    assert runner.calls == [(["hermes", "kanban", "--board", "shop", "set-model", "t_1", "sonnet",
-                              "--provider", "anthropic"], 20)]
-    assert state_file(cards).exists()
+def test_first_review_of_a_card_without_override_stores_empty_implementer(ctx, runner):
+    pre(ctx)
+    assert json.loads(state_file().read_text())["implementer"] == {"model": "", "provider": ""}
+    assert runner.argvs == [SHOW, TO_REVIEW]
 
 
-def test_return_of_a_card_that_had_no_override_clears_it(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    cards.mkdir()
-    state_file(cards).write_text(json.dumps({"model": "", "provider": ""}))
-    after(tool_name="kanban_request_changes", args={"reason": "fix"}, result=OK)
-    assert runner.calls == [(["hermes", "kanban", "--board", "shop", "set-model", "t_1", "none"], 20)]
+def test_second_review_switches_to_the_stored_review_override_with_no_show(ctx, runner):
+    write_state({**STATE, "review": {"model": "stored-model", "provider": ""}})
+    pre(ctx)
+    assert runner.argvs == [BASE + ["set-model", "t_1", "stored-model"]]
+    assert json.loads(state_file().read_text())["review"]["model"] == "stored-model"
 
 
-def test_return_with_no_state_does_nothing(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_changes", args={"reason": "fix"}, result=OK)
+def test_review_that_names_a_reviewer_still_switches_and_passes_unchanged(ctx, runner):
+    assert pre(ctx, args={"reviewer": "qa", "task_id": "t_1"}) is None
+    assert runner.argvs == [SHOW, TO_REVIEW]
+
+
+def test_default_reviewer_directive_is_returned_after_the_switch(ctx, runner):
+    ctx.settings["default_reviewer"] = "rev"
+    assert pre(ctx, args={"summary": "s"}) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert runner.argvs == [SHOW, TO_REVIEW]
+
+
+def test_blocked_self_review_runs_no_subprocess_and_writes_no_state(ctx, runner):
+    ctx.settings["default_reviewer"] = "rev"
+    result = pre(ctx, args={"reviewer": "impl"})
+    assert result["action"] == "block"
+    assert runner.calls == []
+    assert not state_file().exists()
+
+
+def test_changes_in_a_reviewer_session_without_review_model_restores_the_implementer(ctx, runner):
+    ctx.settings = {}
+    write_state()
+    assert pre(ctx, tool="kanban_request_changes", args={"reason": "fix"}) is None
+    assert runner.calls == [(TO_SONNET, 12)]
+    assert state_file().exists()
+
+
+def test_changes_of_a_card_that_had_no_override_clears_it(ctx, runner):
+    ctx.settings = {}
+    write_state({**STATE, "implementer": {"model": "", "provider": ""}})
+    pre(ctx, tool="kanban_request_changes")
+    assert runner.argvs == [TO_NONE]
+
+
+def test_changes_with_no_state_does_nothing(ctx, runner):
+    pre(ctx, tool="kanban_request_changes")
     assert runner.calls == []
 
 
-def test_completion_deletes_the_state(ctx, cards):
-    runner = FakeRunner()
-    _, completed = hooks(ctx, cards, runner)
-    cards.mkdir()
-    state_file(cards).write_text("{}")
-    completed(task_id="t_1", board="shop", summary="ok")
-    assert not state_file(cards).exists()
+def test_state_in_the_old_shape_counts_as_missing(ctx, runner):
+    write_state({"model": "sonnet", "provider": "anthropic"})
+    pre(ctx, tool="kanban_request_changes")
+    assert runner.calls == []
+    pre(ctx)
+    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert json.loads(state_file().read_text()) == {
+        "implementer": {"model": "", "provider": ""}, "review": {"model": "gpt-x", "provider": "openai-codex"}}
+
+
+def test_failed_review_puts_the_implementer_override_back(ctx, runner):
+    write_state()
+    post(ctx, FAILED)
+    assert runner.argvs == [TO_SONNET]
+
+
+def test_failed_changes_puts_the_review_override_back(ctx, runner):
+    ctx.settings = {}
+    write_state()
+    post(ctx, FAILED, tool="kanban_request_changes")
+    assert runner.argvs == [TO_REVIEW]
+
+
+@pytest.mark.parametrize("tool", ["kanban_request_review", "kanban_request_changes"])
+def test_successful_call_changes_nothing_after_the_fact(ctx, runner, tool):
+    write_state()
+    assert post(ctx, OK, tool=tool) is None
     assert runner.calls == []
 
 
-def test_completion_without_state_is_quiet(ctx, cards):
-    _, completed = hooks(ctx, cards, FakeRunner())
-    assert completed(task_id="t_1", board="shop") is None
+def test_result_that_is_not_json_counts_as_failed(ctx, runner):
+    write_state()
+    post(ctx, "Error: nope")
+    assert runner.argvs == [TO_SONNET]
 
 
-@pytest.mark.parametrize("setup", ["off", "outside_worker", "other_card", "failed_result", "unrelated_tool"])
-def test_no_model_change(ctx, cards, setup):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    tool, args, result = "kanban_request_review", {}, OK
-    if setup == "off":
-        ctx.settings = {"review_model": "", "review_provider": "openai-codex"}
-    elif setup == "outside_worker":
-        ctx.source = "cli"
-    elif setup == "other_card":
-        args = {"task_id": "t_2"}
-    elif setup == "failed_result":
-        result = FAILED
-    else:
-        tool = "kanban_complete"
-    after(tool_name=tool, args=args, result=result)
-    assert runner.calls == []
-    assert not state_file(cards).exists()
-
-
-def test_review_call_naming_the_own_card_is_handled(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_review", args={"task_id": "t_1"}, result=OK)
-    assert runner.calls[-1][0] == SWITCH
-
-
-def test_failing_set_model_posts_one_comment_and_raises_nothing(ctx, cards):
-    runner = FakeRunner(fail=("set-model",))
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_review", args={}, result=OK)
+def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runner):
+    runner.fail = ("set-model",)
+    assert pre(ctx) is None
     assert len(ctx.dispatched) == 1
     name, args = ctx.dispatched[0]
     assert (name, args["task_id"]) == ("kanban_comment", "t_1")
     assert args["body"].startswith("conveyor could not switch the card to the review model.")
 
 
-def test_failing_show_posts_one_comment_and_does_not_switch(ctx, cards):
-    runner = FakeRunner(fail=("show",))
-    after, _ = hooks(ctx, cards, runner)
-    after(tool_name="kanban_request_review", args={}, result=OK)
-    assert [call[0] for call in runner.calls] == [SHOW]
+def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
+    runner.fail = ("set-model",)
+    ctx.settings["default_reviewer"] = "rev"
+    assert pre(ctx) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert len(ctx.dispatched) == 1
+
+
+def test_failing_show_posts_one_comment_and_does_not_switch(ctx, runner):
+    runner.fail = ("show",)
+    assert pre(ctx) is None
+    assert runner.argvs == [SHOW]
     assert [name for name, _ in ctx.dispatched] == ["kanban_comment"]
-    assert not state_file(cards).exists()
+    assert not state_file().exists()
 
 
-def test_failing_restore_posts_a_comment(ctx, cards):
-    runner = FakeRunner(fail=("set-model",))
-    after, _ = hooks(ctx, cards, runner)
-    cards.mkdir()
-    state_file(cards).write_text(json.dumps({"model": "sonnet", "provider": ""}))
-    after(tool_name="kanban_request_changes", args={}, result=OK)
+def test_failing_restore_posts_a_comment(ctx, runner):
+    write_state()
+    runner.fail = ("set-model",)
+    pre(ctx, tool="kanban_request_changes")
     assert ctx.dispatched[0][1]["body"].startswith("conveyor could not restore the implementer's model.")
 
 
-def test_failing_set_model_and_failing_comment_stay_silent(ctx, cards):
+def test_failing_set_model_and_failing_comment_stay_silent(ctx, runner):
     ctx.comment_fails = True
-    after, _ = hooks(ctx, cards, FakeRunner(fail=("set-model",)))
-    assert after(tool_name="kanban_request_review", args={}, result=OK) is None
+    runner.fail = ("set-model",)
+    assert pre(ctx) is None
 
 
-def test_a_runner_that_raises_does_not_escape(ctx, cards):
+def test_a_runner_that_raises_does_not_escape(ctx, monkeypatch):
     def broken(argv, timeout):
         raise RuntimeError("x")
-    after, _ = hooks(ctx, cards, broken)
-    assert after(tool_name="kanban_request_review", args={}, result=OK) is None
+    monkeypatch.setattr(stage_model, "run_subprocess", broken)
+    assert pre(ctx) is None
+    assert post(ctx, FAILED) is None
 
 
-def test_missing_board_in_the_environment_does_nothing(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner, env={"HERMES_KANBAN_TASK": "t_1"})
-    after(tool_name="kanban_request_review", args={}, result=OK)
+@pytest.mark.parametrize("setup", ["off", "outside_worker", "other_card", "unrelated_tool"])
+def test_no_model_change(ctx, runner, setup):
+    tool, args = "kanban_request_review", {}
+    if setup == "off":
+        ctx.settings = {"review_model": ""}
+    elif setup == "outside_worker":
+        ctx.source = "cli"
+    elif setup == "other_card":
+        args = {"task_id": "t_2"}
+    else:
+        tool = "kanban_complete"
+    pre(ctx, tool=tool, args=args)
+    assert runner.calls == []
+    assert not state_file().exists()
+
+
+def test_review_call_naming_the_own_card_is_handled(ctx, runner):
+    pre(ctx, args={"task_id": "t_1"})
+    assert runner.argvs == [SHOW, TO_REVIEW]
+
+
+def test_missing_board_in_the_environment_does_nothing(ctx, runner, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_BOARD")
+    pre(ctx)
     assert runner.calls == []
 
 
-def test_unsafe_card_id_never_reaches_a_path(ctx, cards):
-    runner = FakeRunner()
-    after, _ = hooks(ctx, cards, runner, env={"HERMES_KANBAN_TASK": "../x", "HERMES_KANBAN_BOARD": "shop"})
-    after(tool_name="kanban_request_review", args={}, result=OK)
+def test_unsafe_card_id_never_reaches_a_path(ctx, runner, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "../x")
+    pre(ctx)
     assert runner.calls == []
 
 
-def test_decide_names_the_actions():
+def test_completion_deletes_the_state_and_runs_no_subprocess(ctx, runner):
+    write_state()
+    assert ctx.hooks["kanban_task_completed"](task_id="t_1", board="shop", summary="ok") is None
+    assert not state_file().exists()
+    assert runner.calls == []
+
+
+def test_completion_without_state_is_quiet(ctx):
+    assert ctx.hooks["kanban_task_completed"](task_id="t_1", board="shop") is None
+
+
+def test_decide_before_names_the_actions():
     on = Settings("gpt-x", "openai-codex")
-    review = lambda **kw: stage_model.decide(**{
-        "tool_name": "kanban_request_review", "args": {}, "result": OK, "settings": on, "own_task": "t_1",
-        "session_source": "kanban", "state": None, "current": Override("a", "b"), **kw})
-    assert review() == Decision(Action.SWITCH, Override("gpt-x", "openai-codex"), record=Override("a", "b"))
-    assert review(state=Override("a", "b")) == Decision(Action.SWITCH, Override("gpt-x", "openai-codex"))
-    assert review(tool_name="kanban_request_changes", state=Override("a", "")) == Decision(Action.RESTORE, Override("a", ""))
-    assert review(settings=Settings()) == Decision(Action.NOTHING)
+    state = State(Override("a", "b"), Override("c", ""))
+    call = lambda **kw: stage_model.decide_before(**{
+        "tool_name": "kanban_request_review", "args": {}, "settings": on, "own_task": "t_1",
+        "session_source": "kanban", "state": None, **kw})
+    assert call() == Decision(Action.SWITCH, Override("gpt-x", "openai-codex"), record=True)
+    assert call(state=state) == Decision(Action.SWITCH, Override("c", ""))
+    assert call(tool_name="kanban_request_changes", state=state, settings=Settings()) == Decision(
+        Action.RESTORE, Override("a", "b"))
+    assert call(settings=Settings()) == Decision(Action.NOTHING)
+
+
+def test_decide_after_undoes_only_a_failure():
+    state = State(Override("a", "b"), Override("c", ""))
+    call = lambda **kw: stage_model.decide_after(**{
+        "tool_name": "kanban_request_review", "args": {}, "result": FAILED, "settings": Settings("c"),
+        "own_task": "t_1", "session_source": "kanban", "state": state, **kw})
+    assert call() == Decision(Action.RESTORE, Override("a", "b"))
+    assert call(tool_name="kanban_request_changes", settings=Settings()) == Decision(Action.SWITCH, Override("c", ""))
+    assert call(result=OK) == Decision(Action.NOTHING)
 
 
 def test_set_model_argv_without_provider():
-    assert stage_model.set_model_argv("shop", "t_1", Override("gpt-x")) == [
-        "hermes", "kanban", "--board", "shop", "set-model", "t_1", "gpt-x"]
-
-
-def test_result_that_is_not_json_counts_as_failed():
-    assert stage_model.tool_succeeded("Error: nope") is False
-    assert stage_model.tool_succeeded('{"ok": true}') is True
+    assert stage_model.set_model_argv("shop", "t_1", Override("gpt-x")) == BASE + ["set-model", "t_1", "gpt-x"]
 
 
 def test_state_dir_sits_under_the_hermes_home(tmp_path):
@@ -251,5 +318,4 @@ def test_state_dir_sits_under_the_hermes_home(tmp_path):
 
 
 def test_default_runner_turns_a_missing_binary_into_a_failure():
-    outcome = stage_model.run_subprocess(["conveyor-no-such-binary"], 5)
-    assert outcome.returncode == 124
+    assert stage_model.run_subprocess(["conveyor-no-such-binary"], 5).returncode == 124

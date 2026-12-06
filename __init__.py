@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from . import doctor
+from . import doctor, merge, stage_model
 from .reviewer import REVIEW_TOOL, route_review
 
 SKILLS_DIR = Path(__file__).parent / "skills"
@@ -19,25 +19,106 @@ def skill_files() -> dict[str, Path]:
     }
 
 
+class _Shared:
+    """Lets `doctor.setup_parser` add its command to subparsers that `merge` shares."""
+
+    def __init__(self, commands):
+        self._commands = commands
+
+    def add_subparsers(self, **kwargs):
+        return self._commands
+
+    def set_defaults(self, **kwargs) -> None:
+        pass
+
+
+def setup_cli(subparser) -> None:
+    commands = subparser.add_subparsers(dest="conveyor_command")
+    doctor.setup_parser(_Shared(commands))
+    merge.setup_parser(commands)
+
+
+def handle_cli(args) -> int:
+    command = getattr(args, "conveyor_command", None)
+    if command == "doctor":
+        return doctor.handle(args)
+    if command == "merge":
+        return merge.handle(args, merge.load_settings())
+    print("Usage: hermes conveyor {doctor [profile ...] [--json] | merge {run [--dry-run] [--json] | status [--json]}}")
+    return 2
+
+
 def register(ctx) -> None:
     for name, path in skill_files().items():
         ctx.register_skill(name, path)
 
+    def comment(task: str, body: str) -> None:
+        ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
+
+    def stage(call, tool_name, args, *extra) -> None:
+        try:
+            call(
+                tool_name, args, *extra,
+                settings=stage_model.read_settings(ctx.get_config),
+                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                session_source=ctx.session_source(),
+                directory=stage_model.state_dir(),
+                runner=stage_model.run_subprocess,
+                comment=comment,
+            )
+        except Exception:
+            pass
+
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
+        if tool_name == stage_model.CHANGES_TOOL:
+            stage(stage_model.before_tool_call, tool_name, args)
+            return None
         if tool_name != REVIEW_TOOL:
             return None
-        return route_review(
+        directive = route_review(
             tool_name, args,
             default_reviewer=ctx.get_config("default_reviewer", default=""),
             profile=ctx.profile_name,
             session_source=ctx.session_source(),
             own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
         )
+        if directive and directive.get("action") == "block":
+            return directive
+        final = dict(args) if isinstance(args, dict) else {}
+        if directive and directive.get("action") == "modify":
+            final.update(directive.get("args") or {})
+        stage(stage_model.before_tool_call, tool_name, final)
+        return directive
+
+    def on_post_tool_call(tool_name=None, args=None, result=None, **kwargs):
+        if tool_name in (REVIEW_TOOL, stage_model.CHANGES_TOOL):
+            stage(stage_model.after_tool_call, tool_name, args, result)
+        return None
+
+    def on_task_completed(task_id=None, profile_name=None, board=None, run_id=None, **kwargs):
+        try:
+            name = board.strip() if isinstance(board, str) else ""
+            stage_model.forget_card(
+                stage_model.state_dir(), name or os.environ.get("HERMES_KANBAN_BOARD", ""),
+                task_id.strip() if isinstance(task_id, str) else "",
+            )
+        except Exception:
+            pass
+        try:
+            if merge.settings_from(ctx.get_config).enabled:
+                merge.enqueue(doctor.hermes_root(), board=board, task_id=task_id, run_id=run_id,
+                              profile_name=profile_name)
+        except Exception:
+            pass
+        return None
 
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_hook("post_tool_call", on_post_tool_call)
+    ctx.register_hook("kanban_task_completed", on_task_completed)
     ctx.register_cli_command(
         name="conveyor",
-        help="Check the conveyor role profiles",
-        setup_fn=doctor.setup_parser,
-        handler_fn=doctor.handle,
+        help="Check the conveyor role profiles and run the merge queue",
+        setup_fn=setup_cli,
+        handler_fn=handle_cli,
     )

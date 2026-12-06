@@ -20,27 +20,32 @@ plugins:
 - `review_model`: the model the review runs on. Empty (the default) turns the feature off.
 - `review_provider`: the provider for that model. Optional.
 
-The hook runs in the implementer's worker session, so the implementer's profile is the one that reads these settings. The `kanban_task_completed` and `post_tool_call` hooks must be available in that profile, which means the conveyor plugin is enabled there.
+The implementer's profile is the only one that reads these settings. The conveyor plugin must be enabled in the implementer's profile and in the reviewer's profile: the reviewer's profile restores the implementer's model, and it does not need `review_model` for that.
+
+## Why the change happens before the tool call
+
+Hermes reads a card's model override once, when it admits a run. After `kanban_request_review` commits, the dispatcher may claim the card within seconds, and one `hermes kanban show` takes several seconds. A change made after the commit can lose that race. So conveyor changes the override in the `pre_tool_call` hook, before the tool commits, and uses `post_tool_call` only to undo the change when the tool failed. Hermes allows a `pre_tool_call` callback 30 seconds and blocks the tool call when it runs out, so each subprocess has a 12 second timeout.
 
 ## What happens at each step
 
-1. The implementer calls `kanban_request_review` and it succeeds. The hook reads the card's current override with `hermes kanban show <task> --json`. If no state file exists yet, it saves that override (possibly empty) as the implementer's model. Then it runs `hermes kanban --board <board> set-model <task> <review_model> --provider <review_provider>`.
-2. The reviewer's run starts. Hermes reads the card's override when the run is admitted, so the review runs on the review model.
-3. The reviewer calls `kanban_request_changes` and it succeeds. The hook runs `set-model` with the saved implementer model and provider, or `set-model <task> none` if the card had no override. The state file stays, because the card will enter review again.
-4. A later review request finds the state file, leaves it unchanged, and switches to the review model again.
-5. When the card is completed, the hook deletes the state file. The card keeps the review model as its final override. This is harmless: the card is done.
+1. The implementer calls `kanban_request_review`. Before it commits, the hook checks that this is the worker's own card. If no state file exists, it reads the card's override with `hermes kanban show <task> --json` and writes the state file with the implementer's override (possibly empty) and the review override. Then it runs `hermes kanban --board <board> set-model <task> <review_model> --provider <review_provider>`, with the review override from the state file.
+2. The tool commits. The reviewer's run is admitted after that, so it runs on the review model.
+3. The reviewer calls `kanban_request_changes`. Before it commits, the hook runs `set-model` with the implementer's override from the state file, or `set-model <task> none` if the card had none. It reads no setting, because the reviewer's profile usually has no `review_model`. With no state file it does nothing. The state file stays, because the card will enter review again.
+4. A later review request finds the state file and switches to the review override stored in it, with no `show`.
+5. If a tool call fails, the `post_tool_call` hook undoes step 1 (sets the implementer's override back) or step 3 (sets the review override back). A successful call changes nothing there.
+6. When the card is completed, the hook deletes the state file. The card keeps its last override. This is harmless: the card is done.
 
-The hook acts only for the worker's own card (a call with no `task_id`, or a `task_id` equal to the worker's own), only in a Kanban worker session, and only when the tool call succeeded.
+The hook acts only for the worker's own card (a call with no `task_id`, or a `task_id` equal to the worker's own) and only in a Kanban worker session. A model change never decides whether the tool call goes ahead. The default reviewer check (`default_reviewer`) runs first: when it refuses the call, no model changes.
 
 ## When a model change fails
 
-A failed `set-model` or `show` never stops the card. The hook posts one `kanban_comment` on the card that says which change failed, because the review may then run on the implementer's model. Each subprocess has a 20 second timeout. If the comment cannot be posted either, the hook stays silent.
+A failed `set-model` or `show` never stops the tool call. The hook posts one `kanban_comment` on the card that says which change failed, because the review may then run on the implementer's model. Each subprocess has a 12 second timeout. If the comment cannot be posted either, the hook stays silent.
 
 ## Requirements and limits
 
 - **The reviewer profile needs credentials for the review provider.** The review run uses the reviewer profile's credentials, not the implementer's.
 - **A fallback chain in the reviewer profile can hide missing credentials.** If the reviewer profile lacks credentials for the review provider and has a fallback provider chain configured, Hermes may silently run the review on another provider. Check the card's run to see which model ran.
-- **Reasoning effort is not set.** Hermes has no public way to set a card's reasoning effort, so conveyor leaves it alone.
+- **Reasoning effort is not set.** No `hermes kanban` command or Kanban tool sets a card's reasoning effort after the card exists, so conveyor leaves it alone.
 - A card keeps one override for all runs. Any change you make to the card's model by hand while it is in review is overwritten when the card is returned.
 
 ## Where the state files are
@@ -51,4 +56,4 @@ One file per card, shared by every profile in the Hermes home:
 <hermes root>/plugin-data/conveyor/cards/<board>--<task_id>.json
 ```
 
-It holds `{"model": "...", "provider": "..."}`: the implementer's override, with empty strings when the card had none. It exists from the first review request until the card is completed. If a card is archived or deleted without being completed, delete its file by hand.
+It holds `{"implementer": {"model": "...", "provider": "..."}, "review": {"model": "...", "provider": "..."}}`, with empty strings when the card had no override. A file in the first version's shape (`{"model": ..., "provider": ...}`) is treated as missing. It exists from the first review request until the card is completed. If a card is archived or deleted without being completed, delete its file by hand.

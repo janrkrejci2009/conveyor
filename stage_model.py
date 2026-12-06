@@ -1,11 +1,12 @@
 """Run a card's review on a different model than its implementation.
 
-A card's model override belongs to the card, so the review run and every later
-implementer run use whatever override is set. This module changes it by
-subprocess when the card enters review and puts the implementer's value back
-when the card is returned. The implementer's value lives in one file per card
-under the Hermes home, because the implementer and the reviewer are different
-profiles. No model decides any of it.
+A card's model override belongs to the card, and Hermes reads it once, when it
+admits a run. So the override has to change before the tool call that hands the
+card over commits: `before_tool_call` runs in `pre_tool_call`, and `after_tool_call`
+undoes the change in `post_tool_call` when the tool failed. Both overrides live in
+one file per card under the Hermes home, because the implementer and the reviewer
+are different profiles and only the implementer's profile reads `review_model`.
+No model decides any of it, and a failed change never stops the tool call.
 """
 
 from __future__ import annotations
@@ -17,14 +18,16 @@ import subprocess
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Optional
 
 from .doctor import hermes_root
 from .reviewer import REVIEW_TOOL, WORKER_SESSION
 
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
-TIMEOUT_SECONDS = 20
+# Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call.
+# One `show` plus one `set-model` at this limit stay under that.
+TIMEOUT_SECONDS = 12
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -52,10 +55,17 @@ class Settings:
 
 
 @dataclass(frozen=True)
+class State:
+    """Both overrides of one card, written in the implementer's session."""
+    implementer: Override
+    review: Override
+
+
+@dataclass(frozen=True)
 class Decision:
     action: Action
     target: Override = Override()
-    record: Optional[Override] = None  # the implementer's override to store before switching
+    record: bool = False  # the card's current override must be read and stored first
 
 
 NOTHING = Decision(Action.NOTHING)
@@ -81,23 +91,39 @@ def tool_succeeded(result: Any) -> bool:
     return isinstance(result, dict) and result.get("ok") is True
 
 
-def decide(tool_name: Any, args: Any, result: Any, settings: Settings, own_task: str,
-           session_source: Any, state: Optional[Override], current: Optional[Override]) -> Decision:
-    """What to do after a tool call. `state` is the stored implementer override, `current` the card's override now."""
-    if not settings.review_model or session_source != WORKER_SESSION or not own_task:
-        return NOTHING
-    if tool_name not in (REVIEW_TOOL, CHANGES_TOOL) or not tool_succeeded(result):
-        return NOTHING
+def _own_card(args: Any, own_task: str) -> bool:
     target = _text(args.get("task_id")) if isinstance(args, dict) else ""
-    if target and target != own_task:
+    return not target or target == own_task
+
+
+def decide_before(tool_name: Any, args: Any, settings: Settings, own_task: str, session_source: Any,
+                  state: Optional[State]) -> Decision:
+    """What to do before a tool call commits. `state` is the card's stored file, if any."""
+    if session_source != WORKER_SESSION or not own_task or not _own_card(args, own_task):
         return NOTHING
     if tool_name == REVIEW_TOOL:
-        if state is None and current is None:
+        if not settings.review_model:
             return NOTHING
-        return Decision(Action.SWITCH, settings.review, record=current if state is None else None)
-    if state is None:
+        if state is None:
+            return Decision(Action.SWITCH, settings.review, record=True)
+        return Decision(Action.SWITCH, state.review)
+    if tool_name == CHANGES_TOOL and state is not None:
+        return Decision(Action.RESTORE, state.implementer)
+    return NOTHING
+
+
+def decide_after(tool_name: Any, args: Any, result: Any, settings: Settings, own_task: str, session_source: Any,
+                 state: Optional[State]) -> Decision:
+    """What to do after a tool call. Only a failed call changes anything: it undoes `decide_before`."""
+    if session_source != WORKER_SESSION or not own_task or not _own_card(args, own_task) or state is None:
         return NOTHING
-    return Decision(Action.RESTORE, state)
+    if tool_succeeded(result):
+        return NOTHING
+    if tool_name == REVIEW_TOOL and settings.review_model:
+        return Decision(Action.RESTORE, state.implementer)
+    if tool_name == CHANGES_TOOL:
+        return Decision(Action.SWITCH, state.review)
+    return NOTHING
 
 
 def set_model_argv(board: str, task: str, override: Override) -> list[str]:
@@ -132,18 +158,29 @@ def state_path(directory: Path, board: str, task: str) -> Optional[Path]:
     return directory / f"{board}--{task}.json"
 
 
-def read_state(path: Path) -> Optional[Override]:
+def _override_from(data: Any) -> Override:
+    if not isinstance(data, dict):
+        raise ValueError("not an override")
+    return Override(_text(data.get("model")), _text(data.get("provider")))
+
+
+def read_state(path: Path) -> Optional[State]:
+    """A file in any other shape, including the first version's, counts as missing."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return Override(_text(data.get("model")), _text(data.get("provider")))
-    except (OSError, ValueError, AttributeError):
+        return State(_override_from(data["implementer"]), _override_from(data["review"]))
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def write_state(path: Path, override: Override) -> None:
+def write_state(path: Path, state: State) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".tmp")
-    partial.write_text(json.dumps({"model": override.model, "provider": override.provider}), encoding="utf-8")
+    body = {
+        "implementer": {"model": state.implementer.model, "provider": state.implementer.provider},
+        "review": {"model": state.review.model, "provider": state.review.provider},
+    }
+    partial.write_text(json.dumps(body), encoding="utf-8")
     os.replace(partial, path)
 
 
@@ -163,42 +200,57 @@ def _ran(runner: Runner, argv: list[str]) -> Optional[Any]:
     return outcome if outcome.returncode == 0 else None
 
 
-def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Settings, own_task: str, board: str,
-                    session_source: Any, directory: Path, runner: Runner, comment: Commenter) -> Decision:
-    """Run the model change a finished tool call calls for. Never raises."""
+def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task: str, board: str,
+                     session_source: Any, directory: Path, runner: Runner, comment: Commenter) -> Decision:
+    """Change the card's model before the tool call commits. Never raises."""
     try:
-        return _after_tool_call(tool_name, args, result, settings, own_task, board, session_source,
-                                directory, runner, comment)
+        return _before_tool_call(tool_name, args, settings, own_task, board, session_source,
+                                 directory, runner, comment)
     except Exception:
         return NOTHING
 
 
-def _after_tool_call(tool_name, args, result, settings, own_task, board, session_source, directory, runner, comment):
+def _before_tool_call(tool_name, args, settings, own_task, board, session_source, directory, runner, comment):
     path = state_path(directory, board, own_task)
     if path is None:
         return NOTHING
-    state = read_state(path)
-    current: Optional[Override] = None
-    if tool_name == REVIEW_TOOL and state is None and decide(
-            tool_name, args, result, settings, own_task, session_source, Override(), None).action is Action.SWITCH:
+    decision = decide_before(tool_name, args, settings, own_task, session_source, read_state(path))
+    if decision.action is Action.NOTHING:
+        return decision
+    if decision.record:
         shown = _ran(runner, show_argv(board, own_task))
         current = parse_override(shown.stdout) if shown else None
         if current is None:
             _report(comment, own_task, "read the card's current model, so the review model was not set")
             return NOTHING
-    decision = decide(tool_name, args, result, settings, own_task, session_source, state, current)
-    if decision.action is Action.NOTHING:
-        return decision
-    what = "switch the card to the review model" if decision.action is Action.SWITCH else "restore the implementer's model"
-    try:
-        if decision.record is not None:
-            write_state(path, decision.record)
-    except OSError:
-        _report(comment, own_task, f"save the implementer's model, so it did not {what}")
-        return NOTHING
-    if _ran(runner, set_model_argv(board, own_task, decision.target)) is None:
-        _report(comment, own_task, what)
+        try:
+            write_state(path, State(current, settings.review))
+        except OSError:
+            _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model")
+            return NOTHING
+    _change(runner, comment, board, own_task, decision.target, decision.action)
     return decision
+
+
+def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Settings, own_task: str, board: str,
+                    session_source: Any, directory: Path, runner: Runner, comment: Commenter) -> Decision:
+    """Undo `before_tool_call` when the tool call failed. Never raises."""
+    try:
+        path = state_path(directory, board, own_task)
+        if path is None:
+            return NOTHING
+        decision = decide_after(tool_name, args, result, settings, own_task, session_source, read_state(path))
+        if decision.action is not Action.NOTHING:
+            _change(runner, comment, board, own_task, decision.target, decision.action)
+        return decision
+    except Exception:
+        return NOTHING
+
+
+def _change(runner: Runner, comment: Commenter, board: str, task: str, target: Override, action: Action) -> None:
+    if _ran(runner, set_model_argv(board, task, target)) is None:
+        what = "switch the card to the review model" if action is Action.SWITCH else "restore the implementer's model"
+        _report(comment, task, what)
 
 
 def _report(comment: Commenter, task: str, what: str) -> None:
@@ -214,38 +266,3 @@ def forget_card(directory: Path, board: str, task: str) -> None:
     path = state_path(directory, board, task)
     if path is not None:
         path.unlink(missing_ok=True)
-
-
-def register(ctx, *, env: Optional[Mapping[str, str]] = None, directory: Optional[Path] = None,
-             runner: Runner = run_subprocess) -> None:
-    source: Mapping[str, str] = os.environ if env is None else env
-
-    def where() -> Path:
-        return state_dir() if directory is None else directory
-
-    def comment(task: str, body: str) -> None:
-        ctx.dispatch_tool(COMMENT_TOOL, {"task_id": task, "body": body})
-
-    def on_post_tool_call(tool_name=None, args=None, result=None, **kwargs):
-        if tool_name not in (REVIEW_TOOL, CHANGES_TOOL):
-            return None
-        try:
-            after_tool_call(
-                tool_name, args, result,
-                settings=read_settings(ctx.get_config), own_task=source.get("HERMES_KANBAN_TASK", ""),
-                board=source.get("HERMES_KANBAN_BOARD", ""), session_source=ctx.session_source(),
-                directory=where(), runner=runner, comment=comment,
-            )
-        except Exception:
-            pass
-        return None
-
-    def on_task_completed(task_id=None, board=None, **kwargs):
-        try:
-            forget_card(where(), _text(board) or source.get("HERMES_KANBAN_BOARD", ""), _text(task_id))
-        except Exception:
-            pass
-        return None
-
-    ctx.register_hook("post_tool_call", on_post_tool_call)
-    ctx.register_hook("kanban_task_completed", on_task_completed)
