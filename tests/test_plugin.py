@@ -125,7 +125,9 @@ def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, mon
     hook = ctx.hooks["pre_tool_call"]
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
     assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) is None
-    assert hook(tool_name="kanban_request_review", args={"task_id": "t1", "metadata": {"head_sha": "abc"}}) == FILL
+    assert hook(tool_name="kanban_request_review", args={"task_id": "t1", "metadata": {"head_sha": "abc"}}) == {
+        "action": "modify", "args": {"reviewer": "rev", "metadata": {
+            "head_sha": "abc", "conveyor_required": {"chain": ["rev"], "head_sha": "abc"}}}}
     monkeypatch.delenv("HERMES_KANBAN_TASK")
     assert hook(tool_name="kanban_request_review", args={"task_id": "t2"}) == FILL
 

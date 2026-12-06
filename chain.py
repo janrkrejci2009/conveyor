@@ -1,14 +1,16 @@
 """Review a card with an ordered chain of reviewer profiles, on the same card.
 
 The implementer's profile sets `review_chain`. The implementer's handoff pins the
-chain and the commit. Each approval but the last returns the card to the
-implementer with the native `kanban_request_changes`, run from the reviewer's own
-pre_tool_call, and the implementer's next run hands the card on with
-`kanban_request_review`, which conveyor sends to the next reviewer. That relay
-keeps the original implementer as the card's implementer, so any return reaches
-it. The last approval completes the card natively and carries the full ordered
-proof in its metadata, which the merge queue checks. The chain state lives in
-one file per card.
+chain and the commit twice: in the handoff run's metadata as `conveyor_required`,
+which Hermes stores and no reviewer can rewrite, and in one state file per card,
+which records the approvals so far. Each approval but the last is recorded, then
+returns the card to the implementer with the native `kanban_request_changes`, run
+from the reviewer's own pre_tool_call, and the implementer's next run hands the
+card on with `kanban_request_review`, which conveyor sends to the next reviewer.
+A reviewer never requests review, so the original implementer stays the card's
+implementer and any return reaches it. The last approval completes the card
+natively and carries the full ordered proof, which the merge queue checks
+against `conveyor_required`.
 """
 
 from __future__ import annotations
@@ -19,7 +21,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .doctor import hermes_root
+from .doctor import Role, hermes_root
+from .merge import REQUIRED, Required, parse_card, required_handoff
 from .reviewer import WORKER_SESSION
 from .stage_model import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, run_is_live, show_argv, tool_succeeded
 
@@ -30,6 +33,7 @@ RELAY_PREFIX = "conveyor: approved by"
 
 Runner = Callable[[list[str], int], Any]
 Dispatch = Callable[[str, dict], Any]
+Roles = Callable[[str], Any]
 
 
 @dataclass(frozen=True)
@@ -151,6 +155,9 @@ def plan_handoff(args: Any, *, review_chain: tuple[str, ...], profile: Any, sess
     named = _text(args.get("reviewer")) if isinstance(args, dict) else ""
     wanted = review_chain or ((named,) if named else ())
     if not wanted:
+        if REQUIRED in _metadata(args):
+            return Handoff(refusal=f"conveyor writes metadata.{REQUIRED} itself. Call kanban_request_review again "
+                                   "without it.")
         return None
     head = _text(_metadata(args).get("head_sha"))
     if not head:
@@ -175,7 +182,24 @@ def on_handoff(args: Any, *, review_chain: tuple[str, ...], profile: Any, sessio
         return None
     if plan.refusal:
         return _block(plan.refusal)
-    return {"action": "modify", "args": {"reviewer": plan.state.next}} if plan.state else None
+    if plan.state is None:
+        return None
+    required = {"chain": list(plan.state.chain), "head_sha": plan.state.head_sha}
+    return {"action": "modify", "args": {"reviewer": plan.state.next,
+                                         "metadata": {**_metadata(args), REQUIRED: required}}}
+
+
+def reviewer_handoff(*, profile: Any, session_source: Any, roles: Roles) -> Optional[dict]:
+    """The pre_tool_call answer for a `kanban_request_review` by a review profile: always a block.
+
+    Hermes records the profile that requests review as the card's implementer, so a reviewer
+    that requested review would take the card over and could replace the chain.
+    """
+    if session_source != WORKER_SESSION or Role.REVIEW not in roles(_text(profile)):
+        return None
+    return _block(f"conveyor: {_text(profile)} reviews cards and never requests review. To approve, call "
+                  "kanban_complete with metadata.review_outcome \"approved\" and approved_head_sha. To return the "
+                  "card to the implementer, call kanban_request_changes.")
 
 
 def after_handoff(args: Any, result: Any, *, review_chain: tuple[str, ...], profile: Any, session_source: Any,
@@ -221,20 +245,32 @@ def _dispatched(dispatch: Dispatch, name: str, args: dict) -> bool:
         return False
 
 
+def _matches(state: Chain, required: Required) -> bool:
+    return (len(state.chain) == len(required.chain)
+            and all(_same(a, b) for a, b in zip(state.chain, required.chain))
+            and _same(state.head_sha, required.head_sha))
+
+
+def _hand_over_again(required: Required) -> dict:
+    return _block(f"conveyor has no record of the review chain this card was handed over with "
+                  f"({', '.join(required.chain) or 'unreadable'} at {required.head_sha or 'no commit'}), so it did "
+                  "not complete the card. Call kanban_request_changes with the reason \"conveyor: the chain record is "
+                  "missing; the implementer hands the card over again\".")
+
+
 def on_completion(tool_name: Any, args: Any, *, profile: Any, session_source: Any, own_task: str, board: str,
-                  run_id: str, directory: Path, runner: Runner, dispatch: Dispatch) -> Optional[dict]:
-    """The pre_tool_call answer for a reviewer's `kanban_complete`. Never raises."""
+                  run_id: str, directory: Path, runner: Runner, dispatch: Dispatch, roles: Roles) -> Optional[dict]:
+    """The pre_tool_call answer for a worker's `kanban_complete` on its own card. Never raises.
+
+    The chain in play is the one the implementer's latest handoff run pinned. A card with
+    none passes through.
+    """
     try:
         if tool_name != COMPLETE_TOOL or session_source != WORKER_SESSION or not _own_card(args, own_task):
             return None
         path = chain_path(directory, board, own_task)
-        state = read_chain(path) if path is not None else None
-        me = _text(profile)
-        if path is None or state is None or not any(_same(me, name) for name in state.chain):
+        if path is None:
             return None
-        if not _same(me, state.next):
-            return _block(f"conveyor: {state.next} reviews this card next, not {me}, so it did not complete "
-                          "the card. Your run is over: call no other Kanban tool and stop.")
         shown = runner(show_argv(board, own_task), TIMEOUT_SECONDS)
         live = run_is_live(shown.stdout, run_id) if shown.returncode == 0 else None
         if live is None:
@@ -242,29 +278,56 @@ def on_completion(tool_name: Any, args: Any, *, profile: Any, session_source: An
                           "complete the card. Call kanban_complete again with the same metadata.")
         if not live:
             return None
+        required = required_handoff(parse_card(shown.stdout).runs, roles)
+        if required is None:
+            return None
+        if not required.valid:
+            return _hand_over_again(required)
+        me = _text(profile)
+        if not any(_same(me, name) for name in required.chain):
+            return _block(f"conveyor: the implementer handed this card to the review chain "
+                          f"{', '.join(required.chain)}, and {me} is not in it, so it did not "
+                          "complete the card. To hand the card over again, call kanban_request_review. To stop "
+                          "for a human, call kanban_block.")
+        state = read_chain(path)
+        if state is None or not _matches(state, required):
+            return _hand_over_again(required)
         metadata = _metadata(args)
-        refusal = approval_refusal(metadata, state)
-        if refusal:
-            return _block(refusal)
-        approved = replace(state, approvals=state.approvals + (state.next,))
-        if state.is_last:
-            return {"action": "modify", "args": {"metadata": {**metadata, PROOF_KEY: proof(approved)}}}
-        return _hand_off(state, approved, path, own_task, dispatch)
+        if _same(me, state.next):
+            refusal = approval_refusal(metadata, state)
+            if refusal:
+                return _block(refusal)
+            approved = replace(state, approvals=state.approvals + (state.next,))
+            if state.is_last:
+                return {"action": "modify", "args": {"metadata": {**metadata, PROOF_KEY: proof(approved)}}}
+            return _hand_off(state, approved, path, own_task, dispatch)
+        if state.approvals and _same(me, state.approvals[-1]):
+            refusal = approval_refusal(metadata, state)
+            if refusal:
+                return _block(refusal)
+            return _return_card(me, state.head_sha, state.next, own_task, dispatch)
+        return _block(f"conveyor: {state.next} reviews this card next, not {me}, so it did not complete the card. "
+                      f"Call kanban_request_changes with the reason \"conveyor: {state.next} reviews this card next; "
+                      "the implementer hands the card over again\".")
     except Exception:
         return _block("conveyor could not check this approval, so it did not complete the card. "
                       "Call kanban_complete again with the same metadata.")
 
 
 def _hand_off(state: Chain, approved: Chain, path: Path, task: str, dispatch: Dispatch) -> dict:
-    reviewer, following = state.next, approved.next
-    reason = relay_reason(reviewer, state.head_sha, following)
-    if not _dispatched(dispatch, CHANGES_TOOL, {"task_id": task, "reason": reason}):
-        return _block(f"conveyor could not return the card to the implementer for the hand-off to {following}, "
-                      "so it recorded nothing. Call kanban_complete again with the same metadata.")
+    """Record the approval before the return, so the implementer's relay run always reads it."""
     try:
         write_chain(path, approved)
     except OSError:
-        return _block(f"conveyor returned the card to the implementer but could not record your approval, so "
-                      f"{reviewer} reviews it again. Your run is over: call no other Kanban tool and stop.")
-    return _block(f"conveyor recorded your approval at {state.head_sha} and returned the card to the implementer, "
+        return _block("conveyor could not record your approval, so it did not return the card. "
+                      "Call kanban_complete again with the same metadata.")
+    return _return_card(state.next, state.head_sha, approved.next, task, dispatch)
+
+
+def _return_card(reviewer: str, sha: str, following: str, task: str, dispatch: Dispatch) -> dict:
+    reason = relay_reason(reviewer, sha, following)
+    if not _dispatched(dispatch, CHANGES_TOOL, {"task_id": task, "reason": reason}):
+        return _block(f"conveyor recorded your approval at {sha} but could not return the card to the implementer "
+                      f"for the hand-off to {following}. Call kanban_complete again with the same metadata.")
+    return _block(f"conveyor recorded your approval at {sha} and returned the card to the implementer, "
                   f"who hands it to {following}. Your run is over: call no other Kanban tool and stop.")

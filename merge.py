@@ -33,6 +33,8 @@ HEAD_CHANGED = "head branch was modified"
 LEAK_EXIT_CODE = 2
 VIEW_FIELDS = "state,mergeCommit,headRefName,baseRefName,isCrossRepository"
 CHAIN_PROOF = "conveyor_chain"
+REQUIRED = "conveyor_required"
+REVIEW_REQUESTED = "review_requested"
 
 # Entry files store only these fixed texts, never the command's stderr.
 REASONS = {
@@ -46,6 +48,8 @@ REASONS = {
     "scan-failed": "the secret scan could not run",
     "unreadable-entry": "unreadable queue file",
 }
+CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
+                    "approving the handed-off head in order, the last one being the completing profile")
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
@@ -83,6 +87,19 @@ class Card:
     task_id: str = ""
     status: str = ""
     events: tuple[Event, ...] = ()
+
+
+@dataclass(frozen=True)
+class Required:
+    """The chain and commit that the implementer's handoff run pinned. `chain` is empty when the stored value is malformed."""
+    index: int
+    chain: tuple[str, ...]
+    head_sha: str
+    pr: str
+
+    @property
+    def valid(self) -> bool:
+        return bool(self.chain) and all(self.chain) and bool(self.head_sha)
 
 
 @dataclass(frozen=True)
@@ -270,23 +287,59 @@ def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
     return {"claimed", "worker_bound"} <= kinds
 
 
-def _chain_complete(proof: Any, profile: str, approved: str) -> bool:
-    """A model can write the proof, so `decide` still checks the completing profile's role and worker evidence."""
-    if not isinstance(proof, dict):
-        return False
-    chain, approvals = proof.get("chain"), proof.get("approvals")
-    if not isinstance(chain, list) or not chain or not all(_text(name) for name in chain):
-        return False
-    return (approvals == chain and _text(proof.get("head_sha")).lower() == approved.lower()
-            and _text(chain[-1]).lower() == profile.lower())
+def _names(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(name.strip() if isinstance(name, str) else "" for name in value)
 
 
-def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], Sequence[doctor.Role]], *,
+def _same_names(left: Sequence[str], right: Sequence[str]) -> bool:
+    return len(left) == len(right) and all(a.lower() == b.lower() for a, b in zip(left, right))
+
+
+def profile_roles(root: Path, profile: str) -> list[doctor.Role]:
+    """The roles a profile loads, read the way doctor reads them."""
+    if not profile:
+        return []
+    return doctor.roles_of(doctor.read_profile(root, profile))
+
+
+def required_handoff(runs: Sequence[Run], roles: Callable[[str], Sequence[doctor.Role]]) -> Optional[Required]:
+    """The newest `review_requested` run of an implement profile whose metadata has `conveyor_required`.
+
+    conveyor writes that key into the implementer's handoff before Hermes stores it, and a
+    reviewer can neither request review nor rewrite an earlier run, so this is the chain
+    the card must pass.
+    """
+    for index in range(len(runs) - 1, -1, -1):
+        run = runs[index]
+        if run.outcome != REVIEW_REQUESTED or REQUIRED not in run.metadata:
+            continue
+        if doctor.Role.IMPLEMENT not in roles(run.profile):
+            continue
+        value = run.metadata[REQUIRED]
+        data = value if isinstance(value, dict) else {}
+        return Required(index, _names(data.get("chain")), _text(data.get("head_sha")), _text(run.metadata.get("pr")))
+    return None
+
+
+def _chain_complete(proof: Any, required: Required, profile: str) -> bool:
+    """A model can write the proof, so `decide` also checks it against the handoff and the completer's role."""
+    if not isinstance(proof, dict) or not required.valid:
+        return False
+    return (_same_names(_names(proof.get("chain")), required.chain)
+            and _same_names(_names(proof.get("approvals")), required.chain)
+            and _text(proof.get("head_sha")).lower() == required.head_sha.lower()
+            and required.chain[-1].lower() == profile.lower())
+
+
+def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[doctor.Role]], *,
            task_id: str = "", run_id: Any = None) -> Decision:
-    """Pure decision. `reviewer_roles(profile)` returns the roles a profile loads.
+    """Pure decision. `roles(profile)` returns the roles a profile loads.
 
-    Reasons name a field and never carry the rejected value, except a pull request URL that
-    matched the GitHub pattern and a 40-character hex sha.
+    The pull request, the head and the chain come from the implementer's handoff run, never
+    from the completion. Reasons name a field and never carry the rejected value, except a
+    pull request URL that matched the GitHub pattern and a 40-character hex sha.
     """
     def reject(code: str, reason: str) -> Decision:
         return Decision("reject", reason, code=code)
@@ -306,7 +359,7 @@ def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], 
         return reject("run-mismatch", "run_id differs from the id of the last completed run")
     if not _has_worker_evidence(card, last.id):
         return reject("no-worker-evidence", "the last completed run has no claimed and worker_bound events")
-    if list(reviewer_roles(last.profile)) != [doctor.Role.REVIEW]:
+    if list(roles(last.profile)) != [doctor.Role.REVIEW]:
         return reject("not-reviewer", "the profile that completed the card does not have review as its one role")
     if _text(last.metadata.get("review_outcome")) != "approved":
         return reject("not-approved", "review_outcome is not `approved`")
@@ -315,28 +368,20 @@ def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], 
         return reject("approved-sha-missing", "approved_head_sha is missing")
     if not _SHA.match(approved):
         return reject("approved-sha-malformed", "approved_head_sha is not a 40-character hex string")
-    handoff_index = -1
-    for index, run in enumerate(card.runs):
-        if _text(run.metadata.get("pr")) and _text(run.metadata.get("head_sha")):
-            handoff_index = index
-    if handoff_index < 0:
-        return reject("no-handoff", "no run has both pr and head_sha")
-    handoff = card.runs[handoff_index]
-    url, head = _text(handoff.metadata.get("pr")), _text(handoff.metadata.get("head_sha"))
-    newest_pr = ""
-    for run in card.runs:
-        newest_pr = _text(run.metadata.get("pr")) or newest_pr
-    if newest_pr != url:
-        return reject("pr-changed", "a later run changed pr without an approval")
-    if handoff_index > approval_index:
-        return reject("handoff-after-approval", "the handoff of pr and head_sha came after the approval")
+    required = required_handoff(card.runs, roles)
+    if required is None:
+        return reject("no-handoff", "no review request by an implement profile carries conveyor_required")
+    if required.index > approval_index:
+        return reject("handoff-after-approval", "the implementer's handoff came after the approval")
+    if not required.valid:
+        return reject("chain-incomplete", CHAIN_INCOMPLETE)
+    url, head = required.pr, required.head_sha
     if not _SHA.match(head):
         return reject("head-sha-malformed", "head_sha is not a 40-character hex string")
     if head.lower() != approved.lower():
         return reject("sha-mismatch", f"approved_head_sha {approved} differs from the handed-off head_sha {head}")
-    if not _chain_complete(last.metadata.get(CHAIN_PROOF), last.profile, approved):
-        return reject("chain-incomplete", "conveyor_chain does not show every reviewer of the chain approving "
-                                          "the approved head in order, the last one being the completing profile")
+    if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile):
+        return reject("chain-incomplete", CHAIN_INCOMPLETE)
     found = _PR_URL.match(url)
     if not found:
         return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")
@@ -571,12 +616,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     except _ShowFailed as error:
         return retry("show-failed", None, error.stderr)
 
-    def roles(profile: str) -> list[doctor.Role]:
-        if not profile:
-            return []
-        return doctor.roles_of(doctor.read_profile(root, profile))
-
-    decision = decide(card, settings, roles, task_id=entry.task_id, run_id=entry.run_id)
+    decision = decide(card, settings, lambda profile: profile_roles(root, profile),
+                      task_id=entry.task_id, run_id=entry.run_id)
     if decision.outcome == "skip":
         if not dry_run:
             path.unlink(missing_ok=True)

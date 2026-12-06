@@ -32,8 +32,13 @@ def worker_events(run_id):
             {"kind": "worker_bound", "run_id": run_id}, {"kind": "completed", "run_id": run_id}]
 
 
+def handoff(pr=URL, head=SHA, chain=("rev",)):
+    """The implementer's review request as Hermes stores it, after conveyor added `conveyor_required`."""
+    return {"pr": pr, "head_sha": head, "conveyor_required": {"chain": list(chain), "head_sha": head}}
+
+
 def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="rev", extra_runs=(),
-              task="t_1", status="done", review_run=REVIEW_RUN, evidence=True, proof="default"):
+              task="t_1", status="done", review_run=REVIEW_RUN, evidence=True, proof="default", required=None):
     if proof == "default":
         proof = {"chain": [reviewer], "head_sha": approved, "approvals": [reviewer]}
     approval = {"review_outcome": outcome, "approved_head_sha": approved}
@@ -41,7 +46,7 @@ def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="r
         approval["conveyor_chain"] = proof
     runs = [
         {"id": 7, "profile": "impl", "status": "review", "outcome": "review_requested", "worker_pid": None,
-         "metadata": {"pr": pr, "head_sha": head} if pr else {}},
+         "metadata": handoff(pr, head, required or (reviewer,)) if pr else {}},
         {"id": review_run, "profile": reviewer, "status": "done", "outcome": "completed", "worker_pid": None,
          "metadata": approval},
         *extra_runs,
@@ -152,10 +157,8 @@ def test_card_without_pr_is_skipped_and_file_removed(world):
     assert len(runner.calls) == 1
 
 
-LATER_PR_ONLY = {"id": 12, "profile": "impl", "outcome": "review_requested",
-                 "metadata": {"pr": "https://github.com/acme/shop/pull/8"}}
 LATER_HANDOFF = {"id": 12, "profile": "impl", "outcome": "review_requested",
-                 "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": SHA}}
+                 "metadata": handoff("https://github.com/acme/shop/pull/8")}
 
 
 @pytest.mark.parametrize(
@@ -177,9 +180,7 @@ LATER_HANDOFF = {"id": 12, "profile": "impl", "outcome": "review_requested",
         ({"status": "review"}, "not-done", "task.status is not `done`"),
         ({"review_run": 11}, "run-mismatch", "run_id differs from the id of the last completed run"),
         ({"evidence": False}, "no-worker-evidence", "the last completed run has no claimed and worker_bound events"),
-        ({"extra_runs": [LATER_PR_ONLY]}, "pr-changed", "a later run changed pr without an approval"),
-        ({"extra_runs": [LATER_HANDOFF]}, "handoff-after-approval",
-         "the handoff of pr and head_sha came after the approval"),
+        ({"extra_runs": [LATER_HANDOFF]}, "handoff-after-approval", "the implementer's handoff came after the approval"),
     ],
 )
 def test_reject_moves_file_to_failed_with_code_and_reason_and_runs_no_gh(world, show_kwargs, code, reason):
@@ -192,8 +193,8 @@ def test_reject_moves_file_to_failed_with_code_and_reason_and_runs_no_gh(world, 
     assert (failed["code"], failed["reason"]) == (code, reason)
 
 
-CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain approving the approved head in order, "
-                    "the last one being the completing profile")
+CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
+                    "approving the handed-off head in order, the last one being the completing profile")
 
 
 @pytest.mark.parametrize(
@@ -220,34 +221,77 @@ def test_completion_without_the_full_ordered_chain_proof_is_rejected(world, proo
 def test_a_two_reviewer_chain_proof_at_the_handed_off_head_merges(world):
     world.add("qa", auto_load=REVIEW)
     queue(world.root)
-    (outcome,), runner = run(world, card_json(proof={"chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["qa", "rev"]}))
+    (outcome,), runner = run(world, card_json(required=("qa", "rev"), proof={
+        "chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["qa", "rev"]}))
     assert (outcome.decision, outcome.action) == ("merge", "merged")
     assert GH_MERGE in runner.calls
 
 
-def test_pr_with_no_head_sha_anywhere_is_rejected_as_no_handoff(world):
+def chain_card(*runs, completer="sec", proof, completion=None):
+    """A done card: the given runs, then a completion by `completer` with `proof` and worker evidence."""
+    approval = {"review_outcome": "approved", "approved_head_sha": SHA, "conveyor_chain": proof, **(completion or {})}
+    return json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
+        *runs, {"id": REVIEW_RUN, "profile": completer, "outcome": "completed", "metadata": approval}]})
+
+
+IMPL_HANDOFF = {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": handoff(chain=("qa", "sec"))}
+
+
+def test_a_qa_only_proof_on_a_card_that_requires_qa_and_sec_is_rejected(world):
+    world.add("qa", auto_load=REVIEW)
+    queue(world.root)
+    card = chain_card(IMPL_HANDOFF, completer="qa", proof={"chain": ["qa"], "head_sha": SHA, "approvals": ["qa"]})
+    (outcome,), runner = run(world, card)
+    assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
+    assert saved(world.root, "failed")["code"] == "chain-incomplete"
+    assert runner.calls == [SHOW]
+
+
+def test_a_reviewer_handoff_that_names_a_shorter_chain_does_not_replace_the_required_one(world):
+    world.add("qa", auto_load=REVIEW)
+    world.add("sec", auto_load=REVIEW)
+    queue(world.root)
+    takeover = {"id": 6, "profile": "qa", "outcome": "review_requested", "metadata": handoff(chain=("sec",))}
+    card = chain_card(IMPL_HANDOFF, takeover, proof={"chain": ["sec"], "head_sha": SHA, "approvals": ["sec"]})
+    (outcome,), _ = run(world, card)
+    assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
+
+
+def test_the_handoff_pr_and_head_are_merged_even_when_the_completion_carries_others(world):
+    world.add("qa", auto_load=REVIEW)
+    world.add("sec", auto_load=REVIEW)
+    queue(world.root)
+    card = chain_card(IMPL_HANDOFF, proof={"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]},
+                      completion={"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA})
+    (outcome,), runner = run(world, card)
+    assert (outcome.action, outcome.detail) == ("merged", URL)
+    assert merge_calls(runner) == [GH_MERGE]
+
+
+def test_a_review_request_without_conveyor_required_is_not_a_handoff(world):
     queue(world.root)
     card = json.loads(card_json())
-    card["runs"][0]["metadata"] = {"pr": URL}
+    card["runs"][0]["metadata"] = {"pr": URL, "head_sha": SHA}
     (outcome,), _ = run(world, json.dumps(card))
-    assert (outcome.action, outcome.detail) == ("rejected", "no run has both pr and head_sha")
+    assert (outcome.action, outcome.detail) == (
+        "rejected", "no review request by an implement profile carries conveyor_required")
+    assert saved(world.root, "failed")["code"] == "no-handoff"
 
 
 def test_handoff_run_after_approval_with_same_pr_is_rejected(world):
     queue(world.root)
     card = json.loads(card_json())
-    card["runs"].append({"id": 12, "profile": "impl", "outcome": "review_requested",
-                         "metadata": {"pr": URL, "head_sha": SHA}})
+    card["runs"].append({"id": 12, "profile": "impl", "outcome": "review_requested", "metadata": handoff()})
     (outcome,), _ = run(world, json.dumps(card))
-    assert (outcome.action, outcome.detail) == ("rejected", "the handoff of pr and head_sha came after the approval")
+    assert (outcome.action, outcome.detail) == ("rejected", "the implementer's handoff came after the approval")
 
 
-def test_pr_and_head_sha_come_from_one_run_the_newest_with_both(world):
+def test_pr_and_head_sha_come_from_the_newest_handoff(world):
     queue(world.root)
     card = json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
-        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": SHA}},
+        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": handoff()},
         {"id": 6, "profile": "impl", "outcome": "review_requested",
-         "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA}},
+         "metadata": handoff("https://github.com/acme/shop/pull/8", OTHER_SHA)},
         {"id": REVIEW_RUN, "profile": "rev", "outcome": "completed",
          "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA,
                       "conveyor_chain": {"chain": ["rev"], "head_sha": OTHER_SHA, "approvals": ["rev"]}}},
@@ -259,8 +303,8 @@ def test_pr_and_head_sha_come_from_one_run_the_newest_with_both(world):
 def test_approval_of_the_older_commit_does_not_merge_the_newer_handoff(world):
     queue(world.root)
     card = json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
-        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": SHA}},
-        {"id": 6, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": OTHER_SHA}},
+        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": handoff()},
+        {"id": 6, "profile": "impl", "outcome": "review_requested", "metadata": handoff(head=OTHER_SHA)},
         {"id": REVIEW_RUN, "profile": "rev", "outcome": "completed",
          "metadata": {"review_outcome": "approved", "approved_head_sha": SHA}},
     ]})
