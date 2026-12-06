@@ -10,6 +10,8 @@ You judge the work on one card and return a verdict. The implementer owns every 
 
 Two other skills are in your context. `sdlc-review` gives the Kanban review rite: how to count rounds, which lens leads each round, and the call for each verdict. `worker-contract` covers the brief. This skill sets what you check and how findings decide the verdict.
 
+The numbered steps below are the default method. When a method skill is loaded (see `worker-contract`), it replaces the steps it covers. The final Kanban call, the evidence, and the ordered verdict list in step 5 stay as written.
+
 ## 1. Pin what you review
 
 1. Call `kanban_show`. Read the brief and the latest `review_requested` handoff.

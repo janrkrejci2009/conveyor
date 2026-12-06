@@ -112,6 +112,33 @@ hermes kanban create "Reject discounts outside 0 to 100" \
 	--model <model> --provider <provider>
 ```
 
+## Choosing a method
+
+The conveyor skills are the Kanban contract: how to read the brief, which call ends a run, what evidence to hand off, when to block. The working method is your choice: how to write code, how to test, how to review. A **method skill** is any skill loaded in the same session that is not a conveyor skill. The role skills say that a method skill replaces the default steps it covers, and that the brief, then the repository's `AGENTS.md`, then the method skill, then the conveyor steps decide a conflict.
+
+Load method skills in one of two native Hermes ways. Both are examples of names: the pstack plugin's skills (such as `pstack:tdd`) and the skills of Matt Pocock's `mattpocock/skills` repository (such as `tdd`, under the name you installed it with) are candidates, and neither is installed or tested here.
+
+For every run of a profile, add them to its `skills.auto_load`:
+
+```yaml
+skills:
+  auto_load:
+    - conveyor:worker-contract
+    - conveyor:implement
+    - pstack:tdd
+    - pstack:principle-prove-it-works
+```
+
+For every run of one card, implementer and reviewer alike, repeat `--skill` when you create it:
+
+```bash
+hermes kanban create "Reject discounts outside 0 to 100" \
+	--body-file brief.md --assignee implementer \
+	--skill pstack:tdd --skill pstack:reflect
+```
+
+conveyor does not check method skills, and `hermes conveyor doctor` looks at the conveyor skills only. A method skill whose name is missing is dropped with a warning in the Hermes log, and the run continues.
+
 ## What a handoff carries
 
 Both role skills end with a Kanban call whose `metadata` a reader can check again.

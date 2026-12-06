@@ -256,6 +256,14 @@ def test_prose_uses_plain_punctuation(path):
     assert re.findall(r"[\u2013\u2014\u2018\u2019\u201c\u201d]", text) == []
 
 
+def test_worker_contract_states_the_precedence_of_a_conflict():
+    text = (ROOT / "skills" / "worker-contract" / "SKILL.md").read_text(encoding="utf-8")
+    assert (
+        "When the two conflict on anything else, the brief wins, then the repository's `AGENTS.md`, "
+        "then the method skill, then the conveyor default steps."
+    ) in text.splitlines()
+
+
 def test_readme_documents_every_doctor_finding_code():
     source = (ROOT / "doctor.py").read_text(encoding="utf-8")
     emitted = set(re.findall(r'(?:error\(|Finding\(Level\.\w+,\s*)"([a-z-]+)"', source))
