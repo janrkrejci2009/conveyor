@@ -1,9 +1,7 @@
 """Route `kanban_request_review` away from the implementer's own profile.
 
 Hermes sends a review with no reviewer to the card's current assignee, which is
-the implementer. A profile opts in by setting `default_reviewer`. In that
-profile's Kanban worker sessions, a review call that names no reviewer gets the
-default, and a review call that names the worker's own profile is refused.
+the implementer. A profile opts in by setting `default_reviewer`.
 """
 
 from __future__ import annotations

@@ -1,10 +1,7 @@
 """Merge queue: merge an approved pull request with no LLM, after a reviewer completes a card.
 
 The `kanban_task_completed` hook only writes a small file into a queue directory, because the
-hook runs on the caller's thread with no timeout and no retry. `hermes conveyor merge run`
-reads each queued card, decides with a pure function, and runs `gh pr merge` at the commit
-the reviewer approved. Conveyor merges only when a human set `merge_enabled` and listed the
-repository in `merge_repos`. One runner holds an exclusive lock on the queue at a time.
+hook runs on the caller's thread with no timeout and no retry.
 """
 
 from __future__ import annotations
@@ -33,7 +30,7 @@ STATES = (PENDING, DONE, FAILED)
 LOCK_NAME = ".lock"
 HEAD_CHANGED = "head branch was modified"
 
-# Fixed codes are all an entry file ever stores about a failure. The text is fixed too.
+# Entry files store only these fixed texts, never the command's stderr.
 REASONS = {
     "gh-failed": "gh pr merge failed",
     "gh-timeout": "gh pr merge timed out",
@@ -145,14 +142,12 @@ def run_command(argv: Sequence[str]) -> CommandResult:
     return CommandResult(done.returncode, done.stdout, done.stderr)
 
 
-# Settings
-
 def _bool(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() in ("true", "yes", "on", "1"))
 
 
 def settings_from(get: Callable[..., Any]) -> MergeSettings:
-    """Parse settings once. `get(key, default=...)` is `ctx.get_config` or any lookalike."""
+    """`get(key, default=...)` is `ctx.get_config` or any lookalike."""
     repos = get("merge_repos", default=[])
     if isinstance(repos, str):
         repos = [repos]
@@ -191,8 +186,6 @@ def load_settings(env: Optional[Mapping[str, str]] = None) -> MergeSettings:
     return settings_from_config(YAML(typ="safe").load(path.read_text(encoding="utf-8")) or {})
 
 
-# Parsing the card
-
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
@@ -228,15 +221,12 @@ def parse_card(text: str) -> Card:
     return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events)
 
 
-# Decision
-
 def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
     """A run a dispatched worker executed has `claimed` and `worker_bound` events under its id.
 
-    The dispatcher writes `claimed` when it opens the run and the worker process writes
-    `worker_bound` once it holds the claim. A completion made with `hermes kanban complete`
-    on a card nobody claimed gets a synthesized run (kanban_db `_synthesize_ended_run`) whose
-    only event is `completed`, so a CLI approval made in the reviewer's name has neither.
+    A run that `hermes kanban complete` synthesizes on an unclaimed card (kanban_db
+    `_synthesize_ended_run`) has only `completed`, so a CLI approval in the reviewer's
+    name has neither.
     """
     if run_id is None:
         return False
@@ -309,8 +299,6 @@ def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], 
 def gh_command(decision: Decision, method: str) -> list[str]:
     return ["gh", "pr", "merge", decision.url, f"--{method}", "--match-head-commit", decision.sha]
 
-
-# Queue files
 
 def queue_dir(root: Path) -> Path:
     return root / "plugin-data" / PLUGIN / "merge-queue"
@@ -411,8 +399,6 @@ def clean_error(text: str) -> str:
     """For the operator's terminal only: the last ERROR_LIMIT characters, GitHub tokens removed."""
     return _SECRET.sub("[redacted]", text.strip())[-ERROR_LIMIT:]
 
-
-# Runner
 
 @contextmanager
 def _exclusive(base: Path) -> Iterator[None]:
@@ -535,10 +521,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,
               dry_run: bool = False) -> list[Outcome]:
-    """Process the pending entries under an exclusive lock. Raises Busy when another runner holds it.
-
-    Returns nothing, and touches nothing, when `merge_enabled` is off.
-    """
+    """Process the pending entries under an exclusive lock. Raises Busy when another runner holds it."""
     if not settings.enabled:
         return []
     base = queue_dir(root)
@@ -565,8 +548,6 @@ def render_run(outcomes: Sequence[Outcome], as_json: bool) -> str:
             lines.append(f"         stderr: {o.stderr}")
     return "\n".join(lines)
 
-
-# Status
 
 def status(root: Path) -> dict[str, list[dict[str, Any]]]:
     base = queue_dir(root)
@@ -595,8 +576,6 @@ def render_status(report: Mapping[str, Sequence[Mapping[str, Any]]], as_json: bo
             lines.append(f"  {item['file']} attempts={item.get('attempts', 0)}" + (f" {extra}" if extra else ""))
     return "\n".join(lines)
 
-
-# Command line and plugin wiring
 
 def setup_parser(subparsers) -> None:
     merge = subparsers.add_parser("merge", help="Merge approved pull requests from the merge queue")

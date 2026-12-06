@@ -1,12 +1,11 @@
 """Run a card's review on a different model than its implementation.
 
-A card's model override belongs to the card, and Hermes reads it once, when it
-admits a run. So the override has to change before the tool call that hands the
-card over commits: `before_tool_call` runs in `pre_tool_call`, and `after_tool_call`
-undoes the change in `post_tool_call` when the tool failed. Both overrides live in
-one file per card under the Hermes home, because the implementer and the reviewer
-are different profiles and only the implementer's profile reads `review_model`.
-No model decides any of it, and a failed change never stops the tool call.
+Hermes reads a card's model override once, when it admits a run, so the override
+has to change before the tool call that hands the card over commits. Both
+overrides live in one file per card under the Hermes home, because the implementer
+and the reviewer are different profiles and only the implementer's profile reads
+`review_model`. No model decides any of it, and a failed change never stops the
+tool call.
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ class Settings:
 
 @dataclass(frozen=True)
 class State:
-    """Both overrides of one card, written in the implementer's session."""
+    """The implementer's override and the review override of one card."""
     implementer: Override
     review: Override
 
@@ -114,7 +113,7 @@ def decide_before(tool_name: Any, args: Any, settings: Settings, own_task: str, 
 
 def decide_after(tool_name: Any, args: Any, result: Any, settings: Settings, own_task: str, session_source: Any,
                  state: Optional[State]) -> Decision:
-    """What to do after a tool call. Only a failed call changes anything: it undoes `decide_before`."""
+    """Undoes `decide_before` when the tool call failed."""
     if session_source != WORKER_SESSION or not own_task or not _own_card(args, own_task) or state is None:
         return NOTHING
     if tool_succeeded(result):
@@ -165,7 +164,7 @@ def _override_from(data: Any) -> Override:
 
 
 def read_state(path: Path) -> Optional[State]:
-    """A file in any other shape, including the first version's, counts as missing."""
+    """A file in any other shape counts as missing."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return State(_override_from(data["implementer"]), _override_from(data["review"]))

@@ -1,8 +1,7 @@
 """`hermes conveyor doctor`: check that role profiles carry the conveyor skills.
 
 A worker whose role skill fails to load still starts, with no contract in its
-context. Hermes logs a warning and continues. Doctor reads each profile's
-config.yaml and plugin directory and reports that case before a card runs.
+context. Hermes logs a warning and continues.
 """
 
 from __future__ import annotations
