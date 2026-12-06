@@ -340,7 +340,7 @@ def quick_start_commands():
 def test_fresh_install_script_runs_the_readme_quick_start_commands():
     script = {line.strip() for line in (ROOT / "acceptance" / "fresh_install.sh").read_text(encoding="utf-8").splitlines()}
     not_run = {line for line in quick_start_commands()
-               if line.startswith(("hermes -p reviewer-gpt auth status", "hermes -p reviewer-opus auth status",
+               if line.startswith(("hermes -p implementer chat", "hermes -p reviewer-gpt chat", "hermes -p reviewer-opus chat",
                                    "hermes gateway", "hermes kanban", "hermes plugins install", "hermes model"))}
     missing = {command for command in quick_start_commands() - not_run if not any(line.startswith(command) for line in script)}
     assert missing == set()
