@@ -8,7 +8,9 @@ Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Her
 
 You need Hermes Agent 0.23.0 or newer (`hermes --version` prints it), a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
 
-Hermes keeps its files in `"${HERMES_HOME:-$HOME/.hermes}"`: the value of `HERMES_HOME` when you set it, `~/.hermes` when you do not. This README calls that directory the Hermes home. A profile lives in `profiles/<name>` under it. No command below needs the path, because `hermes` finds it.
+Hermes keeps its files in `"${HERMES_HOME:-$HOME/.hermes}"`: the value of `HERMES_HOME` when you set it, `~/.hermes` when you do not. This README calls that directory the Hermes home. A profile lives in `profiles/<name>` under it. No command below needs the path, because `hermes` finds it. conveyor keeps its state under the Hermes root, which is the Hermes home without a trailing `profiles/<name>`. `<hermes root>` below means that directory.
+
+The first `hermes` command in a new Hermes home prepares Hermes's own dependencies. It needs the network and can take a minute. A command that runs before the preparation is done can stop with a message that tells you to run `hermes pm repair`. Run it, wait for it to finish, then run the command again. A home where `hermes` has already run does not need this.
 
 The example uses one big subscription and one small one. Claude, the big one, runs the implementer and the second reviewer. ChatGPT, the small one, runs the first reviewer, so a model from a different family checks the work first. The second reviewer is Opus rather than a security-focused Sonnet, because conveyor ships no security skill and the last check should use the strongest Claude model you have.
 
@@ -19,7 +21,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    cd conveyor
    ```
 
-2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile. It also shares the default profile's logins and subscriptions, so the new profiles are signed in when the default profile is.
+2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile. It also shares the default profile's logins and subscriptions, so the new profiles are signed in when the default profile is, and not signed in when it is not.
 
    ```bash
    hermes profile create implementer --clone
@@ -27,7 +29,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes profile create reviewer-opus --clone
    ```
 
-3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then ask each profile's model for one reply. Doctor in step 9 reads configuration files only. It does not check sign-in or model access, so this is the only check that does.
+3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then ask each profile's model for one reply. This chat check is the sign-in check. `hermes conveyor doctor` in step 9 reads configuration files only and never checks sign-in or model access.
 
    ```bash
    hermes -p implementer config set model.provider anthropic
@@ -41,7 +43,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes -p reviewer-opus chat -Q -q "Reply with: ok"
    ```
 
-   Each command prints a short reply that contains `ok`. When one fails or reports a login error, run `hermes -p <profile> model` and sign in to that profile's provider. Then run the check again. `hermes auth --help` lists the other credential commands, and `hermes -p <profile> auth status <provider>` shows one provider's state.
+   Each command prints a short reply that contains `ok`. When one fails or reports a login error, run `hermes -p <profile> model` and sign in to that profile's provider. It asks questions, so run it in a terminal where you can type. Then run the check again. `hermes auth --help` lists the other credential commands, and `hermes -p <profile> auth status <provider>` shows one provider's state.
 
 4. Install conveyor into the three profiles and enable it. `hermes plugins install` accepts a Git URL, and a `file://` URL works too, so this installs a copy of the last commit of your local checkout. Uncommitted edits are not in the copy. After a new commit, run the loop again with `--force` added to the install command. When the repository is published, install from its address instead: `hermes -p <profile> plugins install https://github.com/<owner>/conveyor --enable`.
 
@@ -72,7 +74,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes config set kanban.review_dispatch true
    ```
 
-8. Start the gateway, which runs the dispatcher. Keep this terminal open. To run it as a background service instead, use `hermes gateway install` and then `hermes gateway start`.
+8. Start the gateway, which runs the dispatcher. Keep this terminal open, and stop the gateway with Ctrl+C. To run it as a background service instead, use `hermes gateway install` and then `hermes gateway start`, and stop it with `hermes gateway stop`.
 
    ```bash
    hermes gateway run
@@ -80,7 +82,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
 
    A working gateway prints the `Hermes Gateway Starting...` box and then waits. A line `No messaging platforms enabled` is a warning you can ignore, because conveyor needs no chat platform. In a second terminal, `hermes gateway status` prints `Gateway is running`. The gateway's built-in dispatcher (`kanban.dispatch_in_gateway`, on by default) looks for ready cards every 60 seconds (`kanban.dispatch_interval_seconds`), so a new card starts within about a minute.
 
-9. Check the setup from the implementer profile. The `conveyor` command exists only in profiles that have the plugin enabled, so the `-p` flag is required. Doctor exits 1 and names the fix for any profile with an error. Doctor checks configuration only. It does not check sign-in or model access, which is what step 3 does.
+9. Check the setup from the implementer profile. The `conveyor` command exists only in profiles that have the plugin enabled, so the `-p` flag is required. Doctor exits 1 and names the fix for any profile with an error. A pass means the configuration is right. It does not mean the models answer: the chat check in step 3 does that.
 
    ```bash
    hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus
@@ -263,13 +265,13 @@ Set `review_model` (and optionally `review_provider`) in the implementer profile
 
 ## Merge queue
 
-When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. The queue also requires the chain proof: the last reviewer's completion must carry `conveyor_chain`, which conveyor adds only to a card that went through a `review_chain` or a named reviewer. A card with no `review_chain` and no named reviewer is not merged, and the queue rejects it with `chain-incomplete`. See [docs/merge.md](docs/merge.md).
+When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. The queue also requires the chain proof: the last reviewer's completion must carry `conveyor_chain`, which conveyor adds only to a card that went through a `review_chain` or a named reviewer. A card whose implementer handed it over with no `review_chain` and no named reviewer has no required chain, and the queue rejects it with `no-handoff`. A card whose proof does not match the required chain is rejected with `chain-incomplete`. See [docs/merge.md](docs/merge.md).
 
 ## What conveyor does on your machine
 
-- In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and a chain reviewer's `kanban_complete`, to check that the run is still the card's active run. When the profile or the card calls for it, they also run `hermes kanban set-model`. Each `hermes kanban` subprocess has a 12 second limit. A failed model change posts one `kanban_comment` on the card.
+- In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and every `kanban_complete`, to check that the run is still the card's active run. When `show` fails, the worker's completion is blocked and the worker is asked to call again, on cards that have no review chain too. When the profile or the card calls for it, they also run `hermes kanban set-model`. Each `hermes kanban` subprocess has a 12 second limit. A failed model change posts one `kanban_comment` on the card.
 - When a reviewer that is not the last in a `review_chain` approves, conveyor calls the native `kanban_request_changes` tool through the plugin API to return the card to the implementer, and blocks that approval.
-- conveyor keeps state under `<hermes home>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one model file per card (`cards/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on.
+- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one model file per card (`cards/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
 - `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
 - `hermes conveyor merge run` runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls are the only network access conveyor makes.
 - The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says so. No skill tells a worker to merge.
@@ -295,7 +297,7 @@ The skills are instructions, and a worker acts on them with the tools and permis
 ## Limits of version 0.1
 
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
-- The review chain has not run end to end on a live card. The merge queue checks the full chain proof and the last reviewer's approval. See [docs/review-chain.md](docs/review-chain.md).
+- The review chain ran end to end on two live cards, with two reviewers each, on a version that came before the required-chain check. The current version has run under tests with fake commands only. See [docs/review-chain.md](docs/review-chain.md).
 - conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
 - The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
 - The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).
@@ -309,6 +311,8 @@ The skills are instructions, and a worker acts on them with the tools and permis
 uv run --no-project --python 3.12 --with pytest --with "ruamel.yaml==0.18.16" python -m pytest tests -q
 hermes plugins validate .
 ```
+
+The same two commands run in CI. [CHANGELOG.md](CHANGELOG.md) lists what each version changed.
 
 ## Credits and license
 
