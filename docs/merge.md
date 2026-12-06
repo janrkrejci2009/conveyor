@@ -40,36 +40,75 @@ hermes conveyor merge status          # counts and entries of pending, done, fai
 
 `merge run` exits 0 when nothing was rejected or failed for good in this pass. It exits 1 when any entry was rejected or moved to `failed/`. A retry that is not final does not make it exit 1.
 
-For a pull request that passes every check, the runner runs exactly:
+When `merge_enabled` is not `true`, `merge run` prints that merging is disabled and exits 0. It reads no entry, moves no file, and calls neither `hermes` nor `gh`. Turning the setting off therefore stops entries that are already queued.
+
+One runner works at a time. `merge run` takes an exclusive, non-blocking `flock` on `<queue>/.lock` and holds it until it finishes. A second runner that cannot take the lock prints that another merge run is in progress and exits 0 without touching any entry. `merge status` does not lock.
+
+For a pull request that passes every check, the runner runs, in order:
 
 ```sh
+hermes kanban --board <board> show <task_id> --json
 gh pr merge https://github.com/acme/shop/pull/7 --squash --match-head-commit <approved_head_sha>
+gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit
 ```
 
-`--match-head-commit` makes GitHub refuse the merge if the branch moved after the review.
+`--match-head-commit` makes GitHub refuse the merge if the branch moved after the review. The entry moves to `done/` only when `gh pr view` reports `state` `MERGED`. If the state is anything else, GitHub may have put the pull request on auto-merge or in a merge queue. The runner then runs `gh pr merge <url> --disable-auto`, ignores its result, and moves the entry to `failed/` with the reason `not merged directly`. If `gh pr view` itself fails, the entry moves to `failed/` with `view-failed` and the merge is not retried, because it may already have happened. Check the pull request by hand.
+
+## What the runner checks
+
+The runner merges only when every check passes. Each failed check rejects the entry at once and never retries it. The reason names the field and never repeats the rejected value, except a pull request URL that matched the GitHub pattern and a 40-character hex sha.
+
+- Same card: `task.id` in the `show` output equals the queued task id, and `task.status` is `done`.
+- Same run: when the hook gave a `run_id`, it equals the id of the last run with outcome `completed`.
+- A real review run: the last completed run has both a `claimed` and a `worker_bound` event under its run id. A dispatched worker leaves both. A completion made with `hermes kanban complete` on a card nobody claimed gets a synthesized run with neither, so it is rejected.
+- Reviewer: the profile of that run has review as its one role, `review_outcome` is `approved`, and `approved_head_sha` is 40 hex characters.
+- One handoff: the pull request URL and `head_sha` come from the same run, the newest run whose metadata has both `pr` and `head_sha`. `approved_head_sha` equals that `head_sha`. No later run may carry a different `pr`, and the handoff must come before the approval.
+- The URL is `https://github.com/<owner>/<repo>/pull/<number>` and the repository is in `merge_repos`.
 
 ## What each outcome means
 
 | Outcome | Cause | What happens to the file |
 | --- | --- | --- |
 | `skip` | No run on the card has `metadata.pr`. It is not a pull-request card. | Removed. |
-| `reject` | The profile that completed the card does not have review as its one role; `review_outcome` is not `approved`; `approved_head_sha` is missing or not 40 hex characters; it differs from the newest `head_sha` the implementer handed off; the URL is not `https://github.com/<owner>/<repo>/pull/<number>`; or the repository is not in `merge_repos`. | Moved to `failed/` with the reason. Never retried. |
-| `merge` | Everything above holds. | `gh` exit code 0 moves it to `done/`. A nonzero exit adds 1 to `attempts` and keeps it in `pending/` with `last_error`, until `attempts` reaches `merge_max_attempts`. Then it moves to `failed/` with the last error. |
+| `reject` | Any check above fails, or `gh pr merge` says the head branch was modified. | Moved to `failed/` with a code and a reason. Never retried. |
+| `merge` | Every check passes. | `gh` exit code 0 and `state` `MERGED` move it to `done/`. A nonzero `gh` exit adds 1 to `attempts` and keeps it in `pending/`, until `attempts` reaches `merge_max_attempts`. Then it moves to `failed/`. |
 
-If `hermes kanban show` itself fails or prints no card, that counts as a failed attempt in the same way. `last_error` keeps at most the last 2000 characters of stderr, with GitHub tokens removed.
+GitHub signals a moved head with the message `Head branch was modified`. The runner matches that text in the `gh` error, ignoring case, and treats it as a reject at once. This text comes from the GitHub API, not from the `gh` source, and was not seen against a live pull request. If GitHub words it differently, the entry retries until `merge_max_attempts`, and `--match-head-commit` still stops the merge.
+
+If `hermes kanban show` fails or prints no card, that counts as a failed attempt in the same way.
 
 To retry a request that is in `failed/`, move its file back to `pending/` and set `attempts` to `0`.
+
+## Codes
+
+Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed` and `gh-timeout`. Raw `gh` and `hermes` error text is printed to the terminal of `merge run`, with GitHub tokens removed, and is never written to a file.
+
+| Code | Meaning |
+| --- | --- |
+| `gh-failed` | `gh pr merge` exited nonzero. Retried. |
+| `gh-timeout` | `gh pr merge` timed out (exit code 124). Retried. |
+| `show-failed` | `hermes kanban show` failed or printed no card. Retried. |
+| `head-changed` | GitHub said the head branch was modified. Rejected. |
+| `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
+| `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
+| `unreadable-entry` | The queue file is not valid. Rejected. |
+| `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `no-handoff`, `pr-changed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
+
+## Limits
+
+The base branch of the pull request is not checked. A pull request retargeted after approval, at the same commit, still merges. The window between the last check and the call to GitHub is not closed: the card can change after the runner reads it. `--match-head-commit` is the only guard that holds at the moment of the merge.
 
 ## Where the files are
 
 ```
 <hermes root>/plugin-data/conveyor/merge-queue/
-  pending/<board>--<task_id>.json
-  done/<board>--<task_id>.json
-  failed/<board>--<task_id>.json
+  .lock
+  pending/<board>--<task_id>--<run_id>.json
+  done/<board>--<task_id>--<run_id>.json
+  failed/<board>--<task_id>--<run_id>.json
 ```
 
-`<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: board, task id, run id, the profile that completed the card, enqueue time, `attempts`, and the reason or error when there is one.
+`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: board, task id, run id, the profile that completed the card, enqueue time, `attempts`, and the code and reason when there is one.
 
 ## Schedule it
 

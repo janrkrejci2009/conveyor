@@ -1,3 +1,4 @@
+import fcntl
 import json
 from argparse import ArgumentParser
 from datetime import datetime, timezone
@@ -8,37 +9,55 @@ from conveyor import merge
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
+COMMIT = "c" * 40
 URL = "https://github.com/acme/shop/pull/7"
 REVIEW = ["conveyor:worker-contract", "conveyor:review"]
 IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 SETTINGS = merge.MergeSettings(enabled=True, repos=("acme/shop",))
+MERGED = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}})
+REVIEW_RUN = 9
 
 
 def clock():
     return NOW
 
 
-def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="rev", extra_runs=()):
+def worker_events(run_id):
+    """What a dispatched worker leaves in `kanban show` for its run (shape taken from a real review run)."""
+    return [{"kind": "claimed", "run_id": run_id}, {"kind": "spawned", "run_id": run_id},
+            {"kind": "worker_bound", "run_id": run_id}, {"kind": "completed", "run_id": run_id}]
+
+
+def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="rev", extra_runs=(),
+              task="t_1", status="done", review_run=REVIEW_RUN, evidence=True):
     runs = [
-        {"profile": "impl", "outcome": "review_requested", "metadata": {"pr": pr, "head_sha": head} if pr else {}},
-        {"profile": reviewer, "outcome": "completed",
+        {"id": 7, "profile": "impl", "status": "review", "outcome": "review_requested", "worker_pid": None,
+         "metadata": {"pr": pr, "head_sha": head} if pr else {}},
+        {"id": review_run, "profile": reviewer, "status": "done", "outcome": "completed", "worker_pid": None,
          "metadata": {"review_outcome": outcome, "approved_head_sha": approved}},
         *extra_runs,
     ]
-    return json.dumps({"task": {"id": "t_1"}, "runs": runs, "events": []})
+    events = worker_events(review_run) if evidence else [{"kind": "completed", "run_id": review_run}]
+    return json.dumps({"task": {"id": task, "status": status}, "runs": runs, "events": events})
 
 
 class FakeRunner:
-    def __init__(self, show, gh=(0, "")):
-        self.show, self.gh, self.calls = show, gh, []
+    def __init__(self, show, gh=(0, ""), view=(0, MERGED), disable=(0, ""), show_code=0, show_err="", on_call=None):
+        self.show, self.gh, self.view, self.disable = show, gh, view, disable
+        self.show_code, self.show_err, self.on_call, self.calls = show_code, show_err, on_call, []
 
     def __call__(self, argv):
         self.calls.append(list(argv))
+        if self.on_call:
+            self.on_call(list(argv))
+        if argv[0] == "gh" and argv[2] == "view":
+            return merge.CommandResult(self.view[0], self.view[1], "view stderr" if self.view[0] else "")
+        if argv[0] == "gh" and "--disable-auto" in argv:
+            return merge.CommandResult(self.disable[0], "", self.disable[1])
         if argv[0] == "gh":
-            code, err = self.gh
-            return merge.CommandResult(code, "", err)
-        return merge.CommandResult(0, self.show, "")
+            return merge.CommandResult(self.gh[0], "", self.gh[1])
+        return merge.CommandResult(self.show_code, self.show, self.show_err)
 
 
 @pytest.fixture
@@ -48,16 +67,16 @@ def world(home):
     return home
 
 
-def pending(root, board="main", task="t_1"):
-    return merge.queue_dir(root) / "pending" / f"{board}--{task}.json"
+def pending(root, board="main", task="t_1", run=REVIEW_RUN):
+    return merge.queue_dir(root) / "pending" / f"{board}--{task}--{run}.json"
 
 
 def queue(root, **kwargs):
-    return merge.enqueue(root, board="main", task_id="t_1", run_id=9, profile_name="rev", clock=clock, **kwargs)
+    return merge.enqueue(root, board="main", task_id="t_1", run_id=REVIEW_RUN, profile_name="rev", clock=clock, **kwargs)
 
 
-def run(world, show, settings=SETTINGS, gh=(0, ""), dry_run=False):
-    runner = FakeRunner(show, gh)
+def run(world, show, settings=SETTINGS, dry_run=False, **fake):
+    runner = FakeRunner(show, **fake)
     outcomes = merge.run_queue(world.root, settings, runner=runner, clock=clock, dry_run=dry_run)
     return outcomes, runner
 
@@ -67,17 +86,28 @@ def files(root, state):
     return sorted(p.name for p in folder.glob("*.json")) if folder.is_dir() else []
 
 
-def test_merge_runs_the_exact_gh_command_and_moves_file_to_done(world):
+def saved(root, state, name="main--t_1--9.json"):
+    return json.loads((merge.queue_dir(root) / state / name).read_text())
+
+
+def everything_on_disk(root):
+    return "".join(p.read_text() for p in merge.queue_dir(root).rglob("*") if p.is_file())
+
+
+GH_MERGE = ["gh", "pr", "merge", URL, "--squash", "--match-head-commit", SHA]
+GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit"]
+GH_DISABLE = ["gh", "pr", "merge", URL, "--disable-auto"]
+SHOW = ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"]
+
+
+def test_merge_runs_the_exact_gh_commands_and_moves_file_to_done(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json())
-    assert runner.calls == [
-        ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"],
-        ["gh", "pr", "merge", "https://github.com/acme/shop/pull/7", "--squash", "--match-head-commit", SHA],
-    ]
+    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW]
     assert (outcome.decision, outcome.action, outcome.detail) == ("merge", "merged", URL)
-    assert files(world.root, "pending") == [] and files(world.root, "done") == ["main--t_1.json"]
-    done = json.loads((merge.queue_dir(world.root) / "done" / "main--t_1.json").read_text())
-    assert done["merged_at"] == "2026-01-02T03:04:05Z" and done["merged_head_sha"] == SHA
+    assert files(world.root, "pending") == [] and files(world.root, "done") == ["main--t_1--9.json"]
+    done = saved(world.root, "done")
+    assert (done["merged_at"], done["merged_head_sha"], done["merge_commit"]) == ("2026-01-02T03:04:05Z", SHA, COMMIT)
 
 
 @pytest.mark.parametrize("method", ["merge", "rebase"])
@@ -96,35 +126,113 @@ def test_card_without_pr_is_skipped_and_file_removed(world):
     assert len(runner.calls) == 1
 
 
+LATER_PR_ONLY = {"id": 12, "profile": "impl", "outcome": "review_requested",
+                 "metadata": {"pr": "https://github.com/acme/shop/pull/8"}}
+LATER_HANDOFF = {"id": 12, "profile": "impl", "outcome": "review_requested",
+                 "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": SHA}}
+
+
 @pytest.mark.parametrize(
-    "show_kwargs, reason",
+    "show_kwargs, code, reason",
     [
-        ({"reviewer": "impl"}, "profile `impl` completed the card and does not have review as its one role"),
-        ({"outcome": "changes_requested"}, "review_outcome is `changes_requested`, not `approved`"),
-        ({"approved": ""}, "approved_head_sha is missing"),
-        ({"approved": "abc123", "head": "abc123"}, "approved_head_sha is not a 40-character hex string"),
-        ({"approved": OTHER_SHA},
-         f"approved_head_sha {OTHER_SHA} differs from the latest handed-off head_sha {SHA}"),
-        ({"pr": "https://github.com/acme/shop/issues/7"},
-         "`https://github.com/acme/shop/issues/7` is not a https://github.com/<owner>/<repo>/pull/<number> URL"),
-        ({"pr": "https://github.com/evil/shop/pull/7"}, "evil/shop is not in merge_repos"),
+        ({"reviewer": "impl"}, "not-reviewer", "the profile that completed the card does not have review as its one role"),
+        ({"outcome": "changes_requested"}, "not-approved", "review_outcome is not `approved`"),
+        ({"approved": ""}, "approved-sha-missing", "approved_head_sha is missing"),
+        ({"approved": "abc123", "head": "abc123"}, "approved-sha-malformed",
+         "approved_head_sha is not a 40-character hex string"),
+        ({"approved": OTHER_SHA}, "sha-mismatch",
+         f"approved_head_sha {OTHER_SHA} differs from the handed-off head_sha {SHA}"),
+        ({"head": "abc123"}, "head-sha-malformed", "head_sha is not a 40-character hex string"),
+        ({"pr": "https://github.com/acme/shop/issues/7"}, "bad-pr-url",
+         "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL"),
+        ({"pr": "https://github.com/evil/shop/pull/7"}, "repo-not-allowed", "evil/shop is not in merge_repos"),
+        ({"task": "t_2"}, "card-mismatch", "task.id differs from the queued task id"),
+        ({"status": "ready"}, "not-done", "task.status is not `done`"),
+        ({"status": "review"}, "not-done", "task.status is not `done`"),
+        ({"review_run": 11}, "run-mismatch", "run_id differs from the id of the last completed run"),
+        ({"evidence": False}, "no-worker-evidence", "the last completed run has no claimed and worker_bound events"),
+        ({"extra_runs": [LATER_PR_ONLY]}, "pr-changed", "a later run changed pr without an approval"),
+        ({"extra_runs": [LATER_HANDOFF]}, "handoff-after-approval",
+         "the handoff of pr and head_sha came after the approval"),
     ],
 )
-def test_reject_moves_file_to_failed_with_reason_and_runs_no_gh(world, show_kwargs, reason):
+def test_reject_moves_file_to_failed_with_code_and_reason_and_runs_no_gh(world, show_kwargs, code, reason):
     queue(world.root)
     (outcome,), runner = run(world, card_json(**show_kwargs))
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", reason)
     assert [call[0] for call in runner.calls] == ["hermes"]
-    assert files(world.root, "pending") == [] and files(world.root, "failed") == ["main--t_1.json"]
-    failed = json.loads((merge.queue_dir(world.root) / "failed" / "main--t_1.json").read_text())
-    assert failed["reason"] == reason
+    assert files(world.root, "pending") == [] and files(world.root, "failed") == ["main--t_1--9.json"]
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == (code, reason)
 
 
-def test_card_completed_by_implement_profile_is_rejected(world):
+def test_pr_with_no_head_sha_anywhere_is_rejected_as_no_handoff(world):
     queue(world.root)
-    (outcome,), _ = run(world, card_json(reviewer="impl"))
+    card = json.loads(card_json())
+    card["runs"][0]["metadata"] = {"pr": URL}
+    (outcome,), _ = run(world, json.dumps(card))
+    assert (outcome.action, outcome.detail) == ("rejected", "no run has both pr and head_sha")
+
+
+def test_handoff_run_after_approval_with_same_pr_is_rejected(world):
+    queue(world.root)
+    card = json.loads(card_json())
+    card["runs"].append({"id": 12, "profile": "impl", "outcome": "review_requested",
+                         "metadata": {"pr": URL, "head_sha": SHA}})
+    (outcome,), _ = run(world, json.dumps(card))
+    assert (outcome.action, outcome.detail) == ("rejected", "the handoff of pr and head_sha came after the approval")
+
+
+def test_pr_and_head_sha_come_from_one_run_the_newest_with_both(world):
+    queue(world.root)
+    card = json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
+        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": SHA}},
+        {"id": 6, "profile": "impl", "outcome": "review_requested",
+         "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA}},
+        {"id": REVIEW_RUN, "profile": "rev", "outcome": "completed",
+         "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA}},
+    ]})
+    _, runner = run(world, card)
+    assert runner.calls[1][3:] == ["https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA]
+
+
+def test_approval_of_the_older_commit_does_not_merge_the_newer_handoff(world):
+    queue(world.root)
+    card = json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
+        {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": SHA}},
+        {"id": 6, "profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": OTHER_SHA}},
+        {"id": REVIEW_RUN, "profile": "rev", "outcome": "completed",
+         "metadata": {"review_outcome": "approved", "approved_head_sha": SHA}},
+    ]})
+    (outcome,), runner = run(world, card)
+    assert outcome.detail == f"approved_head_sha {SHA} differs from the handed-off head_sha {OTHER_SHA}"
+    assert [call[0] for call in runner.calls] == ["hermes"]
+
+
+def test_entry_without_a_run_id_skips_only_the_run_id_check(world):
+    merge.enqueue(world.root, board="main", task_id="t_1", clock=clock)
+    (outcome,), _ = run(world, card_json(review_run=31))
+    assert outcome.action == "merged"
+
+
+def test_completion_from_the_cli_leaves_no_worker_events_and_is_rejected(world):
+    queue(world.root)
+    card = json.loads(card_json())
+    card["events"] = [{"kind": "created", "run_id": None}, {"kind": "review_requested", "run_id": 7},
+                      {"kind": "completed", "run_id": REVIEW_RUN}]
+    (outcome,), runner = run(world, json.dumps(card))
     assert (outcome.action, outcome.detail) == (
-        "rejected", "profile `impl` completed the card and does not have review as its one role")
+        "rejected", "the last completed run has no claimed and worker_bound events")
+    assert saved(world.root, "failed")["code"] == "no-worker-evidence"
+    assert [call[0] for call in runner.calls] == ["hermes"]
+
+
+def test_claim_events_of_another_run_are_not_evidence(world):
+    queue(world.root)
+    card = json.loads(card_json())
+    card["events"] = worker_events(7) + [{"kind": "completed", "run_id": REVIEW_RUN}]
+    (outcome,), _ = run(world, json.dumps(card))
+    assert saved(world.root, "failed")["code"] == "no-worker-evidence"
 
 
 def test_empty_allow_list_rejects(world):
@@ -133,35 +241,44 @@ def test_empty_allow_list_rejects(world):
     assert outcome.detail == "acme/shop is not in merge_repos"
 
 
-def test_latest_pr_and_head_sha_come_from_the_newest_runs(world):
-    queue(world.root)
-    newer = {"profile": "impl", "outcome": "review_requested",
-             "metadata": {"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA}}
-    card = json.dumps({"runs": [
-        {"profile": "impl", "outcome": "review_requested", "metadata": {"pr": URL, "head_sha": SHA}},
-        newer,
-        {"profile": "rev", "outcome": "completed",
-         "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA}},
-    ]})
-    _, runner = run(world, card)
-    assert runner.calls[1][3:] == ["https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA]
+SECRET_URL = "https://github.com/acme/shop/pull/7?token=SECRETVALUE"
 
 
-def test_failing_gh_keeps_entry_pending_with_attempts_one(world):
+@pytest.mark.parametrize("show_kwargs", [{"pr": SECRET_URL}, {"outcome": "SECRETVALUE"}, {"task": "SECRETVALUE"},
+                                         {"head": "SECRETVALUE"}])
+def test_reject_reason_and_file_never_hold_a_rejected_value(world, show_kwargs):
     queue(world.root)
-    (outcome,), _ = run(world, card_json(), gh=(1, "network down"))
-    assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "network down")
+    (outcome,), _ = run(world, card_json(**show_kwargs))
+    assert outcome.action == "rejected"
+    assert "SECRETVALUE" not in outcome.detail and "SECRETVALUE" not in everything_on_disk(world.root)
+
+
+def test_failing_gh_keeps_entry_pending_with_a_code_and_the_exit_code_only(world):
+    queue(world.root)
+    (outcome,), _ = run(world, card_json(), gh=(1, "network down for bob@example.com"))
+    assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "gh-failed")
+    assert outcome.stderr == "network down for bob@example.com"
     data = json.loads(pending(world.root).read_text())
-    assert (data["attempts"], data["last_error"]) == (1, "network down")
+    assert (data["attempts"], data["last_error"], data["last_exit_code"]) == (1, "gh-failed", 1)
+    assert "bob@example.com" not in everything_on_disk(world.root)
 
 
-def test_fifth_failure_moves_entry_to_failed(world):
+def test_gh_timeout_retries_with_its_own_code(world):
+    queue(world.root)
+    (outcome,), _ = run(world, card_json(), gh=(124, "timed out: gh"))
+    assert (outcome.action, outcome.detail) == ("retry", "gh-timeout")
+    data = json.loads(pending(world.root).read_text())
+    assert (data["last_error"], data["last_exit_code"]) == ("gh-timeout", 124)
+
+
+def test_fifth_failure_moves_entry_to_failed_with_code_and_exit_code(world):
     queue(world.root)
     actions = [run(world, card_json(), gh=(1, f"boom {n}"))[0][0].action for n in range(5)]
     assert actions == ["retry", "retry", "retry", "retry", "failed"]
-    assert files(world.root, "pending") == [] and files(world.root, "failed") == ["main--t_1.json"]
-    failed = json.loads((merge.queue_dir(world.root) / "failed" / "main--t_1.json").read_text())
-    assert (failed["attempts"], failed["reason"]) == (5, "boom 4")
+    assert files(world.root, "pending") == [] and files(world.root, "failed") == ["main--t_1--9.json"]
+    failed = saved(world.root, "failed")
+    assert (failed["attempts"], failed["code"], failed["reason"]) == (5, "gh-failed", "gh pr merge failed with exit code 1")
+    assert "boom" not in everything_on_disk(world.root)
 
 
 def test_max_attempts_setting_is_honoured(world):
@@ -171,26 +288,71 @@ def test_max_attempts_setting_is_honoured(world):
     assert actions == ["retry", "failed"]
 
 
-def test_error_keeps_last_2000_characters_and_drops_tokens(world):
+def test_head_changed_at_github_is_a_reject_at_once_not_a_retry(world):
     queue(world.root)
-    token = "ghp_" + "A" * 36
-    error = "x" * 5000 + f" token={token} END"
-    run(world, card_json(), gh=(1, error))
-    saved = json.loads(pending(world.root).read_text())["last_error"]
-    assert len(saved) == 2000 and saved.endswith("token=[redacted] END") and token not in saved
+    (outcome,), runner = run(world, card_json(), gh=(1, "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"))
+    assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", "the pull request head changed after approval")
+    assert files(world.root, "pending") == [] and saved(world.root, "failed")["code"] == "head-changed"
+    assert saved(world.root, "failed")["attempts"] == 0
+    assert runner.calls == [SHOW, GH_MERGE]
 
 
-def test_unreadable_card_output_is_a_retry(world):
+def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
     queue(world.root)
-    (outcome,), runner = run(world, "not json")
-    assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "no card with a runs list in the output")
+    (outcome,), runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})),
+                             disable=(1, "cannot disable"))
+    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW, GH_DISABLE]
+    assert (outcome.action, outcome.detail) == ("rejected", "not merged directly")
+    assert files(world.root, "done") == [] and files(world.root, "pending") == []
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == ("not-merged", "not merged directly")
+
+
+def test_view_failure_after_the_merge_call_fails_the_entry_and_does_not_retry_the_merge(world, capsys):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), view=(1, ""))
+    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW]
+    assert (outcome.action, outcome.stderr) == ("rejected", "view stderr")
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == ("view-failed", "gh pr view failed after the merge call")
+    assert "view stderr" not in everything_on_disk(world.root)
+
+
+def test_unreadable_view_output_fails_the_entry(world):
+    queue(world.root)
+    run(world, card_json(), view=(0, "not json"))
+    assert saved(world.root, "failed")["code"] == "view-failed"
+
+
+def test_show_failure_is_a_retry_with_a_code_and_stderr_goes_to_the_operator(world):
+    queue(world.root)
+    (outcome,), runner = run(world, "", show_code=1, show_err="boom with token ghp_" + "A" * 36)
+    assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "show-failed")
+    assert outcome.stderr == "boom with token [redacted]"
+    assert json.loads(pending(world.root).read_text())["last_error"] == "show-failed"
+    assert "boom" not in everything_on_disk(world.root)
     assert [call[0] for call in runner.calls] == ["hermes"]
+
+
+def test_unreadable_card_output_is_a_show_failed_retry(world):
+    queue(world.root)
+    (outcome,), _ = run(world, "not json")
+    assert (outcome.action, outcome.attempts, outcome.detail) == ("retry", 1, "show-failed")
 
 
 def test_card_json_after_log_lines_is_parsed(world):
     queue(world.root)
     (outcome,), _ = run(world, "warning: something\n" + card_json())
     assert outcome.action == "merged"
+
+
+def test_unreadable_queue_file_fails_with_a_fixed_reason(world):
+    path = pending(world.root)
+    path.parent.mkdir(parents=True)
+    path.write_text("{broken", encoding="utf-8")
+    (outcome,), _ = run(world, card_json())
+    assert (outcome.action, outcome.detail) == ("rejected", "unreadable queue file")
+    assert saved(world.root, "failed")["code"] == "unreadable-entry"
 
 
 def test_dry_run_runs_no_gh_and_keeps_the_pending_file(world):
@@ -208,30 +370,128 @@ def test_dry_run_leaves_rejects_and_skips_in_place(world):
     queue(world.root)
     (outcome,), _ = run(world, card_json(outcome="changes_requested"), dry_run=True)
     assert outcome.action == "dry-run" and outcome.decision == "reject"
-    assert files(world.root, "pending") == ["main--t_1.json"] and files(world.root, "failed") == []
+    assert files(world.root, "pending") == ["main--t_1--9.json"] and files(world.root, "failed") == []
 
 
-def test_enqueue_writes_one_file_with_the_card_facts(world):
+def test_enqueue_writes_one_file_named_with_the_run_id(world):
     path = queue(world.root)
-    assert path == pending(world.root)
+    assert path == pending(world.root) and path.name == "main--t_1--9.json"
     assert json.loads(path.read_text()) == {
         "attempts": 0, "board": "main", "enqueued_at": "2026-01-02T03:04:05Z",
         "profile_name": "rev", "run_id": 9, "task_id": "t_1",
     }
 
 
+def test_enqueue_without_a_run_id_has_the_short_name(world):
+    path = merge.enqueue(world.root, board="main", task_id="t_1", clock=clock)
+    assert path.name == "main--t_1.json"
+
+
+def test_two_completions_of_one_task_get_two_entries(world):
+    queue(world.root)
+    second = merge.enqueue(world.root, board="main", task_id="t_1", run_id=12, clock=clock)
+    assert second.name == "main--t_1--12.json"
+    assert files(world.root, "pending") == ["main--t_1--12.json", "main--t_1--9.json"]
+
+
 def test_enqueue_twice_leaves_one_pending_file_and_keeps_attempts(world):
     queue(world.root)
     run(world, card_json(), gh=(1, "x"))
     assert queue(world.root) is None
-    assert files(world.root, "pending") == ["main--t_1.json"]
+    assert files(world.root, "pending") == ["main--t_1--9.json"]
     assert json.loads(pending(world.root).read_text())["attempts"] == 1
+
+
+@pytest.mark.parametrize("state", ["done", "failed"])
+def test_enqueue_never_requeues_a_completion_that_already_finished(world, state):
+    queue(world.root)
+    (merge.queue_dir(world.root) / state).mkdir()
+    pending(world.root).rename(merge.queue_dir(world.root) / state / "main--t_1--9.json")
+    assert queue(world.root) is None
+    assert files(world.root, "pending") == []
 
 
 @pytest.mark.parametrize("task", ["../evil", "a/b", ""])
 def test_enqueue_refuses_names_that_could_leave_the_queue(world, task):
     assert merge.enqueue(world.root, board="main", task_id=task, clock=clock) is None
     assert not merge.queue_dir(world.root).exists()
+
+
+def test_enqueue_refuses_a_run_id_that_could_leave_the_queue(world):
+    assert merge.enqueue(world.root, board="main", task_id="t_1", run_id="../x", clock=clock) is None
+    assert not merge.queue_dir(world.root).exists()
+
+
+def hold_lock(root):
+    folder = merge.queue_dir(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    handle = open(folder / ".lock", "a")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+def test_second_runner_prints_in_progress_exits_0_and_touches_nothing(world, capsys):
+    queue(world.root)
+    before = pending(world.root).read_text()
+    holder = hold_lock(world.root)
+    try:
+        runner = FakeRunner(card_json())
+        code = merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=runner, clock=clock)
+    finally:
+        holder.close()
+    assert code == 0
+    assert capsys.readouterr().out == "Another merge run is in progress. Nothing was read or changed.\n"
+    assert runner.calls == [] and pending(world.root).read_text() == before
+    assert files(world.root, "done") == [] and files(world.root, "failed") == []
+
+
+def test_run_queue_raises_busy_when_the_lock_is_held(world):
+    holder = hold_lock(world.root)
+    try:
+        with pytest.raises(merge.Busy):
+            merge.run_queue(world.root, SETTINGS, runner=FakeRunner(""), clock=clock)
+    finally:
+        holder.close()
+
+
+def test_the_lock_is_held_while_an_entry_is_processed_and_released_after(world):
+    queue(world.root)
+    seen = []
+
+    def probe(argv):
+        if argv[0] == "gh" and argv[2] == "merge" and "--match-head-commit" in argv:
+            other = open(merge.queue_dir(world.root) / ".lock", "a")
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append("free")
+            except OSError:
+                seen.append("held")
+            finally:
+                other.close()
+
+    run(world, card_json(), on_call=probe)
+    assert seen == ["held"]
+    hold_lock(world.root).close()
+
+
+def test_disabled_merging_prints_and_touches_nothing_with_a_nonempty_queue(world, capsys):
+    queue(world.root)
+    before = pending(world.root).read_text()
+    runner = FakeRunner(card_json())
+    disabled = merge.MergeSettings(enabled=False, repos=("acme/shop",))
+    code = merge.handle(parse("merge", "run"), disabled, root=world.root, runner=runner, clock=clock)
+    assert code == 0
+    assert capsys.readouterr().out == "Merging is disabled: set merge_enabled to true to turn it on. Nothing was read or changed.\n"
+    assert runner.calls == []
+    assert files(world.root, "pending") == ["main--t_1--9.json"] and pending(world.root).read_text() == before
+    assert not (merge.queue_dir(world.root) / ".lock").exists()
+
+
+def test_run_queue_with_merging_disabled_returns_nothing(world):
+    queue(world.root)
+    runner = FakeRunner(card_json())
+    assert merge.run_queue(world.root, merge.MergeSettings(), runner=runner, clock=clock) == []
+    assert runner.calls == []
 
 
 class Ctx:
@@ -272,7 +532,7 @@ def test_hook_twice_leaves_one_pending_file_under_the_hermes_root(monkeypatch, w
     merge.register(ctx)
     completed(ctx)
     completed(ctx)
-    assert files(world.root, "pending") == ["main--t_1.json"]
+    assert files(world.root, "pending") == ["main--t_1--9.json"]
     assert json.loads(pending(world.root).read_text())["profile_name"] == "rev"
 
 
@@ -346,19 +606,19 @@ def test_handle_run_json_output(world, capsys):
 
 def test_status_lists_counts_and_entries(world, capsys):
     queue(world.root)
-    merge.enqueue(world.root, board="main", task_id="t_2", clock=clock)
     run(world, card_json(), gh=(1, "x"))
+    merge.enqueue(world.root, board="main", task_id="t_2", clock=clock)
     code = merge.handle(parse("merge", "status", "--json"), SETTINGS, root=world.root)
     report = json.loads(capsys.readouterr().out)
     assert code == 0
     assert report["counts"] == {"pending": 2, "done": 0, "failed": 0}
-    assert [(e["file"], e["attempts"]) for e in report["pending"]] == [("main--t_1.json", 1), ("main--t_2.json", 1)]
+    assert [(e["file"], e["attempts"]) for e in report["pending"]] == [("main--t_1--9.json", 1), ("main--t_2.json", 0)]
 
 
 def test_status_text(world, capsys):
     queue(world.root)
     merge.handle(parse("merge", "status"), SETTINGS, root=world.root)
-    assert capsys.readouterr().out == "pending: 1\n  main--t_1.json attempts=0\ndone: 0\nfailed: 0\n"
+    assert capsys.readouterr().out == "pending: 1\n  main--t_1--9.json attempts=0\ndone: 0\nfailed: 0\n"
 
 
 def test_handle_without_subcommand_prints_usage(capsys):

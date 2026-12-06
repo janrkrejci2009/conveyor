@@ -4,20 +4,22 @@ The `kanban_task_completed` hook only writes a small file into a queue directory
 hook runs on the caller's thread with no timeout and no retry. `hermes conveyor merge run`
 reads each queued card, decides with a pure function, and runs `gh pr merge` at the commit
 the reviewer approved. Conveyor merges only when a human set `merge_enabled` and listed the
-repository in `merge_repos`.
+repository in `merge_repos`. One runner holds an exclusive lock on the queue at a time.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import doctor
 
@@ -28,6 +30,19 @@ DEFAULT_MAX_ATTEMPTS = 5
 ERROR_LIMIT = 2000
 PENDING, DONE, FAILED = "pending", "done", "failed"
 STATES = (PENDING, DONE, FAILED)
+LOCK_NAME = ".lock"
+HEAD_CHANGED = "head branch was modified"
+
+# Fixed codes are all an entry file ever stores about a failure. The text is fixed too.
+REASONS = {
+    "gh-failed": "gh pr merge failed",
+    "gh-timeout": "gh pr merge timed out",
+    "view-failed": "gh pr view failed after the merge call",
+    "not-merged": "not merged directly",
+    "show-failed": "hermes kanban show failed",
+    "head-changed": "the pull request head changed after approval",
+    "unreadable-entry": "unreadable queue file",
+}
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
@@ -48,11 +63,21 @@ class Run:
     profile: str
     outcome: str
     metadata: Mapping[str, Any]
+    id: Any = None
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    run_id: Any = None
 
 
 @dataclass(frozen=True)
 class Card:
     runs: tuple[Run, ...]
+    task_id: str = ""
+    status: str = ""
+    events: tuple[Event, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +86,11 @@ class Decision:
     reason: str
     url: str = ""
     sha: str = ""
+    code: str = ""
+
+
+class Busy(Exception):
+    """Another runner holds the queue lock."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +109,7 @@ class Entry:
     enqueued_at: str = ""
     attempts: int = 0
     last_error: str = ""
+    last_exit_code: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +120,7 @@ class Outcome:
     action: str
     detail: str
     attempts: int = 0
+    stderr: str = ""
 
     @property
     def bad(self) -> bool:
@@ -165,6 +197,10 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def parse_card(text: str) -> Card:
     """Parse `hermes kanban show --json` output. Raises ValueError when no card is in it."""
     decoder = json.JSONDecoder()
@@ -185,49 +221,89 @@ def parse_card(text: str) -> Card:
             continue
         metadata = item.get("metadata")
         runs.append(Run(_text(item.get("profile")), _text(item.get("outcome")),
-                        metadata if isinstance(metadata, dict) else {}))
-    return Card(tuple(runs))
+                        metadata if isinstance(metadata, dict) else {}, _int(item.get("id"))))
+    events = tuple(Event(_text(item.get("kind")), _int(item.get("run_id")))
+                   for item in data.get("events") or [] if isinstance(item, dict))
+    task = data.get("task") if isinstance(data.get("task"), dict) else {}
+    return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events)
 
 
 # Decision
 
-def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], Sequence[doctor.Role]]) -> Decision:
-    """Pure decision. `reviewer_roles(profile)` returns the roles a profile loads."""
-    url = ""
-    for run in card.runs:
-        url = _text(run.metadata.get("pr")) or url
-    if not url:
+def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
+    """A run a dispatched worker executed has `claimed` and `worker_bound` events under its id.
+
+    The dispatcher writes `claimed` when it opens the run and the worker process writes
+    `worker_bound` once it holds the claim. A completion made with `hermes kanban complete`
+    on a card nobody claimed gets a synthesized run (kanban_db `_synthesize_ended_run`) whose
+    only event is `completed`, so a CLI approval made in the reviewer's name has neither.
+    """
+    if run_id is None:
+        return False
+    kinds = {event.kind for event in card.events if event.run_id == run_id}
+    return {"claimed", "worker_bound"} <= kinds
+
+
+def decide(card: Card, settings: MergeSettings, reviewer_roles: Callable[[str], Sequence[doctor.Role]], *,
+           task_id: str = "", run_id: Any = None) -> Decision:
+    """Pure decision. `reviewer_roles(profile)` returns the roles a profile loads.
+
+    Reasons name a field and never carry the rejected value, except a pull request URL that
+    matched the GitHub pattern and a 40-character hex sha.
+    """
+    def reject(code: str, reason: str) -> Decision:
+        return Decision("reject", reason, code=code)
+
+    if card.task_id != task_id:
+        return reject("card-mismatch", "task.id differs from the queued task id")
+    if not any(_text(run.metadata.get("pr")) for run in card.runs):
         return Decision("skip", "the card has no pull request")
-
-    def reject(reason: str) -> Decision:
-        return Decision("reject", reason, url=url)
-
-    completed = [run for run in card.runs if run.outcome == "completed"]
+    if card.status != "done":
+        return reject("not-done", "task.status is not `done`")
+    completed = [index for index, run in enumerate(card.runs) if run.outcome == "completed"]
     if not completed:
-        return reject("the card has no completed run")
-    last = completed[-1]
+        return reject("no-completed-run", "the card has no completed run")
+    approval_index = completed[-1]
+    last = card.runs[approval_index]
+    if run_id is not None and (last.id is None or str(last.id) != str(run_id)):
+        return reject("run-mismatch", "run_id differs from the id of the last completed run")
+    if not _has_worker_evidence(card, last.id):
+        return reject("no-worker-evidence", "the last completed run has no claimed and worker_bound events")
     if list(reviewer_roles(last.profile)) != [doctor.Role.REVIEW]:
-        return reject(f"profile `{last.profile}` completed the card and does not have review as its one role")
-    outcome = _text(last.metadata.get("review_outcome"))
-    if outcome != "approved":
-        return reject(f"review_outcome is `{outcome}`, not `approved`")
-    sha = _text(last.metadata.get("approved_head_sha"))
-    if not sha:
-        return reject("approved_head_sha is missing")
-    if not _SHA.match(sha):
-        return reject("approved_head_sha is not a 40-character hex string")
-    handed_off = ""
+        return reject("not-reviewer", "the profile that completed the card does not have review as its one role")
+    if _text(last.metadata.get("review_outcome")) != "approved":
+        return reject("not-approved", "review_outcome is not `approved`")
+    approved = _text(last.metadata.get("approved_head_sha"))
+    if not approved:
+        return reject("approved-sha-missing", "approved_head_sha is missing")
+    if not _SHA.match(approved):
+        return reject("approved-sha-malformed", "approved_head_sha is not a 40-character hex string")
+    handoff_index = -1
+    for index, run in enumerate(card.runs):
+        if _text(run.metadata.get("pr")) and _text(run.metadata.get("head_sha")):
+            handoff_index = index
+    if handoff_index < 0:
+        return reject("no-handoff", "no run has both pr and head_sha")
+    handoff = card.runs[handoff_index]
+    url, head = _text(handoff.metadata.get("pr")), _text(handoff.metadata.get("head_sha"))
+    newest_pr = ""
     for run in card.runs:
-        handed_off = _text(run.metadata.get("head_sha")) or handed_off
-    if handed_off and handed_off.lower() != sha.lower():
-        return reject(f"approved_head_sha {sha} differs from the latest handed-off head_sha {handed_off}")
+        newest_pr = _text(run.metadata.get("pr")) or newest_pr
+    if newest_pr != url:
+        return reject("pr-changed", "a later run changed pr without an approval")
+    if handoff_index > approval_index:
+        return reject("handoff-after-approval", "the handoff of pr and head_sha came after the approval")
+    if not _SHA.match(head):
+        return reject("head-sha-malformed", "head_sha is not a 40-character hex string")
+    if head.lower() != approved.lower():
+        return reject("sha-mismatch", f"approved_head_sha {approved} differs from the handed-off head_sha {head}")
     found = _PR_URL.match(url)
     if not found:
-        return reject(f"`{url}` is not a https://github.com/<owner>/<repo>/pull/<number> URL")
+        return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")
     repo = f"{found.group(1)}/{found.group(2)}"
     if repo.lower() not in {item.lower() for item in settings.repos}:
-        return reject(f"{repo} is not in merge_repos")
-    return Decision("merge", f"approved at {sha}", url=url, sha=sha)
+        return reject("repo-not-allowed", f"{repo} is not in merge_repos")
+    return Decision("merge", f"approved at {approved}", url=url, sha=approved)
 
 
 def gh_command(decision: Decision, method: str) -> list[str]:
@@ -256,17 +332,41 @@ def _write_atomic(path: Path, data: Mapping[str, Any]) -> None:
         raise
 
 
+def _publish(path: Path, data: Mapping[str, Any]) -> bool:
+    """Write `data` to `path` atomically. Returns False and writes nothing when `path` exists."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2, sort_keys=True)
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
 def enqueue(root: Path, *, board: Any, task_id: Any, run_id: Any = None, profile_name: Any = "",
             clock: Clock = _utc_now) -> Optional[Path]:
-    """Queue one card. Returns the file written, or None when the card has no usable names or is already pending."""
+    """Queue one completion. Returns the file written, or None when the names are unusable or the
+    same completion is already pending, done, or failed."""
     board_name = _text(board) or "default"
     task = _text(task_id)
     if not _NAME.match(board_name) or not _NAME.match(task):
         return None
-    path = queue_dir(root) / PENDING / f"{board_name}--{task}.json"
-    if path.exists():
+    name = f"{board_name}--{task}"
+    if run_id is not None:
+        run = str(run_id)
+        if not _NAME.match(run):
+            return None
+        name = f"{name}--{run}"
+    base = queue_dir(root)
+    if any((base / state / f"{name}.json").exists() for state in STATES):
         return None
-    _write_atomic(path, {
+    path = base / PENDING / f"{name}.json"
+    written = _publish(path, {
         "board": board_name,
         "task_id": task,
         "run_id": run_id,
@@ -274,7 +374,7 @@ def enqueue(root: Path, *, board: Any, task_id: Any, run_id: Any = None, profile
         "enqueued_at": _stamp(clock),
         "attempts": 0,
     })
-    return path
+    return path if written else None
 
 
 def read_entry(path: Path) -> Entry:
@@ -284,12 +384,14 @@ def read_entry(path: Path) -> Entry:
     board, task = _text(data.get("board")), _text(data.get("task_id"))
     if not _NAME.match(board) or not _NAME.match(task):
         raise ValueError("queue file has no board or task_id")
-    attempts = data.get("attempts")
+    attempts = _int(data.get("attempts"))
+    error = _text(data.get("last_error"))
     return Entry(
         board=board, task_id=task, run_id=data.get("run_id"),
         profile_name=_text(data.get("profile_name")), enqueued_at=_text(data.get("enqueued_at")),
-        attempts=attempts if isinstance(attempts, int) and not isinstance(attempts, bool) else 0,
-        last_error=_text(data.get("last_error")),
+        attempts=attempts if attempts is not None else 0,
+        last_error=error if error in REASONS else "",
+        last_exit_code=_int(data.get("last_exit_code")),
     )
 
 
@@ -300,21 +402,63 @@ def _entry_data(entry: Entry) -> dict[str, Any]:
     }
     if entry.last_error:
         data["last_error"] = entry.last_error
+    if entry.last_exit_code is not None:
+        data["last_exit_code"] = entry.last_exit_code
     return data
 
 
 def clean_error(text: str) -> str:
-    """The last ERROR_LIMIT characters, with anything that looks like a GitHub token removed."""
+    """For the operator's terminal only: the last ERROR_LIMIT characters, GitHub tokens removed."""
     return _SECRET.sub("[redacted]", text.strip())[-ERROR_LIMIT:]
 
 
 # Runner
 
+@contextmanager
+def _exclusive(base: Path) -> Iterator[None]:
+    """Hold an exclusive non-blocking flock on `<queue>/.lock`. Raises Busy when another runner has it."""
+    base.mkdir(parents=True, exist_ok=True)
+    with open(base / LOCK_NAME, "a", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Busy() from None
+        yield
+
+
 def _kanban_show(runner: Runner, entry: Entry) -> Card:
     result = runner(["hermes", "kanban", "--board", entry.board, "show", entry.task_id, "--json"])
     if result.returncode != 0:
-        raise ValueError(f"hermes kanban show exited {result.returncode}: {clean_error(result.stderr)}")
-    return parse_card(result.stdout)
+        raise _ShowFailed(result.stderr)
+    try:
+        return parse_card(result.stdout)
+    except ValueError:
+        raise _ShowFailed("") from None
+
+
+class _ShowFailed(Exception):
+    def __init__(self, stderr: str) -> None:
+        super().__init__("show-failed")
+        self.stderr = stderr
+
+
+def _view(runner: Runner, url: str) -> tuple[str, str, str]:
+    """Run `gh pr view` after a merge call. Returns (status, merge commit sha or "", stderr) where
+    status is `merged`, `not-merged`, or `view-failed`."""
+    result = runner(["gh", "pr", "view", url, "--json", "state,mergeCommit"])
+    if result.returncode != 0:
+        return "view-failed", "", result.stderr
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return "view-failed", "", ""
+    if not isinstance(data, dict):
+        return "view-failed", "", ""
+    if data.get("state") != "MERGED":
+        return "not-merged", "", ""
+    commit = data.get("mergeCommit")
+    oid = _text(commit.get("oid")) if isinstance(commit, dict) else ""
+    return "merged", oid if _SHA.match(oid) else "", ""
 
 
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
@@ -328,65 +472,98 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
 
     try:
         entry = read_entry(path)
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError):
         broken = Entry(board="", task_id=path.stem)
-        finish(broken, FAILED, {"reason": f"unreadable queue file: {error}", "failed_at": _stamp(clock)})
-        return Outcome("", path.stem, "reject", "rejected", f"unreadable queue file: {error}")
+        reason = REASONS["unreadable-entry"]
+        finish(broken, FAILED, {"code": "unreadable-entry", "reason": reason, "failed_at": _stamp(clock)})
+        return Outcome("", path.stem, "reject", "rejected", reason)
 
-    def retry(error: str) -> Outcome:
-        failed_entry = replace(entry, attempts=entry.attempts + 1, last_error=clean_error(error))
+    def fail_now(code: str, reason: str, decision: str, stderr: str = "") -> Outcome:
+        finish(entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+        action = "dry-run" if dry_run else "rejected"
+        return Outcome(entry.board, entry.task_id, decision, action, reason, entry.attempts, clean_error(stderr))
+
+    def retry(code: str, exit_code: Optional[int], stderr: str) -> Outcome:
+        failed_entry = replace(entry, attempts=entry.attempts + 1, last_error=code, last_exit_code=exit_code)
+        shown = clean_error(stderr)
         if failed_entry.attempts >= settings.max_attempts:
-            finish(failed_entry, FAILED, {"reason": failed_entry.last_error, "failed_at": _stamp(clock)})
-            return Outcome(entry.board, entry.task_id, "merge", "failed", failed_entry.last_error, failed_entry.attempts)
+            reason = REASONS[code] + (f" with exit code {exit_code}" if exit_code is not None else "")
+            finish(failed_entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+            return Outcome(entry.board, entry.task_id, "merge", "failed", code, failed_entry.attempts, shown)
         if not dry_run:
             _write_atomic(path, _entry_data(failed_entry))
-        return Outcome(entry.board, entry.task_id, "merge", "retry", failed_entry.last_error, failed_entry.attempts)
+        return Outcome(entry.board, entry.task_id, "merge", "retry", code, failed_entry.attempts, shown)
 
     try:
         card = _kanban_show(runner, entry)
-    except ValueError as error:
-        return retry(str(error))
+    except _ShowFailed as error:
+        return retry("show-failed", None, error.stderr)
 
     def roles(profile: str) -> list[doctor.Role]:
         if not profile:
             return []
         return doctor.roles_of(doctor.read_profile(root, profile))
 
-    decision = decide(card, settings, roles)
+    decision = decide(card, settings, roles, task_id=entry.task_id, run_id=entry.run_id)
     if decision.outcome == "skip":
         if not dry_run:
             path.unlink(missing_ok=True)
         return Outcome(entry.board, entry.task_id, "skip", "dry-run" if dry_run else "removed", decision.reason, entry.attempts)
     if decision.outcome == "reject":
-        finish(entry, FAILED, {"reason": decision.reason, "failed_at": _stamp(clock)})
-        return Outcome(entry.board, entry.task_id, "reject", "dry-run" if dry_run else "rejected", decision.reason, entry.attempts)
+        return fail_now(decision.code, decision.reason, "reject")
     if dry_run:
         return Outcome(entry.board, entry.task_id, "merge", "dry-run",
                        " ".join(gh_command(decision, settings.method)), entry.attempts)
     result = runner(gh_command(decision, settings.method))
-    if result.returncode == 0:
-        finish(entry, DONE, {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)})
-        return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
-    return retry(result.stderr or f"gh exited {result.returncode}")
+    if result.returncode != 0:
+        if HEAD_CHANGED in result.stderr.lower():
+            return fail_now("head-changed", REASONS["head-changed"], "reject", result.stderr)
+        return retry("gh-timeout" if result.returncode == 124 else "gh-failed", result.returncode, result.stderr)
+    view_state, commit, view_stderr = _view(runner, decision.url)
+    if view_state == "view-failed":
+        return fail_now("view-failed", REASONS["view-failed"], "merge", view_stderr)
+    if view_state == "not-merged":
+        # The PR may sit on auto-merge or in a merge queue: take it off so a later push cannot merge it.
+        runner(["gh", "pr", "merge", decision.url, "--disable-auto"])
+        return fail_now("not-merged", REASONS["not-merged"], "merge")
+    done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
+    if commit:
+        done["merge_commit"] = commit
+    finish(entry, DONE, done)
+    return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,
               dry_run: bool = False) -> list[Outcome]:
-    pending = queue_dir(root) / PENDING
-    paths = sorted(pending.glob("*.json")) if pending.is_dir() else []
-    return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run) for path in paths]
+    """Process the pending entries under an exclusive lock. Raises Busy when another runner holds it.
+
+    Returns nothing, and touches nothing, when `merge_enabled` is off.
+    """
+    if not settings.enabled:
+        return []
+    base = queue_dir(root)
+    with _exclusive(base):
+        pending = base / PENDING
+        paths = sorted(pending.glob("*.json")) if pending.is_dir() else []
+        return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run)
+                for path in paths]
 
 
 def render_run(outcomes: Sequence[Outcome], as_json: bool) -> str:
     if as_json:
         return json.dumps([
             {"board": o.board, "task_id": o.task_id, "decision": o.decision, "action": o.action,
-             "detail": o.detail, "attempts": o.attempts}
+             "detail": o.detail, "attempts": o.attempts, **({"stderr": o.stderr} if o.stderr else {})}
             for o in outcomes
         ], indent=2)
     if not outcomes:
         return "Nothing is pending."
-    return "\n".join(f"{o.action:8} {o.board}/{o.task_id} {o.decision}: {o.detail}" for o in outcomes)
+    lines = []
+    for o in outcomes:
+        lines.append(f"{o.action:8} {o.board}/{o.task_id} {o.decision}: {o.detail}")
+        if o.stderr:
+            lines.append(f"         stderr: {o.stderr}")
+    return "\n".join(lines)
 
 
 # Status
@@ -439,7 +616,14 @@ def handle(args, settings: MergeSettings, *, root: Optional[Path] = None, runner
         print(render_status(status(home), bool(getattr(args, "json", False))))
         return 0
     if command == "run":
-        outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=bool(args.dry_run))
+        if not settings.enabled:
+            print("Merging is disabled: set merge_enabled to true to turn it on. Nothing was read or changed.")
+            return 0
+        try:
+            outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=bool(args.dry_run))
+        except Busy:
+            print("Another merge run is in progress. Nothing was read or changed.")
+            return 0
         print(render_run(outcomes, bool(args.json)))
         return 1 if any(o.bad for o in outcomes) else 0
     print("Usage: hermes conveyor merge {run [--dry-run] [--json] | status [--json]}")
