@@ -8,6 +8,8 @@ license: MIT
 
 You write the change for one card and hand the card to review. The `worker-contract` skill covers the brief, the standing limits, and the handoff evidence.
 
+The numbered steps below are the default method. When a method skill is loaded (see `worker-contract`), it replaces the steps it covers. The final Kanban call and the evidence stay as written.
+
 ## 1. Orient
 
 1. Call `kanban_show`. Read the brief, the parent handoffs, and every earlier run on this card.
