@@ -124,7 +124,8 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
 | `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
 | `unreadable-entry` | The queue file is not valid. Rejected. |
-| `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `no-handoff`, `pr-changed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `chain-incomplete`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
+| `chain-incomplete` | The last completed run's `metadata.conveyor_chain` does not show every reviewer of the chain approving the approved commit, in order, the last one being the completing profile. A card with no `review_chain` and no named reviewer has none. Rejected. |
+| `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `no-handoff`, `pr-changed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
 
 ## Limits
 

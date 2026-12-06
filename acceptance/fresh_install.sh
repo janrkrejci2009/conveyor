@@ -2,12 +2,16 @@
 # Follow the README quick start in a throwaway Hermes home and exit with the code of
 # `hermes conveyor doctor`. HOME and HERMES_HOME both point into one temporary
 # directory, so the README's `~/.hermes/profiles/...` paths land there and the
-# real Hermes home is never touched. If a README step fails, print it and exit 1.
-set -u
+# real Hermes home is never touched. The commands below are the README's, line for
+# line (tests/test_acceptance.py compares them). Steps 1, 8 and 10 and the two
+# sign-in checks of step 3 are not run: they need a network, a sign-in, or a live
+# card. When a command fails, print its step, the command and its output, and exit 1.
+set -eEu
 
 CHECKOUT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HERMES=$(command -v hermes) || { echo "hermes is not on PATH" >&2; exit 1; }
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/conveyor-fresh.XXXXXX") || exit 1
+LOG="$SCRATCH/step.log"
 
 cleanup() { [ -n "${SCRATCH:-}" ] && [ -d "$SCRATCH" ] && rm -rf "$SCRATCH"; }
 trap cleanup EXIT
@@ -17,46 +21,49 @@ export HERMES_HOME="$SCRATCH/.hermes"
 mkdir -p "$HERMES_HOME"
 hermes() { "$HERMES" "$@"; }
 
-fail() {
-	echo "README step $1 failed: $2" >&2
-	echo "The README quick start cannot be followed as written. This is a README defect." >&2
-	exit 1
-}
+exec 3>&1 4>&2 >"$LOG" 2>&1
+STEP=0
+trap 'status=$?; { echo "README step $STEP failed with exit code $status: $BASH_COMMAND"; cat "$LOG"; echo "The README quick start cannot be followed as written. This is a README defect."; } >&4; exit 1' ERR
 
-echo "step 1: create the profiles"
-hermes profile create implementer --clone >/dev/null || fail 1 "hermes profile create implementer --clone"
-hermes profile create reviewer --clone >/dev/null || fail 1 "hermes profile create reviewer --clone"
+step() { STEP=$1; echo "step $1: $2" >&3; : >"$LOG"; }
 
-echo "step 2: put the plugin in each profile and enable it"
-cd "$CHECKOUT" || exit 1
-for profile in implementer reviewer; do
-	mkdir -p ~/.hermes/profiles/$profile/plugins || fail 2 "mkdir plugins for $profile"
-	ln -s "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor || fail 2 "ln -s for $profile"
-	hermes -p $profile plugins enable conveyor >/dev/null || fail 2 "hermes -p $profile plugins enable conveyor"
+cd "$CHECKOUT"
+
+step 2 "create the profiles"
+hermes profile create implementer --clone
+hermes profile create reviewer-gpt --clone
+hermes profile create reviewer-opus --clone
+
+step 3 "set each profile's provider and model"
+hermes -p implementer config set model.provider anthropic
+hermes -p implementer config set model.default claude-sonnet-5-5
+hermes -p reviewer-gpt config set model.provider openai-codex
+hermes -p reviewer-gpt config set model.default gpt-6.2-sol
+hermes -p reviewer-opus config set model.provider anthropic
+hermes -p reviewer-opus config set model.default claude-opus-5-5
+
+step 4 "install the plugin into each profile and enable it"
+for profile in implementer reviewer-gpt reviewer-opus; do
+  mkdir -p ~/.hermes/profiles/$profile/plugins
+  ln -sfn "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor
+  hermes -p $profile plugins enable conveyor
 done
 
-echo "step 3: give each profile its role"
-for pair in "implementer:implement" "reviewer:review"; do
-	profile=${pair%%:*}
-	role=${pair##*:}
-	config=~/.hermes/profiles/$profile/config.yaml
-	[ -f "$config" ] || fail 3 "$profile has no config.yaml to edit after step 2"
-	if grep -q '^skills:' "$config"; then
-		fail 3 "$profile config.yaml already has a skills key, so the README block cannot be added as written"
-	fi
-	printf 'skills:\n  auto_load:\n    - conveyor:worker-contract\n    - conveyor:%s\n' "$role" >>"$config" || fail 3 "write $config"
-done
+step 5 "give each profile its role skills"
+hermes -p implementer config set skills.auto_load '["conveyor:worker-contract", "conveyor:implement"]'
+hermes -p reviewer-gpt config set skills.auto_load '["conveyor:worker-contract", "conveyor:review"]'
+hermes -p reviewer-opus config set skills.auto_load '["conveyor:worker-contract", "conveyor:review"]'
 
-echo "step 4: name the reviewers"
-hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '[reviewer]' >/dev/null \
-	|| fail 4 "hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '[reviewer]'"
+step 6 "name the reviewers"
+hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '["reviewer-gpt", "reviewer-opus"]'
 
-echo "step 5: dispatcher settings"
-hermes config set kanban.dispatch_profiles '[implementer, reviewer]' >/dev/null || fail 5 "hermes config set kanban.dispatch_profiles"
-hermes config set kanban.review_dispatch true >/dev/null || fail 5 "hermes config set kanban.review_dispatch"
+step 7 "tell the dispatcher about the profiles"
+hermes config set kanban.dispatch_profiles '["implementer", "reviewer-gpt", "reviewer-opus"]'
+hermes config set kanban.review_dispatch true
 
-echo "step 6: doctor"
-hermes -p implementer conveyor doctor implementer reviewer
-status=$?
-echo "doctor exit code: $status"
+step 9 "doctor"
+trap - ERR
+status=0
+hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus >&3 2>&4 || status=$?
+echo "doctor exit code: $status" >&3
 exit "$status"

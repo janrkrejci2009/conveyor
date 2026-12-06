@@ -230,25 +230,47 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
     assert caplog.records[0].name == "conveyor"
 
 
-SETTING_TYPES = {"review_chain": "list", "review_model": "str", "review_provider": "str", "merge_enabled": "bool", "merge_repos": "list",
-                 "merge_method": "str", "merge_max_attempts": "int"}
+SETTING_TYPES = {"review_chain": "list", "review_model": "str", "review_provider": "str", "merge_enabled": "bool",
+                 "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
+                 "merge_secret_scan": "bool", "merge_delete_branch": "bool"}
 
 
-def test_manifest_declares_every_setting_the_code_reads():
+def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
     schema = MANIFEST["config_schema"]
-    assert {key: schema[key]["type"] for key in SETTING_TYPES} == SETTING_TYPES
+    assert {key: schema[key]["type"] for key in schema} == SETTING_TYPES
     assert schema["review_chain"]["default"] == []
     assert schema["merge_enabled"]["default"] is False
     assert schema["merge_method"]["default"] == "squash"
     assert schema["merge_max_attempts"]["default"] == 5
+    assert schema["merge_secret_scan"]["default"] is True
+    assert schema["merge_delete_branch"]["default"] is True
     assert all(schema[key]["description"].strip() for key in schema)
+
+
+def test_every_setting_the_code_reads_is_in_the_manifest():
+    read = set()
+    for name in ("__init__.py", "chain.py", "stage_model.py", "merge.py"):
+        read |= set(re.findall(r'\bget(?:_config)?\("([a-z_]+)", default=', (ROOT / name).read_text(encoding="utf-8")))
+    assert read == set(MANIFEST["config_schema"])
 
 
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
-    for phrase in ("hermes kanban show", "set-model", "plugin-data/conveyor", "kanban_comment", "gh pr merge",
-                   "conveyor/chains"):
+    for phrase in ("hermes kanban show --json", "hermes kanban set-model", "kanban_request_changes tool through ctx.dispatch_tool",
+                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/cards/", "plugin-data/conveyor/merge-queue/",
+                   "kanban_comment", "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
+                   "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
+    for gone in ("kanban request-changes", "kanban request-review"):
+        assert gone not in text, gone
+
+
+def test_catalog_entry_carries_the_description_of_the_manifest():
+    entry = YAML(typ="safe").load((ROOT / "docs" / "catalog-entry.yaml").read_text(encoding="utf-8"))
+    assert entry["description"] == MANIFEST["description"]
+    assert entry["version"] == MANIFEST["version"]
+    assert entry["requires_hermes"] == MANIFEST["requires_hermes"]
+    assert entry["capabilities"]["provides_hooks"] == MANIFEST["provides_hooks"]
 
 
 def frontmatter(skill_dir):
@@ -303,3 +325,21 @@ def test_readme_documents_every_doctor_finding_code():
     emitted = set(re.findall(r'(?:error\(|Finding\(Level\.\w+,\s*)"([a-z-]+)"', source))
     documented = set(re.findall(r"^\| `([a-z-]+)` \| (?:error|warning) \|", (ROOT / "README.md").read_text(encoding="utf-8"), re.M))
     assert emitted == documented
+
+
+def quick_start_commands():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Quick start")[1].split("## How the parts fit")[0]
+    blocks = re.findall(r"```bash\n(.*?)```", section, re.S)
+    lines = {line.strip() for block in blocks for line in block.splitlines()}
+    return {line for line in lines if line.startswith(("hermes ", "for profile", "mkdir -p ~", "ln -sfn", "done"))}
+
+
+def test_fresh_install_script_runs_the_readme_quick_start_commands():
+    script = {line.strip() for line in (ROOT / "acceptance" / "fresh_install.sh").read_text(encoding="utf-8").splitlines()}
+    not_run = {line for line in quick_start_commands()
+               if line.startswith(("hermes -p reviewer-gpt auth status", "hermes -p reviewer-opus auth status",
+                                   "hermes gateway", "hermes kanban", "hermes plugins install", "hermes model"))}
+    missing = {command for command in quick_start_commands() - not_run if not any(line.startswith(command) for line in script)}
+    assert missing == set()
+    assert "hermes config set kanban.dispatch_profiles '[\"implementer\", \"reviewer-gpt\", \"reviewer-opus\"]'" in script

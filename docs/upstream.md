@@ -60,7 +60,7 @@ Gap: The skills of an existing card cannot be changed. Skills are fixed when the
 Gap: When a review run hands the card to another reviewer, the first reviewer is recorded as the implementer. A later `kanban_request_changes` returns the card to the first reviewer, not to the original implementer.
 
 - Evidence: `request_review` takes the implementer from the profile of the current run (`hermes_cli/kanban_db.py:3289-3296`). Setting `reviewer` assigns the card to that reviewer (`:3299`). `request_changes` (`:3397`) reads the implementer from the latest `review_requested` event. The reviewer run is the current run when it hands off, so its profile is recorded.
-- Conveyor workaround: `reviewer.py` blocks a reviewer name that equals the worker's own profile. `README.md` ("Limits of version 0.1") says a chain of reviewers on one card is not supported.
+- Conveyor workaround: `reviewer.py` blocks a reviewer name that equals the worker's own profile. `chain.py` returns the card to the implementer between reviewers, so the implementer is the only profile that calls `kanban_request_review` (see `docs/review-chain.md`).
 - Smallest upstream change: when the current run was opened by `claim_review_task` (`source_status` is `review`), keep the implementer from the latest `review_requested` event, and record the reviewer run's profile only as the reviewer.
 - Related open items: #159432, #156724.
 
@@ -70,7 +70,7 @@ Gap: `kanban_request_review` with no reviewer leaves the card assigned to the im
 
 - Evidence: `request_review` sets `reviewer` from the latest changes-requested event only when the caller gave none (`hermes_cli/kanban_db.py:3273-3274`). The assignee is updated only when a reviewer is set (`:3299`). The review claim uses the assignee (`claim_review_task`, `:2165`). No check compares the reviewer with the implementer in `request_review`.
 - Conveyor workaround: `reviewer.py` replaces an empty reviewer with the first entry of `review_chain` through a `pre_tool_call` directive (`{"action": "modify", "args": {"reviewer": ...}}`). If that entry equals the worker's profile, the call is blocked. This applies only in worker sessions of profiles that set `review_chain`. `chain.py` then picks the entry for later rounds.
-- Smallest upstream change: a configured default reviewer used when the caller names none and no changes were requested before, plus a refusal when the chosen reviewer equals the implementer.
+- Smallest upstream change: a configured reviewer used when the caller names none and no changes were requested before, plus a refusal when the chosen reviewer equals the implementer.
 - Related open item: #159432.
 
 ### 8. Partly missing card skills are dropped without an error

@@ -4,7 +4,7 @@ conveyor is for people who run Hermes agents on their repositories and want each
 
 ## Quick start
 
-Status: not yet run end to end on a fresh Hermes home. Each command matches the `--help` output of Hermes Agent 0.23.6.
+Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8 and 10 and the two `auth status` checks of step 3 need a network, a sign-in, or a live card, and have not been run end to end.
 
 You need Hermes Agent 0.23.0 or newer, a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
 
@@ -118,7 +118,7 @@ A profile is a role. A card is a task.
 |---|---|
 | Profile | The role skills, in `skills.auto_load`. Tools and permissions. |
 | Card | The brief in the card body. The model and the provider, in the card's native fields. |
-| Plugin | The skills, the doctor check, the default reviewer, the review model, and the merge queue. |
+| Plugin | The skills, the doctor check, the review chain, the review model, and the merge queue. |
 
 One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
 
@@ -146,7 +146,7 @@ CONTEXT     Bug report: a 150 percent coupon produced a negative price. The base
 | `VERIFY` | Yes, unless the repository's `AGENTS.md` names a verification command | Exact commands that prove the work. |
 | `SCOPE` | No | Paths the worker may write. |
 | `CONTEXT` | No | Pointers to files, pull requests, and parent cards. |
-| `REVIEWER` | No | The profile that reviews this card. Overrides the default reviewer. |
+| `REVIEWER` | No | The profile that reviews this card. With `review_chain` set, it must be the chain's next reviewer. |
 | `FORBIDDEN` | No | Bans for this card. |
 
 A worker blocks a card whose brief has no `GOAL` or no `ACCEPTANCE`.
@@ -230,13 +230,14 @@ A missing `skills.auto_load` skill does not stop a Hermes worker. The worker sta
 | `reviewer-without-role` | error | An entry of `review_chain` names a profile whose one role is not `review`. |
 | `reviewer-broken` | error | An entry of `review_chain` names a review profile that has errors of its own. The message lists their codes. |
 | `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
+| `same-model-review` | warning | A review would run on the model that implemented the card: `review_model` equals the implementer's `model.default`, or, with `review_model` empty, a `review_chain` entry has the implementer's model and provider. |
 | `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
 
 ## The review chain
 
-`review_chain` is a YAML list of reviewer profiles, set in the implementer profile. It replaces the former single-reviewer setting: a list with one entry behaves as that setting did. The hook acts only in a Kanban worker session of a profile that sets `review_chain`. In that session:
+`review_chain` is a YAML list of reviewer profiles, set in the implementer profile. The hook acts only in a Kanban worker session of a profile that sets `review_chain`. In that session:
 
 - A `kanban_request_review` call with no reviewer goes to the chain's next reviewer, the first one on a new commit.
 - A `kanban_request_review` call that names the worker's own profile is refused, with a message that tells the worker what to call instead.
@@ -249,18 +250,19 @@ A return by any reviewer goes to the implementer. A new `head_sha` at the next h
 
 ## Review on a different model
 
-Set `review_model` (and optionally `review_provider`) in the implementer profile, and conveyor changes the card's model override before `kanban_request_review` commits and puts the implementer's override back before `kanban_request_changes` commits. See [docs/review-model.md](docs/review-model.md).
+Set `review_model` (and optionally `review_provider`) in the implementer profile, and conveyor changes the card's model override before `kanban_request_review` commits and puts the implementer's override back before `kanban_request_changes` commits. With `review_model` empty, conveyor clears a pinned override for the review, so each reviewer runs on its own profile's model. Every change first checks that the calling run is still the card's active run, so a stale run changes nothing. See [docs/review-model.md](docs/review-model.md).
 
 ## Merge queue
 
-When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. See [docs/merge.md](docs/merge.md).
+When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. The queue also requires the chain proof: the last reviewer's completion must carry `conveyor_chain`, which conveyor adds only to a card that went through a `review_chain` or a named reviewer. A card with no `review_chain` and no named reviewer is not merged, and the queue rejects it with `chain-incomplete`. See [docs/merge.md](docs/merge.md).
 
 ## What conveyor does on your machine
 
-- In a Kanban worker session of a profile that sets `review_chain` or `review_model`, conveyor's hooks run `hermes kanban` subprocesses (`request-review`, `request-changes`, `show`, and `set-model`) with a 12 second limit each. A failed step posts one `kanban_comment` on the card.
-- conveyor keeps state under `<hermes home>/plugin-data/conveyor/`: one chain file per card, which is deleted when the card completes, one model file per card, and merge requests when the merge queue is on.
+- In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and a chain reviewer's `kanban_complete`, to check that the run is still the card's active run. When the profile or the card calls for it, they also run `hermes kanban set-model`. Each `hermes kanban` subprocess has a 12 second limit. A failed model change posts one `kanban_comment` on the card.
+- When a reviewer that is not the last in a `review_chain` approves, conveyor calls the native `kanban_request_changes` tool through the plugin API to return the card to the implementer, and blocks that approval.
+- conveyor keeps state under `<hermes home>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one model file per card (`cards/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on.
 - `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
-- `hermes conveyor merge run` runs `gh pr merge` and `gitleaks` on approved pull requests. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. This is the only network access conveyor makes.
+- `hermes conveyor merge run` runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls are the only network access conveyor makes.
 - The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says so. No skill tells a worker to merge.
 
 ## Upstream notes
@@ -283,9 +285,8 @@ The skills are instructions, and a worker acts on them with the tools and permis
 
 ## Limits of version 0.1
 
-- Without `review_model`, the review run uses the card's model.
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
-- The review chain has not run end to end on a live card. The merge queue checks only the last reviewer's approval. See [docs/review-chain.md](docs/review-chain.md).
+- The review chain has not run end to end on a live card. The merge queue checks the full chain proof and the last reviewer's approval. See [docs/review-chain.md](docs/review-chain.md).
 - conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
 - The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
 - The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).

@@ -43,7 +43,7 @@ conveyor keeps one file per card in `<hermes home>/plugin-data/conveyor/chains/`
 
 - A card is done through conveyor only when every reviewer of the pinned chain approved the pinned commit, in chain order. A new commit at any handoff clears the approvals.
 - A return from any reviewer reaches the original implementer, because only the implementer ever calls `kanban_request_review`.
-- No chain side effect comes from a stale run. The reviewer's hook checks that its run is the card's active run before it calls `kanban_request_changes` or records an approval. The implementer's file write happens after Hermes accepted the handoff, and Hermes rejects a stale run's handoff.
+- No chain or model side effect comes from a stale run. The reviewer's hook checks that its run is the card's active run before it calls `kanban_request_changes` or records an approval, and the model step makes the same check before every `set-model` (see [review-model.md](review-model.md)). The implementer's file write happens after Hermes accepted the handoff, and Hermes rejects a stale run's handoff.
 - A failed hand-back records nothing, so retrying the same approval is safe. A recorded approval with a failed write only costs a second review by the same reviewer.
 
 The active-run check runs `hermes kanban --board <board> show <task> --json`. That output has no `current_run_id`, so conveyor treats the worker's run (from `HERMES_KANBAN_RUN_ID`) as active when the `runs` list has that id with no `ended_at`. Hermes keeps exactly the active run open. If the card cannot be read, the completion is refused with a message to call it again.
