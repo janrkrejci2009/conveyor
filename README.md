@@ -1,15 +1,114 @@
 # conveyor
 
-Skill packs such as pstack teach an agent how to work in a session with you. conveyor runs that work through the [Hermes Agent](https://github.com/NousResearch/hermes-agent) Kanban, where no human is in the session.
+conveyor is for people who run Hermes agents on their repositories and want each change delivered with no human in the session. It runs software work through the Hermes Agent Kanban: one card per delivery, reviewed in order by different profiles on different models, and merged at the approved commit when you turn the merge queue on. Where pstack teaches one agent how to work inside a session, conveyor runs that work between agents, so a reviewer on a different model can check what the implementer built.
 
-Version 0.1 contains:
+## Quick start
 
-- Three skills written for Kanban workers: `worker-contract`, `implement`, and `review`.
-- `hermes conveyor doctor`, which checks that each role profile loads its skills.
-- A default reviewer. A review request that names no reviewer goes to the profile you chose, where Hermes alone would send it to the profile that implemented the card.
-- Optional: a review on a different model than the implementation, and a merge queue that merges an approved pull request with no LLM.
+Status: not yet run end to end on a fresh Hermes home. Each command matches the `--help` output of Hermes Agent 0.23.6.
 
-conveyor uses only the public plugin API and the native Kanban tools. It was built and tested against Hermes Agent 0.23.6.
+You need Hermes Agent 0.23.0 or newer, a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
+
+The example uses one big subscription and one small one. Claude, the big one, runs the implementer and the second reviewer. ChatGPT, the small one, runs the first reviewer, so a model from a different family checks the work first. The second reviewer is Opus rather than a security-focused Sonnet, because conveyor ships no security skill and the last check should use the strongest Claude model you have.
+
+1. Get conveyor and go to the checkout. Use the address of the conveyor repository.
+
+   ```bash
+   git clone <conveyor repository URL> conveyor
+   cd conveyor
+   ```
+
+2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile.
+
+   ```bash
+   hermes profile create implementer --clone
+   hermes profile create reviewer-gpt --clone
+   hermes profile create reviewer-opus --clone
+   ```
+
+3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then check that the reviewers can reach their sign-ins.
+
+   ```bash
+   hermes -p implementer config set model.provider anthropic
+   hermes -p implementer config set model.default claude-sonnet-5-5
+   hermes -p reviewer-gpt config set model.provider openai-codex
+   hermes -p reviewer-gpt config set model.default gpt-6.2-sol
+   hermes -p reviewer-opus config set model.provider anthropic
+   hermes -p reviewer-opus config set model.default claude-opus-5-5
+   hermes -p reviewer-gpt auth status openai-codex
+   hermes -p reviewer-opus auth status anthropic
+   ```
+
+4. Install conveyor into the three profiles and enable it. The symlink points at this checkout, so an edit here reaches all three profiles. `hermes plugins install` takes a Git URL, not a local path, so use it instead once the repository is published: `hermes -p <profile> plugins install <Git URL> --enable`.
+
+   ```bash
+   for profile in implementer reviewer-gpt reviewer-opus; do
+     mkdir -p ~/.hermes/profiles/$profile/plugins
+     ln -sfn "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor
+     hermes -p $profile plugins enable conveyor
+   done
+   ```
+
+5. Give each profile its role skills. The implementer loads the implement skill, and each reviewer loads the review skill. All three load the worker contract.
+
+   ```bash
+   hermes -p implementer config set skills.auto_load '["conveyor:worker-contract", "conveyor:implement"]'
+   hermes -p reviewer-gpt config set skills.auto_load '["conveyor:worker-contract", "conveyor:review"]'
+   hermes -p reviewer-opus config set skills.auto_load '["conveyor:worker-contract", "conveyor:review"]'
+   ```
+
+6. Name the reviewers in the implementer profile, in review order. The first reviewer gets each new commit. Each approval passes the card to the next reviewer, and the last approval completes it. See [docs/review-chain.md](docs/review-chain.md).
+
+   ```bash
+   hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '["reviewer-gpt", "reviewer-opus"]'
+   ```
+
+7. Tell the dispatcher about the three profiles. Run these in the default profile, because the dispatcher reads that profile's config. `kanban.dispatch_profiles` limits which profiles this home starts, so add any other profile this home runs to the list.
+
+   ```bash
+   hermes config set kanban.dispatch_profiles '["implementer", "reviewer-gpt", "reviewer-opus"]'
+   hermes config set kanban.review_dispatch true
+   ```
+
+8. Start the gateway, which runs the dispatcher. Keep this terminal open. To run it as a background service instead, use `hermes gateway install` and then `hermes gateway start`.
+
+   ```bash
+   hermes gateway run
+   ```
+
+9. Check the setup from the implementer profile. The `conveyor` command exists only in profiles that have the plugin enabled, so the `-p` flag is required. Doctor exits 1 and names the fix for any profile with an error.
+
+   ```bash
+   hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus
+   ```
+
+   Expected output:
+
+   ```text
+   OK   implementer (implement)
+   OK   reviewer-gpt (review)
+   OK   reviewer-opus (review)
+   ```
+
+10. Create the first card. Write the brief to a file, then create the card. Replace the example brief with your own, and replace the path with the absolute path of your repository.
+
+    ```bash
+    cat > brief.md <<'EOF'
+    GOAL        apply_discount rejects a percent outside the range 0 to 100.
+    SCOPE       pricing.py and tests/test_pricing.py. No other file.
+    ACCEPTANCE
+    - apply_discount(200, 101) raises ValueError.
+    - apply_discount(200, -1) raises ValueError.
+    - apply_discount(200, 25) still returns 150.
+    VERIFY      python3 -m unittest discover -s tests -v
+    CONTEXT     A 150 percent coupon produced a negative price. The base branch is main.
+    EOF
+
+    hermes kanban create "Reject discounts outside 0 to 100" \
+      --body-file brief.md --assignee implementer \
+      --workspace "worktree:/absolute/path/to/your/repo" --branch card/discount-guard
+    ```
+
+    Hermes starts the worktree at the repository's current HEAD, not at the base the brief names, so check out the base branch first. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor passes the card to reviewer-opus, and the card is done when reviewer-opus approves.
 
 ## How the parts fit
 
@@ -24,57 +123,6 @@ A profile is a role. A card is a task.
 One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
 
 The role lives in the profile, not on the card. Hermes passes a card's `skills` to every run on that card, the review run included, so a card that listed `implement` would give the implementer's instructions to its own reviewer.
-
-## Set up two role profiles
-
-Hermes loads a user plugin from the plugins directory of the profile that runs it. Install conveyor in each role profile.
-
-1. Create the profiles. This example clones your active profile, so the new profiles keep its model login.
-
-	```bash
-	hermes profile create implementer --clone
-	hermes profile create reviewer --clone
-	```
-
-2. Put the plugin in each profile and enable it. From a local checkout of this repository:
-
-	```bash
-	for profile in implementer reviewer; do
-		mkdir -p ~/.hermes/profiles/$profile/plugins
-		ln -s "$PWD" ~/.hermes/profiles/$profile/plugins/conveyor
-		hermes -p $profile plugins enable conveyor
-	done
-	```
-
-3. Give each profile its role. In `~/.hermes/profiles/implementer/config.yaml`:
-
-	```yaml
-	skills:
-	  auto_load:
-	    - conveyor:worker-contract
-	    - conveyor:implement
-	```
-
-	In `~/.hermes/profiles/reviewer/config.yaml`, list `conveyor:worker-contract` and `conveyor:review`.
-
-4. Name the reviewers in the implementer profile, in review order. One entry is one reviewer. More entries make a chain, see [docs/review-chain.md](docs/review-chain.md).
-
-	```bash
-	hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '[reviewer]'
-	```
-
-5. In the config of the profile that runs your dispatcher, add both profiles to `kanban.dispatch_profiles` and set `kanban.review_dispatch: true`.
-
-6. Check the result.
-
-	```bash
-	hermes -p implementer conveyor doctor implementer reviewer
-	```
-
-	```text
-	OK   implementer (implement)
-	OK   reviewer (review)
-	```
 
 ## Write a card
 
@@ -206,6 +254,14 @@ Set `review_model` (and optionally `review_provider`) in the implementer profile
 ## Merge queue
 
 When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. See [docs/merge.md](docs/merge.md).
+
+## What conveyor does on your machine
+
+- In a Kanban worker session of a profile that sets `review_chain` or `review_model`, conveyor's hooks run `hermes kanban` subprocesses (`request-review`, `request-changes`, `show`, and `set-model`) with a 12 second limit each. A failed step posts one `kanban_comment` on the card.
+- conveyor keeps state under `<hermes home>/plugin-data/conveyor/`: one chain file per card, which is deleted when the card completes, one model file per card, and merge requests when the merge queue is on.
+- `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
+- `hermes conveyor merge run` runs `gh pr merge` and `gitleaks` on approved pull requests. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. This is the only network access conveyor makes.
+- The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says so. No skill tells a worker to merge.
 
 ## Upstream notes
 
