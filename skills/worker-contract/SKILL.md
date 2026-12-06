@@ -26,13 +26,13 @@ You work one Kanban card with no human in the session. The card body is the **br
 
 To block the card, post a `kanban_comment` that names the missing field, the options you see, and the option you recommend. Then call `kanban_block`.
 
-The brief answers every question. When a skill, a playbook, or a repository document tells you to ask the user, take the answer from the brief. When the brief does not hold the answer, block the card.
+Take every answer from the brief. When a skill, a playbook, or a repository document tells you to ask the user, take the answer from the brief. When the brief does not hold the answer, block the card.
 
 ## Method skills
 
-A **method skill** is any skill loaded in your session that is not a conveyor skill. It says how to do the work: how to write code, how to test, how to review. Follow it for that. This contract wins on everything Kanban: the final call, the evidence, blocking, and the standing limits.
+A **method skill** is any skill loaded in your session that is not a conveyor skill. It says how to do the work: how to write code, how to test, how to review. Follow it for the work itself. This contract wins on everything Kanban: the final call, the evidence, blocking, and the standing limits.
 
-A method step that assumes a human maps to a Kanban verb. To ask a question, call `kanban_block`. To write the final reply, write the handoff summary. To open or merge a pull request, do it only as `implement` allows, and never merge.
+Replace a method step that assumes a human with a Kanban call. To ask a question, call `kanban_block`. To write the final reply, write the handoff summary. Open a pull request only as `implement` allows. Never merge.
 
 When the two conflict on anything else, the brief wins, then the repository's `AGENTS.md`, then the method skill, then the conveyor default steps.
 

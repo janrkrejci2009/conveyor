@@ -6,7 +6,7 @@ conveyor can run a card's review on a different model than the one that implemen
 
 ## Settings
 
-Set both in the **implementer's** profile, in `config.yaml`:
+Set both in the implementer's profile, in `config.yaml`:
 
 ```yaml
 plugins:

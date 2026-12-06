@@ -17,7 +17,7 @@ Gap: No Kanban hook fires when a card moves to review through `kanban_request_re
 
 - Evidence: the Kanban hook names are listed at `hermes_cli/plugins.py:174` and `:188-189`. The bodies of `request_review` (`hermes_cli/kanban_db.py:3218`) and `request_changes` (`:3367`) contain no call to `_fire_task_hook` or `notify_task_updated`. The card-lifecycle hook calls are at `kanban_db.py:2161` (claim), `:2702` (complete) and `:3170` (block).
 - Generic `pre_tool_call` and `post_tool_call` do run for these tool names (`agent/tool_executor.py`, `tools/calls.py:192-196`). They receive the tool name and arguments, not the card transition.
-- Conveyor workaround: `reviewer.py` and the `on_pre_tool_call` hook in `__init__.py` rewrite the reviewer argument of `kanban_request_review` before the handler runs. Nothing observes `kanban_request_changes`.
+- Conveyor workaround: `reviewer.py` and the `on_pre_tool_call` hook in `__init__.py` rewrite the reviewer argument of `kanban_request_review` before the handler runs. `stage_model.py` runs `set-model` from the same `pre_tool_call` hook before `kanban_request_review` and `kanban_request_changes` commit, and from `post_tool_call` when the call failed.
 - Smallest upstream change: fire `on_kanban_review_requested` and `on_kanban_changes_requested` after commit, with `task_id`, `run_id`, `implementer`, `reviewer` and `status`.
 
 ### 2. `claim_review_task` fires no `kanban_task_claimed`
@@ -25,7 +25,7 @@ Gap: No Kanban hook fires when a card moves to review through `kanban_request_re
 Gap: A review claim does not fire `kanban_task_claimed`, so observers of claims never see review runs.
 
 - Evidence: `claim_task` fires the hook at `hermes_cli/kanban_db.py:2161`. `claim_review_task` (`:2165-2194`) and `_claim_and_open_run` (`:2083-2129`) contain no hook call. The dispatcher enumerates review rows at `hermes_cli/kanban_db_dispatch.py:2190` (`review_rows`).
-- Conveyor workaround: none. conveyor does not observe claims; it uses `pre_tool_call` only.
+- Conveyor workaround: none. conveyor does not observe claims. It uses `pre_tool_call`, `post_tool_call`, and `kanban_task_completed`.
 - Smallest upstream change: fire `kanban_task_claimed` from `claim_review_task` too, with a `lane` or `source_status` kwarg so observers can tell a review claim from an implementation claim.
 
 ### 3. A review run reuses the card's model override
@@ -34,7 +34,7 @@ Gap: The model, provider and reasoning values on the card apply to the review ru
 
 - Evidence: `gateway/session_kanban.py:52` calls `kanban_launch_policy` for every claimed run, with no lane check. `kanban_launch_policy` (`:65-72`) copies `task.model_override`, `task.provider_override` and `task.reasoning_effort` from the card row. `hermes_cli/kanban_worker_preflight.py` `task_model` resolves the profile model only when no override is set.
 - The override persists after the review. A later implementer run on the same card uses it too (same code path; `set_model_override` at `hermes_cli/kanban_db.py:1446`).
-- Conveyor workaround: `README.md` ("Limits of version 0.1") tells the operator to run `hermes kanban set-model <card> <model>` while the card waits in review. conveyor does not clear the override afterwards.
+- Conveyor workaround: `stage_model.py` sets the card's override to `review_model` before `kanban_request_review` commits and restores the implementer's override before `kanban_request_changes` commits (`docs/review-model.md`). Without `review_model`, the review run uses the card's model (`README.md`, "Limits of version 0.1").
 - Smallest upstream change: a per-lane override, for example a `kanban.review_model` key, read in `kanban_launch_policy` when `_retry_status_for_run` (`hermes_cli/kanban_db.py`, `_retry_status_for_run`) returns `review` (the same test used at `gateway/session_kanban.py:45-47`).
 - Related open items: #138109, #128256, #128276.
 
@@ -44,7 +44,7 @@ Gap: A card's reasoning effort can be set only at creation through Python code o
 
 - Evidence: `hermes_cli/kanban_parser.py` has no reasoning option for `set-model` (`:253-258`), `create` or `edit`. `tools/kanban_tools_schemas.py` and `tools/kanban_tools.py` have no reasoning field. The setter `set_reasoning_effort` (`hermes_cli/kanban_db.py:1479`) and the creation parameter (`:1124`) have no CLI or tool caller.
 - The dashboard HTTP handler is the one caller: `plugins/kanban/dashboard/plugin_api.py:629-630` and `:634-636`. This is a bundled plugin route, not part of `hermes_cli/data/plugin_api.json`.
-- Conveyor workaround: none. The conveyor README says that the card's native fields carry "the reasoning effort", but no CLI or tool route sets it after creation, and `hermes kanban create` has no reasoning flag either.
+- Conveyor workaround: none. conveyor does not manage reasoning effort (`README.md`, "Write a card").
 - Smallest upstream change: add a `--reasoning` option to `hermes kanban set-model` and `hermes kanban create`, and a matching `reasoning` field in the `kanban_create` tool schema.
 
 ### 5. No CLI or tool sets a card's skills after creation
@@ -111,10 +111,10 @@ Gap: The plugin developer guide says plugin skills are not listed in the system 
 
 ### 12. No Kanban module is in the public plugin API
 
-Gap: No Kanban module or name is on the public plugin surface. A plugin that imports Kanban code is outside the public API. The import validator reports such an import as a warning (`hermes_cli/plugin_validate_private_imports.py:1`).
+Gap: No Kanban module or name is in the public plugin API. A plugin that imports Kanban code is outside the public API. The import validator reports such an import as a warning (`hermes_cli/plugin_validate_private_imports.py:1`).
 
 - Evidence: `hermes_cli/data/plugin_api.json` contains no match for `kanban` (case-insensitive). `website/docs/developer-guide/plugins/public-api.md` contains no match either. The bundled dashboard plugin imports `hermes_cli.kanban_db` directly (`plugins/kanban/dashboard/plugin_api.py:31`).
-- Conveyor workaround: conveyor imports no Kanban module. It uses `register_skill`, `register_hook`, `register_cli_command`, `get_config`, `session_source` and `profile_name` from the plugin context, and it reads the `HERMES_KANBAN_TASK` environment variable (`__init__.py`, `reviewer.py`).
+- Conveyor workaround: conveyor imports no Kanban module. It uses `register_skill`, `register_hook`, `register_cli_command`, `dispatch_tool`, `get_config`, `session_source` and `profile_name` from the plugin context, and it reads the `HERMES_KANBAN_TASK` and `HERMES_KANBAN_BOARD` environment variables (`__init__.py`).
 - Smallest upstream change: publish a small Kanban module (for example `hermes_cli.kanban_api`) with `request_review`, `request_changes`, `set_model_override` and `get_task`, and list it in `hermes_cli/data/plugin_api.json`.
 
 ### 13. Review runs force-load the bundled `sdlc-review` skill, with no config key
@@ -127,7 +127,7 @@ Gap: Every review run loads the bundled skill `sdlc-review` in addition to the c
 
 ## Not confirmed
 
-None. All twelve items in the brief and the one additional item in this document were confirmed in the cited code. Runtime behavior of items 9 and 6 was inferred from code paths and was not executed.
+None. All thirteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
 
 ## Open upstream items
 

@@ -2,7 +2,7 @@
 
 When a reviewer completes a card, conveyor can queue a merge request. A command with no LLM then merges the pull request at the commit the reviewer approved, and retries when `gh` fails.
 
-Conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The runner needs `gh` already logged in on the machine that runs it. Conveyor never logs in for you.
+conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The runner needs `gh` already logged in on the machine that runs it. conveyor never logs in for you.
 
 ## Turn it on
 
@@ -38,7 +38,7 @@ hermes conveyor merge run --json      # machine-readable output
 hermes conveyor merge status          # counts and entries of pending, done, failed
 ```
 
-`merge run` exits 0 when nothing was rejected or failed for good in this pass. It exits 1 when any entry was rejected or moved to `failed/`. A retry that is not final does not make it exit 1.
+`merge run` exits 0 when nothing was rejected or failed for good in this pass. It exits 1 when any entry was rejected or moved to `failed/`. A retry that is not final does not make it exit 1. With `--dry-run`, a rejection does not make it exit 1, because the run moves no file.
 
 When `merge_enabled` is not `true`, `merge run` prints that merging is disabled and exits 0. It reads no entry, moves no file, and calls neither `hermes` nor `gh`. Turning the setting off therefore stops entries that are already queued.
 
@@ -108,7 +108,7 @@ The base branch of the pull request is not checked. A pull request retargeted af
   failed/<board>--<task_id>--<run_id>.json
 ```
 
-`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: board, task id, run id, the profile that completed the card, enqueue time, `attempts`, and the code and reason when there is one.
+`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, and `merge_commit` when `gh` reported one.
 
 ## Schedule it
 

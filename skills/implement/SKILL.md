@@ -21,7 +21,7 @@ This step is done when you can state `GOAL`, each `ACCEPTANCE` line, and each `V
 
 ## 2. Choose the seams
 
-A **seam** is a public boundary where you observe behavior without reading internals: a function signature, a command, an HTTP route. Tests live at seams.
+A **seam** is a public boundary where you observe behavior without reading internals: a function signature, a command, an HTTP route. Write each test at a seam.
 
 Take the seams from `VERIFY` and `ACCEPTANCE`. Prefer a seam that already exists, at the highest level that reaches the behavior.
 
@@ -56,7 +56,7 @@ This step is done when you have an exit code for each command. A command you cou
 
 ## 6. Hand off
 
-1. Read the whole diff with `git diff <base>...HEAD`. Every changed path is inside `SCOPE`. The diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
+1. Read the whole diff with `git diff <base>...HEAD`. Confirm that every changed path is inside `SCOPE`. Confirm that the diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
 2. If a commit on the branch holds data that must stay private, and the branch was never pushed, rewrite the branch so that no commit carries the data. If the branch was pushed, block the card and say what was published. A rewrite does not remove published data.
 3. When the brief or the repository's `AGENTS.md` says that the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
 4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists. Pass `reviewer` when the brief has a `REVIEWER` field.

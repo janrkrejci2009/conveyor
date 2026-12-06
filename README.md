@@ -2,7 +2,7 @@
 
 Skill packs such as pstack teach an agent how to work in a session with you. conveyor runs that work through the [Hermes Agent](https://github.com/NousResearch/hermes-agent) Kanban, where no human is in the session.
 
-Version 0.1 gives you three things:
+Version 0.1 contains:
 
 - Three skills written for Kanban workers: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that each role profile loads its skills.
@@ -23,7 +23,7 @@ A profile is a role. A card is a task.
 
 One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
 
-The role lives in the profile for a reason. Hermes passes a card's `skills` to every run on that card, the review run included. A card that listed `implement` would hand the implementer's instructions to its own reviewer.
+The role lives in the profile, not on the card. Hermes passes a card's `skills` to every run on that card, the review run included, so a card that listed `implement` would give the implementer's instructions to its own reviewer.
 
 ## Set up two role profiles
 
@@ -116,7 +116,7 @@ hermes kanban create "Reject discounts outside 0 to 100" \
 
 The conveyor skills are the Kanban contract: how to read the brief, which call ends a run, what evidence to hand off, when to block. The working method is your choice: how to write code, how to test, how to review. A **method skill** is any skill loaded in the same session that is not a conveyor skill. The role skills say that a method skill replaces the default steps it covers, and that the brief, then the repository's `AGENTS.md`, then the method skill, then the conveyor steps decide a conflict.
 
-Load method skills in one of two native Hermes ways. Both are examples of names: the pstack plugin's skills (such as `pstack:tdd`) and the skills of Matt Pocock's `mattpocock/skills` repository (such as `tdd`, under the name you installed it with) are candidates, and neither is installed or tested here.
+Load method skills in one of two native Hermes ways. The names below are examples. The pstack plugin's skills (such as `pstack:tdd`) and the skills of Matt Pocock's `mattpocock/skills` repository (such as `tdd`, under the name you installed it with) are candidates. conveyor does not install or test either.
 
 For every run of a profile, add them to its `skills.auto_load`:
 
@@ -153,7 +153,7 @@ Both role skills end with a Kanban call whose `metadata` a reader can check agai
 
 ## Doctor findings
 
-`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile one of them names as `default_reviewer`. It exits with code 1 when any profile has an error. Name your role profiles when you can: a profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
+`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile one of them names as `default_reviewer`. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
 
 A missing skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
@@ -162,18 +162,18 @@ A missing skill does not stop a Hermes worker. The worker starts without the ski
 | `no-config` | error | The profile has no `config.yaml`. |
 | `plugin-not-enabled` | error | `conveyor` is not in `plugins.enabled`. |
 | `plugin-disabled` | error | `conveyor` is in `plugins.disabled`. |
-| `plugin-not-installed` | error | The profile has no `plugins/conveyor/skills` directory. |
+| `plugin-not-installed` | error | The profile has no `plugins/conveyor` directory that holds both `plugin.yaml` and `__init__.py`. |
 | `no-role` | error | `skills.auto_load` names neither role skill. |
 | `two-roles` | error | `skills.auto_load` names both role skills. |
 | `skill-not-loaded` | error | `skills.auto_load` does not list a required skill. |
-| `skill-missing` | error | The installed plugin lacks a required skill. |
+| `skill-missing` | error | The installed plugin lacks a required skill. Doctor checks this only when the plugin is installed. |
 | `skill-disabled` | error | A required skill is in `skills.disabled`. |
 | `not-a-list` | error | `skills.auto_load` or another list key holds a value that is not a YAML list. Hermes ignores such a value. |
 | `self-review` | error | `default_reviewer` is the implementer profile itself. |
 | `reviewer-not-found` | error | `default_reviewer` names a profile that has no `config.yaml`. |
 | `reviewer-without-role` | error | `default_reviewer` names a profile whose one role is not `review`. |
 | `reviewer-broken` | error | `default_reviewer` names a review profile that has errors of its own. The message lists their codes. |
-| `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. |
+| `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. Doctor checks `default_reviewer` only on a profile whose one role is `implement`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
 
@@ -205,7 +205,7 @@ When a reviewer completes a card, conveyor can queue a merge request, and `herme
 
 | Command | Does |
 |---|---|
-| `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error. |
+| `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error or when it finds no profile. |
 | `hermes conveyor merge run [--dry-run] [--json]` | Processes the pending merge requests. Exits 1 when one is rejected or failed. |
 | `hermes conveyor merge status [--json]` | Lists pending, done, and failed merge requests. |
 

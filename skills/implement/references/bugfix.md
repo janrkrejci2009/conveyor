@@ -37,7 +37,7 @@ This step is done when one cause explains the symptom and the evidence rules out
 ## 3. Fix and prove
 
 1. Commit the failing loop first, as a test where that is cheap.
-2. Write the smallest change the evidence justifies. A change that "might also help" stays out.
+2. Write the smallest change the evidence justifies. Leave out any change that "might also help".
 3. Run the loop. It passes.
 4. When evidence refutes a theory, undo what the theory motivated.
 
