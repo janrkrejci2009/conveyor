@@ -127,13 +127,15 @@ def test_second_review_switches_to_the_stored_review_override_after_one_liveness
 
 def test_review_that_names_a_reviewer_still_switches_and_passes_unchanged(ctx, runner):
     assert pre(ctx, args={"reviewer": "qa", "task_id": "t_1", "metadata": {"head_sha": "abc"}}) == \
-        {"action": "modify", "args": {"reviewer": "qa"}}
+        {"action": "modify", "args": {"reviewer": "qa", "metadata": {
+            "head_sha": "abc", "conveyor_required": {"chain": ["qa"], "head_sha": "abc"}}}}
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
 def test_review_chain_directive_is_returned_after_the_switch(ctx, runner):
     ctx.settings["review_chain"] = ["rev"]
-    assert pre(ctx, args={"summary": "s", "metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert pre(ctx, args={"summary": "s", "metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {
+        "reviewer": "rev", "metadata": {"head_sha": "abc", "conveyor_required": {"chain": ["rev"], "head_sha": "abc"}}}}
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
@@ -246,7 +248,8 @@ def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runn
 def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
     runner.fail = ("set-model",)
     ctx.settings["review_chain"] = ["rev"]
-    assert pre(ctx, args={"metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {"reviewer": "rev"}}
+    assert pre(ctx, args={"metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {
+        "reviewer": "rev", "metadata": {"head_sha": "abc", "conveyor_required": {"chain": ["rev"], "head_sha": "abc"}}}}
     assert len(ctx.dispatched) == 1
 
 
@@ -316,7 +319,7 @@ def test_no_model_change(ctx, runner, setup):
     else:
         tool = "kanban_complete"
     pre(ctx, tool=tool, args=args)
-    assert runner.calls == []
+    assert [argv for argv in runner.argvs if "set-model" in argv] == []
     assert not state_file().exists()
 
 

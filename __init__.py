@@ -67,6 +67,9 @@ def register(ctx) -> None:
         if decision.action is not stage_model.Action.NOTHING:
             changed.add((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
 
+    def roles(profile: str) -> list:
+        return merge.profile_roles(doctor.hermes_root(), profile)
+
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
         if tool_name == stage_model.CHANGES_TOOL:
             remember(tool_name, stage(stage_model.before_tool_call, tool_name, args))
@@ -82,9 +85,18 @@ def register(ctx) -> None:
                 directory=chain.chains_dir(),
                 runner=stage_model.run_subprocess,
                 dispatch=ctx.dispatch_tool,
+                roles=roles,
             )
         if tool_name != REVIEW_TOOL:
             return None
+        try:
+            refusal = chain.reviewer_handoff(profile=ctx.profile_name, session_source=ctx.session_source(),
+                                             roles=roles)
+        except Exception as error:
+            log.warning("conveyor: reading the worker's role failed: %s", type(error).__name__)
+            refusal = None
+        if refusal:
+            return refusal
         review_chain = chain.read_setting(ctx.get_config)
         directive = route_review(
             tool_name, args,
