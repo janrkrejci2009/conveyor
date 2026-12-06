@@ -15,7 +15,8 @@ The numbered steps below are the default method. When a method skill is loaded (
 1. Call `kanban_show`. Read the brief, the parent handoffs, and every earlier run on this card.
 2. Run `git rev-parse --abbrev-ref HEAD`. If the branch is not the card's branch, block the card.
 3. Read the repository's `AGENTS.md`.
-4. If the card came back with requested changes, read the reviewer's findings. Fix each blocking finding on the same branch. If you disagree with a finding, say why in your handoff summary, with evidence.
+4. If the card was blocked before and is running again, someone answered the block. Read the comments after the block, then retry the step that blocked, once, before you block again.
+5. If the card came back with requested changes, read the reviewer's findings. Fix each blocking finding on the same branch. If you disagree with a finding, say why in your handoff summary, with evidence.
 
 This step is done when you can state `GOAL`, each `ACCEPTANCE` line, and each `VERIFY` command.
 

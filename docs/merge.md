@@ -73,7 +73,7 @@ The runner merges only when every check passes. Each failed check rejects the en
 | `reject` | Any check above fails, or `gh pr merge` says the head branch was modified. | Moved to `failed/` with a code and a reason. Never retried. |
 | `merge` | Every check passes. | `gh` exit code 0 and `state` `MERGED` move it to `done/`. A nonzero `gh` exit adds 1 to `attempts` and keeps it in `pending/`, until `attempts` reaches `merge_max_attempts`. Then it moves to `failed/`. |
 
-GitHub signals a moved head with the message `Head branch was modified`. The runner matches that text in the `gh` error, ignoring case, and treats it as a reject at once. This text comes from the GitHub API, not from the `gh` source, and was not seen against a live pull request. If GitHub words it differently, the entry retries until `merge_max_attempts`, and `--match-head-commit` still stops the merge.
+GitHub signals a moved head with the message `Head branch was modified`. The runner matches that text in the `gh` error, ignoring case, and treats it as a reject at once. This text comes from the GitHub API, not from the `gh` source. A live test against a private repository on the free plan returned `GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)`. If GitHub changes the wording, the entry retries until `merge_max_attempts`, and `--match-head-commit` still stops the merge.
 
 If `hermes kanban show` fails or prints no card, that counts as a failed attempt in the same way.
 

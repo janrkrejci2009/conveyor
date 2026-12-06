@@ -231,7 +231,8 @@ The skills are instructions, and a worker acts on them with the tools and permis
 - conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
 - The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
 - The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).
-- The merge queue has not yet merged a real pull request. Its tests use a fake `gh`, and the launchd and systemd examples in [docs/merge.md](docs/merge.md) were not run.
+- The merge queue was tested live against one private repository on the free GitHub plan: one approved pull request merged, and one whose head moved after approval was refused. The launchd and systemd examples in [docs/merge.md](docs/merge.md) were not run.
+- An implementer profile whose `approvals.deny` blocks `git push` cannot open pull requests. The worker blocks the card, as the contract says. Allow pushing the card's branch; Hermes itself refuses an unattended push to `main` or `master`.
 - Doctor checks the conveyor skills only. A method skill whose name is wrong is skipped without an error.
 
 ## Run the tests
