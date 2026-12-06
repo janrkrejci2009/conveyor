@@ -69,8 +69,8 @@ Gap: When a review run hands the card to another reviewer, the first reviewer is
 Gap: `kanban_request_review` with no reviewer leaves the card assigned to the implementer, so the review run is claimed by the implementer's own profile. Hermes does not check that the reviewer and the implementer differ.
 
 - Evidence: `request_review` sets `reviewer` from the latest changes-requested event only when the caller gave none (`hermes_cli/kanban_db.py:3273-3274`). The assignee is updated only when a reviewer is set (`:3299`). The review claim uses the assignee (`claim_review_task`, `:2165`). No check compares the reviewer with the implementer in `request_review`.
-- Conveyor workaround: `reviewer.py` replaces an empty reviewer with `default_reviewer` through a `pre_tool_call` directive (`{"action": "modify", "args": {"reviewer": ...}}`). If `default_reviewer` equals the worker's profile, the call is blocked. This applies only in worker sessions of profiles that set `default_reviewer`.
-- Smallest upstream change: a configured default reviewer (for example `kanban.default_reviewer`) used when the caller names none and no changes were requested before, plus a refusal when the chosen reviewer equals the implementer.
+- Conveyor workaround: `reviewer.py` replaces an empty reviewer with the first entry of `review_chain` through a `pre_tool_call` directive (`{"action": "modify", "args": {"reviewer": ...}}`). If that entry equals the worker's profile, the call is blocked. This applies only in worker sessions of profiles that set `review_chain`. `chain.py` then picks the entry for later rounds.
+- Smallest upstream change: a configured default reviewer used when the caller names none and no changes were requested before, plus a refusal when the chosen reviewer equals the implementer.
 - Related open item: #159432.
 
 ### 8. Partly missing card skills are dropped without an error

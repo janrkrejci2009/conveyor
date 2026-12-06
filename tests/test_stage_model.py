@@ -128,14 +128,14 @@ def test_review_that_names_a_reviewer_still_switches_and_passes_unchanged(ctx, r
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
-def test_default_reviewer_directive_is_returned_after_the_switch(ctx, runner):
-    ctx.settings["default_reviewer"] = "rev"
+def test_review_chain_directive_is_returned_after_the_switch(ctx, runner):
+    ctx.settings["review_chain"] = ["rev"]
     assert pre(ctx, args={"summary": "s"}) == {"action": "modify", "args": {"reviewer": "rev"}}
     assert runner.argvs == [SHOW, TO_REVIEW]
 
 
 def test_blocked_self_review_runs_no_subprocess_and_writes_no_state(ctx, runner):
-    ctx.settings["default_reviewer"] = "rev"
+    ctx.settings["review_chain"] = ["rev"]
     result = pre(ctx, args={"reviewer": "impl"})
     assert result["action"] == "block"
     assert runner.calls == []
@@ -143,7 +143,7 @@ def test_blocked_self_review_runs_no_subprocess_and_writes_no_state(ctx, runner)
 
 
 def test_blocked_self_review_with_state_from_an_earlier_round_runs_no_subprocess_in_either_hook(ctx, runner):
-    ctx.settings["default_reviewer"] = "rev"
+    ctx.settings["review_chain"] = ["rev"]
     write_state()
     result = pre(ctx, args={"reviewer": "impl"})
     assert result["action"] == "block"
@@ -242,7 +242,7 @@ def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runn
 
 def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
     runner.fail = ("set-model",)
-    ctx.settings["default_reviewer"] = "rev"
+    ctx.settings["review_chain"] = ["rev"]
     assert pre(ctx) == {"action": "modify", "args": {"reviewer": "rev"}}
     assert len(ctx.dispatched) == 1
 

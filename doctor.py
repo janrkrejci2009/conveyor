@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 PLUGIN = "conveyor"
 CONTRACT_SKILL = "worker-contract"
@@ -45,7 +45,7 @@ class ProfileFacts:
     installed_skills: frozenset[str] = frozenset()
     auto_load: tuple[str, ...] = ()
     skills_disabled: frozenset[str] = frozenset()
-    default_reviewer: str = ""
+    review_chain: tuple[str, ...] = ()
     not_lists: tuple[str, ...] = ()
 
 
@@ -61,8 +61,8 @@ def roles_of(facts: ProfileFacts) -> list[Role]:
     return [role for role in Role if qualified(role.value) in facts.auto_load]
 
 
-def check_profile(facts: ProfileFacts, reviewer: Optional[ProfileFacts] = None) -> list[Finding]:
-    """Findings for one profile. `reviewer` holds the facts of its default_reviewer, when it names one."""
+def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -> list[Finding]:
+    """Findings for one profile. `reviewers` holds the facts of each review_chain entry, in order."""
     if not facts.config_found:
         return [Finding(Level.ERROR, "no-config", "The profile has no config.yaml.")]
 
@@ -97,30 +97,39 @@ def check_profile(facts: ProfileFacts, reviewer: Optional[ProfileFacts] = None) 
             error("skill-disabled", f"`{name}` is in skills.disabled. Remove it from that list.")
 
     if roles == [Role.IMPLEMENT]:
-        findings += _check_default_reviewer(facts, reviewer)
+        findings += _check_review_chain(facts, reviewers)
     return findings
 
 
-def _check_default_reviewer(facts: ProfileFacts, reviewer: Optional[ProfileFacts]) -> list[Finding]:
-    setting = f"plugins.entries.{PLUGIN}.settings.default_reviewer"
-    if not facts.default_reviewer:
-        return [Finding(Level.WARNING, "no-default-reviewer",
+def _check_review_chain(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
+    setting = f"plugins.entries.{PLUGIN}.settings.review_chain"
+    if not facts.review_chain:
+        return [Finding(Level.WARNING, "no-review-chain",
                         f"{setting} is empty. A card with no REVIEWER field goes to review under this same profile.")]
-    if same_profile(facts.default_reviewer, facts.name):
-        return [Finding(Level.ERROR, "self-review",
-                        "default_reviewer is this profile. Name a different profile, or the implementer reviews its own card.")]
-    if reviewer is None or not reviewer.config_found:
-        return [Finding(Level.ERROR, "reviewer-not-found",
-                        f"default_reviewer names `{facts.default_reviewer}`, and no profile with that name has a config.yaml.")]
-    if roles_of(reviewer) != [Role.REVIEW]:
-        return [Finding(Level.ERROR, "reviewer-without-role",
-                        f"default_reviewer names `{facts.default_reviewer}`, and that profile does not load `{qualified(Role.REVIEW.value)}` as its one role.")]
-    broken = [finding.code for finding in check_profile(reviewer) if finding.level is Level.ERROR]
-    if broken:
-        return [Finding(Level.ERROR, "reviewer-broken",
-                        f"default_reviewer names `{facts.default_reviewer}`, and that profile has errors: {', '.join(broken)}. "
-                        f"Run `hermes {PLUGIN} doctor {facts.default_reviewer}`.")]
-    return []
+    findings: list[Finding] = []
+    for index, entry in enumerate(facts.review_chain):
+        if any(same_profile(entry, earlier) for earlier in facts.review_chain[:index]):
+            findings.append(Finding(Level.ERROR, "duplicate-reviewer",
+                                    f"review_chain lists `{entry}` more than once. List each reviewer once."))
+            continue
+        if same_profile(entry, facts.name):
+            findings.append(Finding(Level.ERROR, "self-review",
+                                    f"review_chain lists this profile, `{entry}`. Name a different profile, or the implementer reviews its own card."))
+            continue
+        reviewer = reviewers[index] if index < len(reviewers) else None
+        if reviewer is None or not reviewer.config_found:
+            findings.append(Finding(Level.ERROR, "reviewer-not-found",
+                                    f"review_chain lists `{entry}`, and no profile with that name has a config.yaml."))
+        elif roles_of(reviewer) != [Role.REVIEW]:
+            findings.append(Finding(Level.ERROR, "reviewer-without-role",
+                                    f"review_chain lists `{entry}`, and that profile does not load `{qualified(Role.REVIEW.value)}` as its one role."))
+        else:
+            broken = [finding.code for finding in check_profile(reviewer) if finding.level is Level.ERROR]
+            if broken:
+                findings.append(Finding(Level.ERROR, "reviewer-broken",
+                                        f"review_chain lists `{entry}`, and that profile has errors: {', '.join(broken)}. "
+                                        f"Run `hermes {PLUGIN} doctor {entry}`."))
+    return findings
 
 
 def hermes_root(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -166,7 +175,7 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
     installed = frozenset(
         child.name for child in skills_dir.iterdir() if (child / "SKILL.md").is_file()
     ) if skills_dir.is_dir() else frozenset()
-    reviewer = _section(config, "plugins", "entries", PLUGIN, "settings", "default_reviewer")
+    chain = strings("plugins", "entries", PLUGIN, "settings", "review_chain")
     return ProfileFacts(
         name=name,
         config_found=True,
@@ -176,13 +185,13 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         installed_skills=installed,
         auto_load=tuple(strings("skills", "auto_load")),
         skills_disabled=frozenset(strings("skills", "disabled")),
-        default_reviewer=reviewer.strip() if isinstance(reviewer, str) else "",
+        review_chain=tuple(chain),
         not_lists=tuple(not_lists),
     )
 
 
 def role_profiles(root: Path) -> list[str]:
-    """Profiles that load a conveyor skill, plus each profile one of them names as default_reviewer.
+    """Profiles that load a conveyor skill, plus each profile in the review_chain of one of them.
 
     A reviewer that lost its skills.auto_load loads no conveyor skill, so the implementer that
     names it is the only way to find it.
@@ -197,8 +206,7 @@ def role_profiles(root: Path) -> list[str]:
         facts = read_profile(root, name)
         if any(skill.startswith(prefix) for skill in facts.auto_load):
             found.append(name)
-            if facts.default_reviewer:
-                found.append(facts.default_reviewer)
+            found.extend(facts.review_chain)
     unique: list[str] = []
     for name in found:
         if not any(same_profile(name, seen) for seen in unique):
@@ -221,8 +229,8 @@ def run(root: Path, names: list[str]) -> list[Report]:
     reports = []
     for name in names or role_profiles(root):
         facts = read_profile(root, name)
-        reviewer = read_profile(root, facts.default_reviewer) if facts.default_reviewer else None
-        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(check_profile(facts, reviewer))))
+        reviewers = [read_profile(root, entry) for entry in facts.review_chain]
+        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(check_profile(facts, reviewers))))
     return reports
 
 
@@ -255,7 +263,7 @@ def render_json(reports: list[Report]) -> str:
 
 def setup_parser(subparsers) -> None:
     doctor = subparsers.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
-    doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: each profile that auto-loads a conveyor skill, and each default_reviewer they name.")
+    doctor.add_argument("profiles", nargs="*", help="Profiles to check. Default: each profile that auto-loads a conveyor skill, and each review_chain entry they name.")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
 

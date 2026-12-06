@@ -57,10 +57,10 @@ Hermes loads a user plugin from the plugins directory of the profile that runs i
 
 	In `~/.hermes/profiles/reviewer/config.yaml`, list `conveyor:worker-contract` and `conveyor:review`.
 
-4. Name the default reviewer in the implementer profile.
+4. Name the reviewers in the implementer profile, in review order. One entry is one reviewer. More entries make a chain, see [docs/review-chain.md](docs/review-chain.md).
 
 	```bash
-	hermes -p implementer config set plugins.entries.conveyor.settings.default_reviewer reviewer
+	hermes -p implementer config set plugins.entries.conveyor.settings.review_chain '[reviewer]'
 	```
 
 5. In the config of the profile that runs your dispatcher, add both profiles to `kanban.dispatch_profiles` and set `kanban.review_dispatch: true`.
@@ -161,7 +161,7 @@ Both role skills end with a Kanban call whose `metadata` a reader can check agai
 
 ## Doctor findings
 
-`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile one of them names as `default_reviewer`. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
+`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile in the `review_chain` of one of them. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
 
 A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
@@ -177,25 +177,27 @@ A missing `skills.auto_load` skill does not stop a Hermes worker. The worker sta
 | `skill-missing` | error | The installed plugin lacks a required skill. Doctor checks this only when the plugin is installed. |
 | `skill-disabled` | error | A required skill is in `skills.disabled`. |
 | `not-a-list` | error | `skills.auto_load` or another list key holds a value that is not a YAML list. Hermes ignores such a value. |
-| `self-review` | error | `default_reviewer` is the implementer profile itself. |
-| `reviewer-not-found` | error | `default_reviewer` names a profile that has no `config.yaml`. |
-| `reviewer-without-role` | error | `default_reviewer` names a profile whose one role is not `review`. |
-| `reviewer-broken` | error | `default_reviewer` names a review profile that has errors of its own. The message lists their codes. |
-| `no-default-reviewer` | warning | An implementer profile has no `default_reviewer`. Doctor checks `default_reviewer` only on a profile whose one role is `implement`. |
+| `self-review` | error | An entry of `review_chain` is the implementer profile itself. |
+| `reviewer-not-found` | error | An entry of `review_chain` names a profile that has no `config.yaml`. |
+| `reviewer-without-role` | error | An entry of `review_chain` names a profile whose one role is not `review`. |
+| `reviewer-broken` | error | An entry of `review_chain` names a review profile that has errors of its own. The message lists their codes. |
+| `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
+| `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
 
-## The default reviewer
+## The review chain
 
-The hook acts only in a Kanban worker session of a profile that sets `default_reviewer`. In that session:
+`review_chain` is a YAML list of reviewer profiles, set in the implementer profile. It replaces the former single-reviewer setting: a list with one entry behaves as that setting did. The hook acts only in a Kanban worker session of a profile that sets `review_chain`. In that session:
 
-- A `kanban_request_review` call with no reviewer gets the default reviewer.
+- A `kanban_request_review` call with no reviewer goes to the chain's next reviewer, the first one on a new commit.
 - A `kanban_request_review` call that names the worker's own profile is refused, with a message that tells the worker what to call instead.
-- A call that names another profile passes unchanged.
-- A `kanban_request_review` call with no reviewer, when `default_reviewer` is the worker's own profile, is refused, with a message that tells the operator to set `plugins.entries.conveyor.settings.default_reviewer` to a different profile.
+- A call that names another profile passes unchanged, and counts as a chain of that one reviewer.
+- A `kanban_request_review` call with no reviewer, when the first entry is the worker's own profile, is refused, with a message that tells the operator to set `plugins.entries.conveyor.settings.review_chain` to start with a different profile.
 - A call whose `task_id` names another card than the worker's own (`HERMES_KANBAN_TASK`) passes unchanged.
+- When a reviewer that is not the last in the chain completes the card with `review_outcome: "approved"`, conveyor returns the card to its implementer and sends it to the next reviewer, and blocks that completion. The last reviewer's approval completes the card.
 
-The hook does not know which review round a card is in. After a returned card, Hermes alone would send the next review to the reviewer that returned it. With `default_reviewer` set, the next review with no reviewer named goes to the default reviewer. To keep a card with one specific reviewer, put `REVIEWER` in the brief.
+A return by any reviewer goes to the implementer. A new `head_sha` at the next handoff starts the chain again at the first reviewer, and the same `head_sha` keeps the approvals already given. To keep a card with one specific reviewer, put `REVIEWER` in the brief. See [docs/review-chain.md](docs/review-chain.md).
 
 ## Review on a different model
 
@@ -227,7 +229,7 @@ The skills are instructions, and a worker acts on them with the tools and permis
 
 - Without `review_model`, the review run uses the card's model.
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
-- A card has one reviewer. A chain of reviewers on one card is not supported yet.
+- The review chain has not run end to end on a live card. The merge queue checks only the last reviewer's approval. See [docs/review-chain.md](docs/review-chain.md).
 - conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
 - The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
 - The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).

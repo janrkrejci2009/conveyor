@@ -21,8 +21,8 @@ REFUSE = {
 }
 SAME = {
     "action": "block",
-    "message": "default_reviewer names this same profile, so Hermes would send the review back to the implementer. "
-               "The operator must set plugins.entries.conveyor.settings.default_reviewer to a different profile.",
+    "message": "review_chain starts with this same profile, so Hermes would send the review back to the implementer. "
+               "The operator must set plugins.entries.conveyor.settings.review_chain to start with a different profile.",
 }
 
 
@@ -68,7 +68,7 @@ def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin):
     hook = ctx.hooks["pre_tool_call"]
     call = {"tool_name": "kanban_request_review", "args": {"summary": "s"}, "task_id": "t"}
     assert hook(**call) is None
-    ctx.settings["default_reviewer"] = "rev"
+    ctx.settings["review_chain"] = ["rev"]
     assert hook(**call) == FILL
     ctx.source = "cli"
     assert hook(**call) is None
@@ -77,24 +77,24 @@ def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin):
 
 
 @pytest.mark.parametrize(
-    "tool, args, default, profile, source, expected",
+    "tool, args, chain, profile, source, expected",
     [
-        ("kanban_request_review", {"summary": "s"}, "rev", "impl", "kanban", FILL),
-        ("kanban_request_review", {"reviewer": "  "}, " rev ", "impl", "kanban", FILL),
-        ("kanban_request_review", None, "rev", "impl", "kanban", FILL),
-        ("kanban_request_review", {"reviewer": "qa"}, "rev", "impl", "kanban", None),
-        ("kanban_request_review", {"reviewer": "IMPL"}, "rev", "impl", "kanban", REFUSE),
-        ("kanban_request_review", {"reviewer": "impl"}, "", "impl", "kanban", None),
-        ("kanban_request_review", {"summary": "s"}, "", "impl", "kanban", None),
-        ("kanban_request_review", {"summary": "s"}, None, "impl", "kanban", None),
-        ("kanban_request_review", {"summary": "s"}, "Impl", "impl", "kanban", SAME),
-        ("kanban_request_review", {"summary": "s"}, "rev", "impl", "cli", None),
-        ("kanban_request_review", {"summary": "s"}, "rev", "impl", "", None),
-        ("kanban_complete", {"summary": "s"}, "rev", "impl", "kanban", None),
+        ("kanban_request_review", {"summary": "s"}, ["rev"], "impl", "kanban", FILL),
+        ("kanban_request_review", {"reviewer": "  "}, [" rev "], "impl", "kanban", FILL),
+        ("kanban_request_review", None, ["rev"], "impl", "kanban", FILL),
+        ("kanban_request_review", {"summary": "s"}, ["rev", "sec"], "impl", "kanban", FILL),
+        ("kanban_request_review", {"reviewer": "qa"}, ["rev"], "impl", "kanban", None),
+        ("kanban_request_review", {"reviewer": "IMPL"}, ["rev"], "impl", "kanban", REFUSE),
+        ("kanban_request_review", {"reviewer": "impl"}, [], "impl", "kanban", None),
+        ("kanban_request_review", {"summary": "s"}, [], "impl", "kanban", None),
+        ("kanban_request_review", {"summary": "s"}, ["Impl", "rev"], "impl", "kanban", SAME),
+        ("kanban_request_review", {"summary": "s"}, ["rev"], "impl", "cli", None),
+        ("kanban_request_review", {"summary": "s"}, ["rev"], "impl", "", None),
+        ("kanban_complete", {"summary": "s"}, ["rev"], "impl", "kanban", None),
     ],
 )
-def test_route_review(tool, args, default, profile, source, expected):
-    assert route_review(tool, args, default_reviewer=default, profile=profile, session_source=source) == expected
+def test_route_review(tool, args, chain, profile, source, expected):
+    assert route_review(tool, args, review_chain=chain, profile=profile, session_source=source) == expected
 
 
 @pytest.mark.parametrize(
@@ -108,19 +108,19 @@ def test_route_review(tool, args, default, profile, source, expected):
     ],
 )
 def test_route_review_leaves_another_card_alone(args, own_task, expected):
-    result = route_review("kanban_request_review", args, default_reviewer="rev", profile="impl",
+    result = route_review("kanban_request_review", args, review_chain=["rev"], profile="impl",
                           session_source="kanban", own_task=own_task)
     assert result == expected
 
 
-def test_default_reviewer_equal_to_own_profile_blocks_a_call_with_no_reviewer():
-    result = route_review("kanban_request_review", {"summary": "s"}, default_reviewer="IMPL", profile="impl",
+def test_chain_starting_with_own_profile_blocks_a_call_with_no_reviewer():
+    result = route_review("kanban_request_review", {"summary": "s"}, review_chain=["IMPL"], profile="impl",
                           session_source="kanban", own_task="t1")
     assert result == SAME
 
 
 def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch):
-    ctx = FakeContext(settings={"default_reviewer": "rev"})
+    ctx = FakeContext(settings={"review_chain": ["rev"]})
     plugin.register(ctx)
     hook = ctx.hooks["pre_tool_call"]
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
@@ -150,7 +150,7 @@ def test_merge_status_is_reachable_through_the_registered_command(plugin, tmp_pa
 
 
 def test_doctor_is_reachable_through_the_registered_command(plugin, home, monkeypatch, capsys):
-    home.add("impl", default_reviewer="rev")
+    home.add("impl", review_chain=["rev"])
     home.add("rev")
     monkeypatch.setenv("HERMES_HOME", str(home.root))
     ctx = FakeContext()
@@ -230,13 +230,14 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
     assert caplog.records[0].name == "conveyor"
 
 
-SETTING_TYPES = {"review_model": "str", "review_provider": "str", "merge_enabled": "bool", "merge_repos": "list",
+SETTING_TYPES = {"review_chain": "list", "review_model": "str", "review_provider": "str", "merge_enabled": "bool", "merge_repos": "list",
                  "merge_method": "str", "merge_max_attempts": "int"}
 
 
 def test_manifest_declares_every_setting_the_code_reads():
     schema = MANIFEST["config_schema"]
     assert {key: schema[key]["type"] for key in SETTING_TYPES} == SETTING_TYPES
+    assert schema["review_chain"]["default"] == []
     assert schema["merge_enabled"]["default"] is False
     assert schema["merge_method"]["default"] == "squash"
     assert schema["merge_max_attempts"]["default"] == 5
@@ -245,7 +246,8 @@ def test_manifest_declares_every_setting_the_code_reads():
 
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
-    for phrase in ("hermes kanban show", "set-model", "plugin-data/conveyor", "kanban_comment", "gh pr merge"):
+    for phrase in ("hermes kanban show", "set-model", "plugin-data/conveyor", "kanban_comment", "gh pr merge",
+                   "hermes kanban request-changes", "hermes kanban request-review", "conveyor/chains"):
         assert phrase in text, phrase
 
 

@@ -16,7 +16,7 @@ def codes(home, name):
 
 
 def test_healthy_pair_passes(home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=REVIEW)
     reports = doctor.run(home.root, ["impl", "rev"])
     assert [(r.profile, r.ok, r.roles, r.findings) for r in reports] == [
@@ -65,46 +65,79 @@ def test_auto_load_that_is_not_a_list_fails_because_hermes_ignores_it(home):
     assert codes(home, "rev") == ["not-a-list", "no-role", "skill-not-loaded"]
 
 
-def test_implementer_without_default_reviewer_passes_with_warning(home):
+def test_implementer_without_review_chain_passes_with_warning(home):
     home.add("impl", auto_load=IMPLEMENT)
     (report,) = doctor.run(home.root, ["impl"])
     assert report.ok is True
-    assert [(f.level.value, f.code) for f in report.findings] == [("warning", "no-default-reviewer")]
+    assert [(f.level.value, f.code) for f in report.findings] == [("warning", "no-review-chain")]
 
 
 @pytest.mark.parametrize("reviewer", ["impl", "IMPL", " Impl "])
 def test_implementer_that_reviews_itself_fails(home, reviewer):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer=reviewer)
+    home.add("impl", auto_load=IMPLEMENT, review_chain=[reviewer])
     assert codes(home, "impl") == ["self-review"]
 
 
-def test_default_reviewer_that_does_not_exist_fails(home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+def test_chain_entry_that_does_not_exist_fails(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     assert codes(home, "impl") == ["reviewer-not-found"]
 
 
-def test_default_reviewer_that_is_another_implementer_fails(home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="other")
+def test_chain_entry_that_is_another_implementer_fails(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["other"])
     home.add("other", auto_load=IMPLEMENT)
     assert codes(home, "impl") == ["reviewer-without-role"]
 
 
 def test_reviewer_with_its_own_errors_fails_the_implementer(home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=REVIEW, enabled=(), loadable=False)
     (report,) = doctor.run(home.root, ["impl"])
     assert report.ok is False
     assert [(f.code, f.message) for f in report.findings] == [(
         "reviewer-broken",
-        "default_reviewer names `rev`, and that profile has errors: plugin-not-enabled, plugin-not-installed. "
+        "review_chain lists `rev`, and that profile has errors: plugin-not-enabled, plugin-not-installed. "
         "Run `hermes conveyor doctor rev`.",
     )]
 
 
 def test_reviewer_without_role_takes_precedence_over_reviewer_broken(home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=[], enabled=())
     assert codes(home, "impl") == ["reviewer-without-role"]
+
+
+def test_chain_with_a_missing_second_entry_names_that_entry(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["qa", "sec"])
+    home.add("qa", auto_load=REVIEW)
+    (report,) = doctor.run(home.root, ["impl"])
+    assert [(f.code, f.message) for f in report.findings] == [
+        ("reviewer-not-found", "review_chain lists `sec`, and no profile with that name has a config.yaml.")]
+
+
+def test_chain_that_lists_a_reviewer_twice_fails_once_for_the_repeat(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["qa", "sec", "QA"])
+    home.add("qa", auto_load=REVIEW)
+    home.add("sec", auto_load=REVIEW)
+    (report,) = doctor.run(home.root, ["impl"])
+    assert [(f.code, f.message) for f in report.findings] == [
+        ("duplicate-reviewer", "review_chain lists `QA` more than once. List each reviewer once.")]
+
+
+def test_chain_that_is_not_a_list_fails_because_the_hook_ignores_it(home):
+    directory = home.add("impl", auto_load=IMPLEMENT)
+    (directory / "config.yaml").write_text(
+        "plugins:\n  enabled: [conveyor]\n  entries:\n    conveyor:\n      settings:\n        review_chain: qa\n"
+        "skills:\n  auto_load: ['conveyor:worker-contract', 'conveyor:implement']\n", encoding="utf-8")
+    assert codes(home, "impl") == ["not-a-list", "no-review-chain"]
+
+
+def test_each_entry_of_a_chain_gets_its_own_finding(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["impl", "other", "ghost", "rev"])
+    home.add("other", auto_load=IMPLEMENT)
+    home.add("rev", auto_load=REVIEW, enabled=())
+    (report,) = doctor.run(home.root, ["impl"])
+    assert [f.code for f in report.findings] == ["self-review", "reviewer-without-role", "reviewer-not-found", "reviewer-broken"]
 
 
 def test_default_profile_lives_at_the_root(home):
@@ -113,9 +146,18 @@ def test_default_profile_lives_at_the_root(home):
     assert report.ok is True
 
 
+def test_no_names_follows_every_entry_of_every_chain(home):
+    home.add("default", auto_load=[])
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["qa", "sec"])
+    home.add("qa", auto_load=[])
+    home.add("sec", auto_load=[])
+    reports = doctor.run(home.root, [])
+    assert [r.profile for r in reports] == ["impl", "qa", "sec"]
+
+
 def test_no_names_finds_role_profiles_and_the_reviewers_they_name(home):
     home.add("default", auto_load=[])
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=[])
     home.add("other", auto_load=["pstack:unslop"])
     reports = doctor.run(home.root, [])
@@ -143,7 +185,7 @@ def run_cli(monkeypatch, capsys, home, profiles, as_json=False):
 
 
 def test_cli_exits_zero_when_every_profile_passes(monkeypatch, capsys, home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=REVIEW)
     code, out = run_cli(monkeypatch, capsys, home, [])
     assert code == 0
@@ -161,7 +203,7 @@ def test_cli_exits_one_and_names_the_fix(monkeypatch, capsys, home):
 
 
 def test_cli_exits_one_when_a_reviewer_lost_its_skills(monkeypatch, capsys, home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="rev")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
     home.add("rev", auto_load=[])
     code, out = run_cli(monkeypatch, capsys, home, [])
     assert code == 1
@@ -177,7 +219,7 @@ def test_cli_exits_one_when_no_profile_has_a_role(monkeypatch, capsys, home):
 
 
 def test_cli_json_output(monkeypatch, capsys, home):
-    home.add("impl", auto_load=IMPLEMENT, default_reviewer="impl")
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["impl"])
     code, out = run_cli(monkeypatch, capsys, home, ["impl"], as_json=True)
     assert code == 1
     assert json.loads(out) == [{
@@ -187,7 +229,7 @@ def test_cli_json_output(monkeypatch, capsys, home):
         "findings": [{
             "level": "error",
             "code": "self-review",
-            "message": "default_reviewer is this profile. Name a different profile, or the implementer reviews its own card.",
+            "message": "review_chain lists this profile, `impl`. Name a different profile, or the implementer reviews its own card.",
         }],
     }]
 
