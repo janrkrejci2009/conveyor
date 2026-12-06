@@ -1,0 +1,34 @@
+"""conveyor: run software work through the Hermes Kanban with role skills."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from . import doctor
+from .reviewer import fill_reviewer
+
+SKILLS_DIR = Path(__file__).parent / "skills"
+
+
+def skill_files() -> dict[str, Path]:
+    return {
+        child.name: child / "SKILL.md"
+        for child in sorted(SKILLS_DIR.iterdir())
+        if (child / "SKILL.md").is_file()
+    }
+
+
+def register(ctx) -> None:
+    for name, path in skill_files().items():
+        ctx.register_skill(name, path)
+
+    def on_pre_tool_call(tool_name=None, args=None, **kwargs):
+        return fill_reviewer(tool_name, args, ctx.get_config("default_reviewer", default=""))
+
+    ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_cli_command(
+        name="conveyor",
+        help="Check the conveyor role profiles",
+        setup_fn=doctor.setup_parser,
+        handler_fn=doctor.handle,
+    )

@@ -1,0 +1,17 @@
+name: conveyor
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: "Run software work through the Hermes Kanban. A profile is a role (implement or review) and carries its role skills; the card carries the brief and the model. Ships three skills written for workers with no human in the session, a `hermes conveyor doctor` check for role profiles, and a default reviewer for same-card review. Disclosure: a pre_tool_call hook adds the configured reviewer to kanban_request_review calls that name none; doctor reads each profile's config.yaml and plugins directory; no network calls."
+author: conveyor contributors
+license: MIT
+requires_hermes: ">=0.23.0"
+tags: [kanban, sdlc, review, skills]
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+config_schema:
+  default_reviewer:
+    type: str
+    default: ""
+    description: "Profile that reviews a card when the worker's kanban_request_review call names no reviewer. Set it in each implementer profile."
