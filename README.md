@@ -21,7 +21,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    cd conveyor
    ```
 
-2. Create the three profiles. `--clone` copies the config, the `.env` file, and the skills of the default profile. It also shares the default profile's logins and subscriptions, so the new profiles are signed in when the default profile is, and not signed in when it is not.
+2. Create the three profiles. `--clone` copies the config, the `.env` file, the skills, the installed plugins, and the `SOUL.md` of the default profile. It also shares the default profile's logins and subscriptions, so the new profiles are signed in when the default profile is, and not signed in when it is not.
 
    ```bash
    hermes profile create implementer --clone
@@ -115,7 +115,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
       --workspace "worktree:/absolute/path/to/your/repo" --branch card/discount-guard
     ```
 
-    Hermes starts the worktree at the repository's current HEAD, not at the base the brief names, so check out the base branch first. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor returns the card to the implementer for a short relay run, which hands it to reviewer-opus. The card is done when reviewer-opus approves.
+    Hermes creates the worktree and the branch at the repository's current HEAD, not at the base the brief names, so check out the base branch first. To use a worktree you already created, pass `--workspace "dir:/absolute/path/to/worktree"` and leave out `--branch`. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor returns the card to the implementer for a short relay run, which hands it to reviewer-opus. That approving run shows the outcome `changes_requested` on the card, because it is a return; its reason starts with `conveyor: approved by`. The card is done when reviewer-opus approves.
 
 11. Optional: merge approved pull requests. This does nothing until you set `merge_enabled`, list your repository in `merge_repos`, and schedule `hermes conveyor merge run`. It needs `gh` logged in and `gitleaks` on the `PATH`. [docs/merge.md](docs/merge.md) gives the settings and the launchd, systemd, and Hermes cron schedules.
 
