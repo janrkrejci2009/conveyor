@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -19,6 +21,12 @@ def _load_plugin():
 
 
 plugin_module = _load_plugin()
+
+
+def terminal_result(runner, args):
+    """What the Hermes `terminal` tool returns for `args`, with `runner(argv, timeout)` as the shell."""
+    done = runner(shlex.split(args["command"]), args["timeout"])
+    return json.dumps({"output": done.stdout + done.stderr, "exit_code": done.returncode, "error": None})
 
 ALL_SKILLS = ("implement", "review", "worker-contract")
 

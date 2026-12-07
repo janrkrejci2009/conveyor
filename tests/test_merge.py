@@ -17,7 +17,7 @@ IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 SETTINGS = merge.MergeSettings(enabled=True, repos=("acme/shop",))
 MERGED = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "feature/x",
-                     "baseRefName": "main", "isCrossRepository": False})
+                     "headRefOid": SHA, "baseRefName": "main", "isCrossRepository": False})
 REVIEW_RUN = 9
 PATCH = "diff --git a/f b/f\n+hello\n"
 
@@ -120,7 +120,7 @@ def everything_on_disk(root):
 
 
 GH_MERGE = ["gh", "pr", "merge", URL, "--squash", "--match-head-commit", SHA]
-GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit,headRefName,baseRefName,isCrossRepository"]
+GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository"]
 GH_DIFF = ["gh", "pr", "diff", URL, "--patch"]
 GITLEAKS = ["gitleaks", "stdin", "--no-banner", "--redact", "--exit-code", "2"]
 GH_DELETE = ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/feature/x"]
@@ -218,23 +218,73 @@ def test_completion_without_the_full_ordered_chain_proof_is_rejected(world, proo
     assert runner.calls == [SHOW]
 
 
+def relay_run(profile="qa", reason=f"conveyor: approved by qa at {SHA}; the implementer hands the card to rev", run_id=8):
+    """A reviewer's return of the card after an approval that is not the last, as Hermes stores it."""
+    return {"id": run_id, "profile": profile, "outcome": "changes_requested", "summary": reason, "metadata": None}
+
+
 def test_a_two_reviewer_chain_proof_at_the_handed_off_head_merges(world):
     world.add("qa", auto_load=REVIEW)
     queue(world.root)
-    (outcome,), runner = run(world, card_json(required=("qa", "rev"), proof={
-        "chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["qa", "rev"]}))
+    card = json.loads(card_json(required=("qa", "rev"), proof={
+        "chain": ["qa", "rev"], "head_sha": SHA, "approvals": ["qa", "rev"]}, extra_runs=()))
+    card["runs"].insert(1, relay_run())
+    card["events"] += worker_events(8)
+    (outcome,), runner = run(world, json.dumps(card))
     assert (outcome.decision, outcome.action) == ("merge", "merged")
     assert GH_MERGE in runner.calls
 
 
-def chain_card(*runs, completer="sec", proof, completion=None):
-    """A done card: the given runs, then a completion by `completer` with `proof` and worker evidence."""
+def chain_card(*runs, completer="sec", proof, completion=None, workers=()):
+    """A done card: the given runs, then a completion by `completer` with `proof` and worker evidence.
+
+    `workers` lists the other run ids that a dispatched worker executed."""
     approval = {"review_outcome": "approved", "approved_head_sha": SHA, "conveyor_chain": proof, **(completion or {})}
-    return json.dumps({"task": {"id": "t_1", "status": "done"}, "events": worker_events(REVIEW_RUN), "runs": [
+    events = [event for run_id in (*workers, REVIEW_RUN) for event in worker_events(run_id)]
+    return json.dumps({"task": {"id": "t_1", "status": "done"}, "events": events, "runs": [
         *runs, {"id": REVIEW_RUN, "profile": completer, "outcome": "completed", "metadata": approval}]})
 
 
 IMPL_HANDOFF = {"id": 5, "profile": "impl", "outcome": "review_requested", "metadata": handoff(chain=("qa", "sec"))}
+QA_RELAY = f"conveyor: approved by qa at {SHA}; the implementer hands the card to sec"
+FULL_PROOF = {"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]}
+
+
+@pytest.mark.parametrize("runs, workers", [
+    ((), ()),
+    ((relay_run(reason=QA_RELAY),), ()),
+    ((relay_run(reason=f"conveyor: approved by qa at {OTHER_SHA}; the implementer hands the card to sec"),), (8,)),
+    ((relay_run(reason="Looks fine to me"),), (8,)),
+    ((relay_run(profile="lead", reason=QA_RELAY),), (8,)),
+    (({**relay_run(reason=QA_RELAY), "outcome": "completed"},), (8,)),
+], ids=["no-run", "no-worker-evidence", "other-head", "other-reason", "other-profile", "not-a-return"])
+def test_a_chain_proof_without_a_relay_run_of_each_earlier_reviewer_is_rejected(world, runs, workers):
+    world.add("qa", auto_load=REVIEW)
+    world.add("sec", auto_load=REVIEW)
+    world.add("lead", auto_load=REVIEW)
+    queue(world.root)
+    (outcome,), runner = run(world, chain_card(IMPL_HANDOFF, *runs, proof=FULL_PROOF, workers=workers))
+    assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
+    assert saved(world.root, "failed")["code"] == "chain-incomplete"
+    assert runner.calls == [SHOW]
+
+
+def test_a_chain_proof_with_the_relay_run_of_the_first_reviewer_merges(world):
+    world.add("qa", auto_load=REVIEW)
+    world.add("sec", auto_load=REVIEW)
+    queue(world.root)
+    card = chain_card(IMPL_HANDOFF, relay_run(reason=QA_RELAY), {**IMPL_HANDOFF, "id": 7}, proof=FULL_PROOF,
+                      workers=(8,))
+    (outcome,), runner = run(world, card)
+    assert (outcome.action, outcome.detail) == ("merged", URL)
+    assert merge_calls(runner) == [GH_MERGE]
+
+
+def test_the_required_chain_does_not_depend_on_the_implementers_current_role(world):
+    world.add("impl", auto_load=REVIEW)
+    queue(world.root)
+    (outcome,), runner = run(world, card_json())
+    assert (outcome.action, outcome.detail) == ("merged", URL)
 
 
 def test_a_qa_only_proof_on_a_card_that_requires_qa_and_sec_is_rejected(world):
@@ -247,11 +297,11 @@ def test_a_qa_only_proof_on_a_card_that_requires_qa_and_sec_is_rejected(world):
     assert runner.calls == [SHOW]
 
 
-def test_a_reviewer_handoff_that_names_a_shorter_chain_does_not_replace_the_required_one(world):
+def test_a_handoff_by_a_profile_inside_the_chain_it_pins_does_not_replace_the_required_one(world):
     world.add("qa", auto_load=REVIEW)
     world.add("sec", auto_load=REVIEW)
     queue(world.root)
-    takeover = {"id": 6, "profile": "qa", "outcome": "review_requested", "metadata": handoff(chain=("sec",))}
+    takeover = {"id": 6, "profile": "sec", "outcome": "review_requested", "metadata": handoff(chain=("sec",))}
     card = chain_card(IMPL_HANDOFF, takeover, proof={"chain": ["sec"], "head_sha": SHA, "approvals": ["sec"]})
     (outcome,), _ = run(world, card)
     assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
@@ -261,7 +311,8 @@ def test_the_handoff_pr_and_head_are_merged_even_when_the_completion_carries_oth
     world.add("qa", auto_load=REVIEW)
     world.add("sec", auto_load=REVIEW)
     queue(world.root)
-    card = chain_card(IMPL_HANDOFF, proof={"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]},
+    card = chain_card(IMPL_HANDOFF, relay_run(reason=QA_RELAY), workers=(8,),
+                      proof={"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]},
                       completion={"pr": "https://github.com/acme/shop/pull/8", "head_sha": OTHER_SHA})
     (outcome,), runner = run(world, card)
     assert (outcome.action, outcome.detail) == ("merged", URL)
@@ -274,7 +325,7 @@ def test_a_review_request_without_conveyor_required_is_not_a_handoff(world):
     card["runs"][0]["metadata"] = {"pr": URL, "head_sha": SHA}
     (outcome,), _ = run(world, json.dumps(card))
     assert (outcome.action, outcome.detail) == (
-        "rejected", "no review request by an implement profile carries conveyor_required")
+        "rejected", "no review request by a profile outside its own chain carries conveyor_required")
     assert saved(world.root, "failed")["code"] == "no-handoff"
 
 
@@ -399,6 +450,26 @@ def test_head_changed_at_github_is_a_reject_at_once_not_a_retry(world):
     assert files(world.root, "pending") == [] and saved(world.root, "failed")["code"] == "head-changed"
     assert saved(world.root, "failed")["attempts"] == 0
     assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE]
+
+
+def test_a_pull_request_merged_at_another_head_is_a_head_changed_failure_with_no_cleanup(world):
+    queue(world.root)
+    view = json.dumps({**json.loads(MERGED), "headRefOid": OTHER_SHA})
+    (outcome,), runner = run(world, card_json(), view=(0, view))
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
+    assert (outcome.decision, outcome.action, outcome.detail) == (
+        "reject", "rejected", "the pull request head changed after approval")
+    assert files(world.root, "done") == [] and files(world.root, "pending") == []
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == ("head-changed", "the pull request head changed after approval")
+
+
+def test_a_pull_request_already_merged_at_the_approved_head_is_a_success(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), gh=(0, "! Pull request acme/shop#7 was already merged"))
+    assert (outcome.action, outcome.detail) == ("merged", URL)
+    assert saved(world.root, "done")["merged_head_sha"] == SHA
+    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
 
 
 def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
@@ -862,7 +933,7 @@ def test_a_failed_branch_delete_keeps_the_entry_done_with_branch_deleted_false(w
 ])
 def test_the_branch_is_not_deleted_for_a_fork_an_unknown_origin_or_the_base_branch(world, view):
     queue(world.root)
-    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, **view})
+    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefOid": SHA, **view})
     (outcome,), runner = run(world, card_json(), view=(0, body))
     assert outcome.action == "merged"
     assert [call for call in runner.calls if call[:2] == ["gh", "api"]] == []
@@ -871,7 +942,7 @@ def test_the_branch_is_not_deleted_for_a_fork_an_unknown_origin_or_the_base_bran
 
 def test_a_branch_name_is_percent_encoded_in_the_delete_path(world):
     queue(world.root)
-    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "fix/a#1 b",
+    body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "fix/a#1 b", "headRefOid": SHA,
                        "baseRefName": "main", "isCrossRepository": False})
     _, runner = run(world, card_json(), view=(0, body))
     assert ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/fix/a%231%20b"] in runner.calls
@@ -889,7 +960,7 @@ def test_a_failed_comment_keeps_the_entry_done_with_commented_false(world):
 
 def test_no_comment_when_the_view_has_no_merge_commit(world):
     queue(world.root)
-    body = json.dumps({"state": "MERGED", "mergeCommit": None, "headRefName": "feature/x",
+    body = json.dumps({"state": "MERGED", "mergeCommit": None, "headRefName": "feature/x", "headRefOid": SHA,
                        "baseRefName": "main", "isCrossRepository": False})
     (outcome,), runner = run(world, card_json(), view=(0, body))
     assert outcome.action == "merged"

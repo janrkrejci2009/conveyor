@@ -62,7 +62,16 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert sorted(ctx.cli) == ["conveyor"]
 
 
-def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin):
+IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
+
+
+@pytest.fixture
+def implementer(home, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(home.root))
+    home.add("impl", auto_load=IMPLEMENT)
+
+
+def test_registered_hook_reads_setting_profile_and_session_at_call_time(plugin, implementer):
     ctx = FakeContext()
     plugin.register(ctx)
     hook = ctx.hooks["pre_tool_call"]
@@ -119,7 +128,7 @@ def test_chain_starting_with_own_profile_blocks_a_call_with_no_reviewer():
     assert result == SAME
 
 
-def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch):
+def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch, implementer):
     ctx = FakeContext(settings={"review_chain": ["rev"]})
     plugin.register(ctx)
     hook = ctx.hooks["pre_tool_call"]
@@ -345,3 +354,14 @@ def test_fresh_install_script_runs_the_readme_quick_start_commands():
     missing = {command for command in quick_start_commands() - not_run if not any(line.startswith(command) for line in script)}
     assert missing == set()
     assert "hermes config set kanban.dispatch_profiles '[\"implementer\", \"reviewer-gpt\", \"reviewer-opus\"]'" in script
+
+
+def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_session_source():
+    entry = YAML(typ="safe").load((ROOT / "docs" / "catalog-entry.yaml").read_text(encoding="utf-8"))
+    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=0.23.5"
+    assert "You need Hermes Agent 0.23.5 or newer" in (ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
+    text = (ROOT / "skills" / "implement" / "SKILL.md").read_text(encoding="utf-8")
+    assert "with the same `metadata.head_sha` and `metadata.pr` as your last handoff" in text

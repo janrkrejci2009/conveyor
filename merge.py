@@ -31,10 +31,12 @@ STATES = (PENDING, DONE, FAILED)
 LOCK_NAME = ".lock"
 HEAD_CHANGED = "head branch was modified"
 LEAK_EXIT_CODE = 2
-VIEW_FIELDS = "state,mergeCommit,headRefName,baseRefName,isCrossRepository"
+VIEW_FIELDS = "state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository"
 CHAIN_PROOF = "conveyor_chain"
 REQUIRED = "conveyor_required"
 REVIEW_REQUESTED = "review_requested"
+CHANGES_REQUESTED = "changes_requested"
+RELAY_PREFIX = "conveyor: approved by"
 
 # Entry files store only these fixed texts, never the command's stderr.
 REASONS = {
@@ -50,6 +52,11 @@ REASONS = {
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
+
+
+def relay_reason(reviewer: str, sha: str, following: str) -> str:
+    """The reason of the return that records `reviewer`'s approval of `sha`, which is not the last one."""
+    return f"{RELAY_PREFIX} {reviewer} at {sha}; the implementer hands the card to {following}"
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
@@ -73,6 +80,7 @@ class Run:
     outcome: str
     metadata: Mapping[str, Any]
     id: Any = None
+    summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,6 +172,7 @@ class View:
     head: str = ""
     base: str = ""
     same_repo: bool = False
+    head_sha: str = ""
 
 
 Clock = Callable[[], datetime]
@@ -267,7 +276,7 @@ def parse_card(text: str) -> Card:
             continue
         metadata = item.get("metadata")
         runs.append(Run(_text(item.get("profile")), _text(item.get("outcome")),
-                        metadata if isinstance(metadata, dict) else {}, _int(item.get("id"))))
+                        metadata if isinstance(metadata, dict) else {}, _int(item.get("id")), _text(item.get("summary"))))
     events = tuple(Event(_text(item.get("kind")), _int(item.get("run_id")))
                    for item in data.get("events") or [] if isinstance(item, dict))
     task = data.get("task") if isinstance(data.get("task"), dict) else {}
@@ -304,23 +313,35 @@ def profile_roles(root: Path, profile: str) -> list[doctor.Role]:
     return doctor.roles_of(doctor.read_profile(root, profile))
 
 
-def required_handoff(runs: Sequence[Run], roles: Callable[[str], Sequence[doctor.Role]]) -> Optional[Required]:
-    """The newest `review_requested` run of an implement profile whose metadata has `conveyor_required`.
+def required_handoff(runs: Sequence[Run]) -> Optional[Required]:
+    """The newest `review_requested` run whose metadata has `conveyor_required` and whose profile is not in that chain.
 
-    conveyor writes that key into the implementer's handoff before Hermes stores it, and a
-    reviewer can neither request review nor rewrite an earlier run, so this is the chain
-    the card must pass.
+    conveyor writes that key into the implementer's handoff before Hermes stores it, and no
+    run can rewrite an earlier one, so this is the chain the card must pass. The rule reads
+    only the card, so it holds after a profile's role changes.
     """
     for index in range(len(runs) - 1, -1, -1):
         run = runs[index]
         if run.outcome != REVIEW_REQUESTED or REQUIRED not in run.metadata:
             continue
-        if doctor.Role.IMPLEMENT not in roles(run.profile):
-            continue
         value = run.metadata[REQUIRED]
         data = value if isinstance(value, dict) else {}
-        return Required(index, _names(data.get("chain")), _text(data.get("head_sha")), _text(run.metadata.get("pr")))
+        chain = _names(data.get("chain"))
+        if any(name.lower() == run.profile.lower() for name in chain):
+            continue
+        return Required(index, chain, _text(data.get("head_sha")), _text(run.metadata.get("pr")))
     return None
+
+
+def _relayed(card: Card, required: Required, before: int) -> bool:
+    """Each reviewer but the last has a dispatched run before `before` that returned the card with its relay reason."""
+    for position, reviewer in enumerate(required.chain[:-1]):
+        expected = relay_reason(reviewer, required.head_sha, required.chain[position + 1]).lower()
+        if not any(run.outcome == CHANGES_REQUESTED and run.profile.lower() == reviewer.lower()
+                   and run.summary.lower() == expected and _has_worker_evidence(card, run.id)
+                   for run in card.runs[:before]):
+            return False
+    return True
 
 
 def _chain_complete(proof: Any, required: Required, profile: str) -> bool:
@@ -368,9 +389,9 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
         return reject("approved-sha-missing", "approved_head_sha is missing")
     if not _SHA.match(approved):
         return reject("approved-sha-malformed", "approved_head_sha is not a 40-character hex string")
-    required = required_handoff(card.runs, roles)
+    required = required_handoff(card.runs)
     if required is None:
-        return reject("no-handoff", "no review request by an implement profile carries conveyor_required")
+        return reject("no-handoff", "no review request by a profile outside its own chain carries conveyor_required")
     if required.index > approval_index:
         return reject("handoff-after-approval", "the implementer's handoff came after the approval")
     if not required.valid:
@@ -380,7 +401,8 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
         return reject("head-sha-malformed", "head_sha is not a 40-character hex string")
     if head.lower() != approved.lower():
         return reject("sha-mismatch", f"approved_head_sha {approved} differs from the handed-off head_sha {head}")
-    if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile):
+    if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile) \
+            or not _relayed(card, required, approval_index):
         return reject("chain-incomplete", CHAIN_INCOMPLETE)
     found = _PR_URL.match(url)
     if not found:
@@ -538,7 +560,8 @@ def _view(runner: Runner, url: str) -> View:
     commit = data.get("mergeCommit")
     oid = _text(commit.get("oid")) if isinstance(commit, dict) else ""
     return View("merged", oid if _SHA.match(oid) else "", head=_text(data.get("headRefName")),
-                base=_text(data.get("baseRefName")), same_repo=data.get("isCrossRepository") is False)
+                base=_text(data.get("baseRefName")), same_repo=data.get("isCrossRepository") is False,
+                head_sha=_text(data.get("headRefOid")))
 
 
 def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
@@ -645,6 +668,9 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         # The PR may sit on auto-merge or in a merge queue: take it off so a later push cannot merge it.
         runner(["gh", "pr", "merge", decision.url, "--disable-auto"])
         return fail_now("not-merged", REASONS["not-merged"], "merge")
+    # gh reports success for a pull request that is already merged, at whatever head it merged.
+    if view.head_sha.lower() != decision.sha.lower():
+        return fail_now("head-changed", REASONS["head-changed"], "reject")
     done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
     if view.commit:
         done["merge_commit"] = view.commit

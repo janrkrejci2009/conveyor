@@ -16,17 +16,19 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
+import shlex
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .doctor import hermes_root
+from .merge import CommandResult
 from .reviewer import REVIEW_TOOL, WORKER_SESSION
 
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
+TERMINAL_TOOL = "terminal"
 # Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call.
 # One `show` plus one `set-model` at this limit stay under that.
 TIMEOUT_SECONDS = 12
@@ -216,14 +218,49 @@ def write_state(path: Path, state: State) -> None:
     os.replace(partial, path)
 
 
-def run_subprocess(argv: list[str], timeout: int) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        return subprocess.CompletedProcess(argv, 124, "", str(error))
-
-
 Runner = Callable[[list[str], int], Any]
+Dispatch = Callable[[str, dict], Any]
+
+
+def parse_terminal(result: Any, read: Callable[[str], str]) -> CommandResult:
+    """The terminal tool's JSON result as a command result. Exit code 124 when it carries no exit code.
+
+    A result whose output overflowed the tool's window carries `full_output_path`, the whole
+    output, which `read` returns.
+    """
+    try:
+        data = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return CommandResult(124, "", "the terminal tool returned no JSON")
+    if not isinstance(data, dict):
+        return CommandResult(124, "", "the terminal tool returned no JSON object")
+    code, error = data.get("exit_code"), _text(data.get("error"))
+    if not isinstance(code, int) or isinstance(code, bool):
+        return CommandResult(124, "", error or "the terminal tool returned no exit code")
+    output = data.get("output") if isinstance(data.get("output"), str) else ""
+    spill = _text(data.get("full_output_path"))
+    if spill:
+        try:
+            output = read(spill)
+        except OSError:
+            return CommandResult(124, "", "the terminal tool's full output could not be read")
+    return CommandResult(code, output, error)
+
+
+def _read_text(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8")
+
+
+def terminal_runner(dispatch: Dispatch, read: Callable[[str], str] = _read_text) -> Runner:
+    """Run a command through `ctx.dispatch_tool("terminal", ...)`, the supported way for a hook to run `hermes`."""
+    def run(argv: list[str], timeout: int) -> CommandResult:
+        command = " ".join(shlex.quote(part) for part in argv)
+        try:
+            result = dispatch(TERMINAL_TOOL, {"command": command, "timeout": timeout})
+        except Exception as error:
+            return CommandResult(124, "", type(error).__name__)
+        return parse_terminal(result, read)
+    return run
 Commenter = Callable[[str, str], None]
 
 

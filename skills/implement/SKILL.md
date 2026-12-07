@@ -16,7 +16,7 @@ The numbered steps below are the default method. When a method skill is loaded (
 2. Run `git rev-parse --abbrev-ref HEAD`. If the branch is not the card's branch, block the card.
 3. Read the repository's `AGENTS.md`.
 4. If the card was blocked before and is running again, someone answered the block. Read the comments after the block, then retry the step that blocked, once, before you block again.
-5. If the latest return reason starts with `conveyor:`, conveyor needs a new handoff and no code change: after an approval the reason starts with `conveyor: approved by`, and any other `conveyor:` reason ends with "the implementer hands the card over again". Change nothing: no edit, no commit, no push. Call `kanban_request_review` with no `reviewer` and with the same `metadata.head_sha` as your last handoff, and end the run. conveyor picks the next reviewer.
+5. If the latest return reason starts with `conveyor:`, conveyor needs a new handoff and no code change: after an approval the reason starts with `conveyor: approved by`, and any other `conveyor:` reason ends with "the implementer hands the card over again". Change nothing: no edit, no commit, no push. Call `kanban_request_review` with no `reviewer` and with the same `metadata.head_sha` and `metadata.pr` as your last handoff, and end the run. conveyor refuses a different `pr` for the same commit. conveyor picks the next reviewer.
 6. If the card came back with requested changes, read the reviewer's findings. Fix each blocking finding on the same branch. If you disagree with a finding, say why in your handoff summary, with evidence.
 
 This step is done when you can state `GOAL`, each `ACCEPTANCE` line, and each `VERIFY` command.

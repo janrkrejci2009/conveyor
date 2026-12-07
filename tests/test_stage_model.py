@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+from conftest import terminal_result
 from conveyor import stage_model
 from conveyor.stage_model import Action, Decision, Override, Settings, State
 
@@ -24,9 +25,9 @@ def shown(model=None, provider=None, run_ended=None):
 
 
 class FakeContext:
-    def __init__(self, settings=None, source="kanban", profile_name="impl"):
+    def __init__(self, runner, settings=None, source="kanban", profile_name="impl"):
         self.settings = {"review_model": "gpt-x", "review_provider": "openai-codex"} if settings is None else settings
-        self.source, self.profile_name = source, profile_name
+        self.source, self.profile_name, self.runner = source, profile_name, runner
         self.hooks, self.cli, self.dispatched = {}, {}, []
         self.comment_fails = False
 
@@ -46,6 +47,8 @@ class FakeContext:
         return self.source
 
     def dispatch_tool(self, name, args):
+        if name == "terminal":
+            return terminal_result(self.runner, args)
         if self.comment_fails:
             raise RuntimeError("no comment")
         self.dispatched.append((name, args))
@@ -68,10 +71,8 @@ class FakeRunner:
 
 
 @pytest.fixture
-def runner(monkeypatch):
-    fake = FakeRunner()
-    monkeypatch.setattr(stage_model, "run_subprocess", fake)
-    return fake
+def runner():
+    return FakeRunner()
 
 
 @pytest.fixture
@@ -82,8 +83,10 @@ def worker(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def ctx(plugin, runner, worker):
-    context = FakeContext()
+def ctx(plugin, runner, worker, home, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(home.root))
+    home.add("impl", auto_load=["conveyor:worker-contract", "conveyor:implement"])
+    context = FakeContext(runner)
     plugin.register(context)
     return context
 
@@ -301,10 +304,10 @@ def test_failing_set_model_and_failing_comment_stay_silent(ctx, runner):
     assert pre(ctx) is None
 
 
-def test_a_runner_that_raises_does_not_escape(ctx, monkeypatch):
+def test_a_terminal_tool_that_raises_does_not_escape(ctx):
     def broken(argv, timeout):
         raise RuntimeError("x")
-    monkeypatch.setattr(stage_model, "run_subprocess", broken)
+    ctx.runner = broken
     assert pre(ctx) is None
     assert post(ctx, FAILED) is None
 
@@ -430,5 +433,56 @@ def test_state_dir_sits_under_the_hermes_home(tmp_path):
     assert stage_model.state_dir(tmp_path) == tmp_path / "plugin-data" / "conveyor" / "cards"
 
 
-def test_default_runner_turns_a_missing_binary_into_a_failure():
-    assert stage_model.run_subprocess(["conveyor-no-such-binary"], 5).returncode == 124
+class Terminal:
+    """`ctx.dispatch_tool` for the terminal tool: records each call and returns `result`."""
+
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def __call__(self, name, args):
+        self.calls.append((name, args))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def test_the_terminal_runner_quotes_each_argument_and_passes_the_timeout():
+    terminal = Terminal(json.dumps({"output": "done", "exit_code": 0, "error": None}))
+    done = stage_model.terminal_runner(terminal)(["hermes", "kanban", "--board", "my board", "set-model", "t_1", "it's"], 12)
+    assert terminal.calls == [("terminal", {
+        "command": "hermes kanban --board 'my board' set-model t_1 'it'\"'\"'s'", "timeout": 12})]
+    assert (done.returncode, done.stdout) == (0, "done")
+
+
+def test_the_terminal_runner_reads_the_exit_code_of_the_result():
+    done = stage_model.terminal_runner(Terminal(json.dumps({"output": "boom", "exit_code": 3, "error": None})))(
+        ["hermes"], 12)
+    assert (done.returncode, done.stdout) == (3, "boom")
+
+
+@pytest.mark.parametrize("result", [
+    "not json",
+    json.dumps(["a list"]),
+    json.dumps({"output": "", "exit_code": None, "error": "Command timed out after 12 seconds"}),
+    json.dumps({"output": "", "exit_code": True, "error": None}),
+    json.dumps({"error": "terminal tool is disabled"}),
+    RuntimeError("no terminal tool"),
+])
+def test_a_terminal_result_without_an_exit_code_is_a_failure(result):
+    done = stage_model.terminal_runner(Terminal(result))(["hermes"], 12)
+    assert done.returncode == 124
+    assert done.stdout == ""
+
+
+def test_a_truncated_terminal_result_is_read_whole_from_the_spill_file(tmp_path):
+    spill = tmp_path / "spill.txt"
+    spill.write_text('{"task": {"id": "t_1"}, "runs": []}', encoding="utf-8")
+    result = json.dumps({"output": '{"task": ... [OUTPUT TRUNCATED] ...', "exit_code": 0, "error": None,
+                         "full_output_path": str(spill)})
+    done = stage_model.terminal_runner(Terminal(result))(["hermes"], 12)
+    assert (done.returncode, done.stdout) == (0, '{"task": {"id": "t_1"}, "runs": []}')
+
+
+def test_a_truncated_terminal_result_whose_spill_file_is_gone_is_a_failure(tmp_path):
+    result = json.dumps({"output": "{", "exit_code": 0, "error": None, "full_output_path": str(tmp_path / "gone")})
+    assert stage_model.terminal_runner(Terminal(result))(["hermes"], 12).returncode == 124

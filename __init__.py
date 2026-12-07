@@ -51,6 +51,7 @@ def register(ctx: PluginContext) -> None:
         ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
 
     changed: set[tuple[str, str]] = set()
+    runner = stage_model.terminal_runner(ctx.dispatch_tool)
 
     def stage(call, tool_name, args, *extra) -> stage_model.Decision:
         try:
@@ -62,7 +63,7 @@ def register(ctx: PluginContext) -> None:
                 session_source=ctx.session_source(),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=stage_model.state_dir(),
-                runner=stage_model.run_subprocess,
+                runner=runner,
                 comment=comment,
             )
         except Exception:
@@ -73,7 +74,10 @@ def register(ctx: PluginContext) -> None:
             changed.add((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
 
     def roles(profile: str) -> list:
-        return merge.profile_roles(doctor.hermes_root(), profile)
+        facts = doctor.read_profile(doctor.hermes_root(), profile)
+        if not facts.config_found:
+            raise FileNotFoundError("the profile has no config.yaml")
+        return doctor.roles_of(facts)
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
         if tool_name == stage_model.CHANGES_TOOL:
@@ -88,18 +92,12 @@ def register(ctx: PluginContext) -> None:
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=chain.chains_dir(),
-                runner=stage_model.run_subprocess,
+                runner=runner,
                 dispatch=ctx.dispatch_tool,
-                roles=roles,
             )
         if tool_name != REVIEW_TOOL:
             return None
-        try:
-            refusal = chain.reviewer_handoff(profile=ctx.profile_name, session_source=ctx.session_source(),
-                                             roles=roles)
-        except Exception as error:
-            log.warning("conveyor: reading the worker's role failed: %s", type(error).__name__)
-            refusal = None
+        refusal = chain.reviewer_handoff(args, roles=roles, **chain_scope())
         if refusal:
             return refusal
         review_chain = chain.read_setting(ctx.get_config)
