@@ -7,7 +7,7 @@ There are two modes, and the `review_model` setting picks one.
 - **`review_model` set: one review model.** Every review in the chain runs on that model.
 - **`review_model` empty (the default): each reviewer uses its own model.** A card that the implementer pinned to a model keeps that pin for the implementer only. When the card enters review, conveyor clears the pin, so each reviewer profile runs on the model in its own `config.yaml` (`model.default`, with `model.provider`). When the card is returned, conveyor puts the pin back. A card with no pin is left alone, because it already uses each profile's own model.
 
-**Status: not yet run on a live card.** The behaviour below follows from the Hermes source and from unit tests with a fake command runner. Run one card through it before you rely on it.
+**Status: run on live cards.** Cards with an empty `review_model` and a two-reviewer chain ran each review on its reviewer profile's own model, different from the implementer's. A card with `review_model` set has run only under unit tests with a fake command runner.
 
 ## Settings
 
