@@ -4,7 +4,7 @@ conveyor is for people who run Hermes agents on their repositories and want each
 
 ## Quick start
 
-Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8, 10 and 11, and the three sign-in checks of step 3, need a network, a sign-in, or a live card, and have not been run end to end.
+Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8, 10 and 11, and the three sign-in checks of step 3, need a network, a sign-in, or a live card, so the script skips them. They ran on a signed-in install instead: cards created on the default board went through two reviewers on different models and were merged by the queue, and a commit pushed after approval made the queue refuse the merge.
 
 You need Hermes Agent 0.23.5 or newer (`hermes --version` prints it), the first release whose plugin context has the `session_source()` method that conveyor's hooks call, a git repository with its base branch checked out, and a default profile signed in to Anthropic (Claude Max with extra usage credits) and to OpenAI Codex (a ChatGPT subscription). `hermes model` signs you in. Commands that take `-p <profile>` act on that profile. The others act on the default profile.
 
