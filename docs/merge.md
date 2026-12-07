@@ -57,7 +57,7 @@ hermes kanban --board <board> show <task_id> --json
 gh pr diff https://github.com/acme/shop/pull/7 --patch
 gitleaks stdin --no-banner --redact --exit-code 2
 gh pr merge https://github.com/acme/shop/pull/7 --squash --match-head-commit <approved_head_sha>
-gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit,headRefName,baseRefName,isCrossRepository
+gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository
 gh api -X DELETE repos/acme/shop/git/refs/heads/<head branch>
 hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head branch> -> <base branch>) <pr url>"
 ```
@@ -65,6 +65,8 @@ hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head br
 The `gh pr diff` and `gitleaks` lines run only when `merge_secret_scan` is `true`. The `gh api` line runs only when `merge_delete_branch` is `true`.
 
 `--match-head-commit` makes GitHub refuse the merge if the branch moved after the review. The entry moves to `done/` only when `gh pr view` reports `state` `MERGED`. If the state is anything else, GitHub may have put the pull request on auto-merge or in a merge queue. The runner then runs `gh pr merge <url> --disable-auto`, ignores its result, and moves the entry to `failed/` with the reason `not merged directly`. If `gh pr view` itself fails, the entry moves to `failed/` with `view-failed` and the merge is not retried, because it may already have happened. Check the pull request by hand.
+
+`gh pr merge` also exits 0 for a pull request that is already merged, without running the guarded merge. So the runner compares the `headRefOid` that `gh pr view` reports with the approved commit. When they differ, the pull request merged at another commit, for example after a push and a merge outside conveyor: the entry moves to `failed/` with `head-changed`, and the runner deletes no branch and posts no comment. A pull request already merged at the approved commit is a success.
 
 ## Secret scan
 
@@ -91,8 +93,8 @@ The runner merges only when every check passes. Each failed check rejects the en
 - Same run: when the hook gave a `run_id`, it equals the id of the last run with outcome `completed`.
 - A real review run: the last completed run has both a `claimed` and a `worker_bound` event under its run id. A dispatched worker leaves both. A completion made with `hermes kanban complete` on a card nobody claimed gets a synthesized run with neither, so it is rejected.
 - Reviewer: the profile of that run has review as its one role, `review_outcome` is `approved`, and `approved_head_sha` is 40 hex characters.
-- One handoff: the newest run with outcome `review_requested`, whose profile has the `implement` role and whose metadata has `conveyor_required`. A run of any other profile, including a reviewer's, never counts. The pull request URL comes from that run's `pr`, and the head from its `conveyor_required.head_sha`, never from the completion or a later run. `approved_head_sha` equals that head, and the handoff must come before the approval.
-- The full chain: `conveyor_required.chain` of that handoff is not empty, and the last completed run's `metadata.conveyor_chain` has `chain` and `approvals` both equal to it, in the same order, a `head_sha` equal to the handoff's head, and the profile that completed the card as the last entry of the required chain. Anything else, including no `conveyor_chain` at all or a malformed `conveyor_required`, is `chain-incomplete`. The reviewer role check above stays, because `conveyor_chain` is completion metadata that a model can also write: conveyor adds it, but a profile without conveyor could write one by hand.
+- One handoff: the newest run with outcome `review_requested` whose metadata has `conveyor_required` and whose profile is not in the chain that key names. The rule reads only the card, so it does not depend on a profile's current role. The pull request URL comes from that run's `pr`, and the head from its `conveyor_required.head_sha`, never from the completion or a later run. `approved_head_sha` equals that head, and the handoff must come before the approval.
+- The full chain: `conveyor_required.chain` of that handoff is not empty, and the last completed run's `metadata.conveyor_chain` has `chain` and `approvals` both equal to it, in the same order, a `head_sha` equal to the handoff's head, and the profile that completed the card as the last entry of the required chain. Each reviewer before the last also has a run on the card, with `claimed` and `worker_bound` events and outcome `changes_requested`, whose summary is that reviewer's return reason `conveyor: approved by <reviewer> at <head>; the implementer hands the card to <next reviewer>`. Anything else, including no `conveyor_chain` at all, a missing return run, or a malformed `conveyor_required`, is `chain-incomplete`. The reviewer role check above stays, because `conveyor_chain` is completion metadata that a model can also write: conveyor adds it, but a profile without conveyor could write one by hand.
 - The URL is `https://github.com/<owner>/<repo>/pull/<number>` and the repository is in `merge_repos`.
 
 ## What each outcome means
@@ -118,14 +120,14 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `gh-failed` | `gh pr merge` exited nonzero. Retried. |
 | `gh-timeout` | `gh pr merge` timed out (exit code 124). Retried. |
 | `show-failed` | `hermes kanban show` failed or printed no card. Retried. |
-| `head-changed` | GitHub said the head branch was modified. Rejected. |
+| `head-changed` | GitHub said the head branch was modified, or `gh pr view` reports a merged head other than the approved commit. Rejected, with no branch deletion and no comment. |
 | `secret-found` | `gitleaks` found a secret in the pull request patch. Rejected, never retried, no merge. |
 | `scan-failed` | `gh pr diff` failed, or `gitleaks` is missing or failed without reporting a leak. Retried. |
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
 | `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
 | `unreadable-entry` | The queue file is not valid. Rejected. |
 | `chain-incomplete` | The last completed run's `metadata.conveyor_chain` does not show every reviewer of the chain that the implementer's handoff requires approving the handed-off commit, in order, the last one being the completing profile. Rejected. |
-| `no-handoff` | No review request by an implement profile carries `conveyor_required`. A card with no `review_chain` and no named reviewer, or one handed over before conveyor wrote that key, has none. Rejected. |
+| `no-handoff` | No review request carries `conveyor_required` from a profile outside the chain it names. A card with no `review_chain` and no named reviewer, or one handed over before conveyor wrote that key, has none. Rejected. |
 | `card-mismatch`, `not-done`, `no-completed-run`, `run-mismatch`, `no-worker-evidence`, `not-reviewer`, `not-approved`, `approved-sha-missing`, `approved-sha-malformed`, `handoff-after-approval`, `head-sha-malformed`, `sha-mismatch`, `bad-pr-url`, `repo-not-allowed` | One failed check from the list above. Rejected. |
 
 ## Limits

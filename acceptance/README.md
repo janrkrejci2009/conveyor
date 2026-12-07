@@ -38,4 +38,4 @@ Each prints one line per fact (`ok` or `FAIL`) and stops at the first fact that 
 
 ## Tests
 
-`tests/test_acceptance.py` tests the decisions of `check_live.py` on cards shaped like real `hermes kanban show --json` output. No live card has gone through two reviewers yet, so the two-reviewer fixture follows `docs/review-chain.md` and has not been compared with a live card.
+`tests/test_acceptance.py` tests the decisions of `check_live.py` on cards shaped like real `hermes kanban show --json` output. The two-reviewer fixture follows `docs/review-chain.md`. A live card went through two reviewers on three different models, with a return by the second reviewer, a relay at the same commit, and a merge at the approved commit, and `chain` and `merge` pass on it.

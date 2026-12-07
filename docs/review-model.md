@@ -29,7 +29,7 @@ The implementer's profile is the only one that reads these settings. The conveyo
 
 ## Why the change happens before the tool call
 
-Hermes reads a card's model override once, when it admits a run. After `kanban_request_review` commits, the dispatcher may claim the card within seconds, and one `hermes kanban show` takes several seconds. A change made after the commit can lose that race. So conveyor changes the override in the `pre_tool_call` hook, before the tool commits, and uses `post_tool_call` only to undo the change when the tool failed. Hermes allows a `pre_tool_call` callback 30 seconds by default and blocks the tool call when it runs out, so each subprocess has a 12 second timeout, and one `show` plus one `set-model` stay under it.
+Hermes reads a card's model override once, when it admits a run. After `kanban_request_review` commits, the dispatcher may claim the card within seconds, and one `hermes kanban show` takes several seconds. A change made after the commit can lose that race. So conveyor changes the override in the `pre_tool_call` hook, before the tool commits, and uses `post_tool_call` only to undo the change when the tool failed. Hermes allows a `pre_tool_call` callback 30 seconds by default and blocks the tool call when it runs out, so each `hermes kanban` command, which the hook runs through the `terminal` tool, has a 12 second timeout, and one `show` plus one `set-model` stay under it.
 
 Keep `plugins.hook_callback_timeout` at 30 seconds or more. When the callback runs past a shorter timeout, Hermes blocks the handoff while conveyor's `set-model` call is still running. That call can finish late and leave the card on the review model with no review transition. A shorter budget also leaves no time to post the failure comment described below.
 
@@ -52,7 +52,7 @@ The hook acts only for the worker's own card (a call with no `task_id`, or a `ta
 
 ## When a model change fails
 
-A failed `set-model`, or a card whose override the hook cannot read, never stops the tool call. The hook posts one `kanban_comment` on the card that says which change failed, because the review may then run on the implementer's model. A failed `show`, or a `show` that says the run is no longer the card's active run, changes nothing and posts nothing: the hook cannot tell that the run is live, so it has no right to touch the card. Each subprocess has a 12 second timeout. If the comment cannot be posted either, the hook stays silent.
+A failed `set-model`, or a card whose override the hook cannot read, never stops the tool call. The hook posts one `kanban_comment` on the card that says which change failed, because the review may then run on the implementer's model. A failed `show`, or a `show` that says the run is no longer the card's active run, changes nothing and posts nothing: the hook cannot tell that the run is live, so it has no right to touch the card. Each command has a 12 second timeout. If the comment cannot be posted either, the hook stays silent.
 
 ## Requirements and limits
 
