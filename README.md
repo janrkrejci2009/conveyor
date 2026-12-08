@@ -14,10 +14,10 @@ The first `hermes` command in a new Hermes home prepares Hermes's own dependenci
 
 The example uses one big subscription and one small one. Claude, the big one, runs the implementer and the second reviewer. ChatGPT, the small one, runs the first reviewer, so a model from a different family checks the work first. The second reviewer is Opus rather than a security-focused Sonnet, because conveyor ships no security skill and the last check should use the strongest Claude model you have.
 
-1. Get conveyor and go to the checkout. The repository is not published yet. Once it is, its address will be `https://github.com/<owner>/conveyor`, and this clones it. If you already have a local checkout, skip the clone and `cd` into it.
+1. Get conveyor and go to the checkout. If you already have a local checkout, skip the clone and `cd` into it.
 
    ```bash
-   git clone https://github.com/<owner>/conveyor
+   git clone https://github.com/janrkrejci2009/conveyor
    cd conveyor
    ```
 
@@ -45,7 +45,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
 
    Each command prints a short reply that contains `ok`. When one fails or reports a login error, run `hermes -p <profile> model` and sign in to that profile's provider. It asks questions, so run it in a terminal where you can type. Then run the check again. `hermes auth --help` lists the other credential commands, and `hermes -p <profile> auth status <provider>` shows one provider's state.
 
-4. Install conveyor into the three profiles and enable it. `hermes plugins install` accepts a Git URL, and a `file://` URL works too, so this installs a copy of the last commit of your local checkout. Uncommitted edits are not in the copy. After a new commit, run the loop again with `--force` added to the install command. When the repository is published, install from its address instead: `hermes -p <profile> plugins install https://github.com/<owner>/conveyor --enable`.
+4. Install conveyor into the three profiles and enable it. `hermes plugins install` accepts a Git URL, and a `file://` URL works too, so this installs a copy of the last commit of your local checkout. Uncommitted edits are not in the copy. After a new commit, run the loop again with `--force` added to the install command. To install the published version instead, use its address: `hermes -p <profile> plugins install https://github.com/janrkrejci2009/conveyor --enable`.
 
    ```bash
    for profile in implementer reviewer-gpt reviewer-opus; do
