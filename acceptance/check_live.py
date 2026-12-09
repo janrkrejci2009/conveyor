@@ -193,12 +193,12 @@ def check_chain(card: Card, models: Mapping[int, Optional[str]]) -> list[Fact]:
 
     facts.append(_returns_fact(card, implementer))
 
-    review_models = {models.get(run.id) for run in card.runs if run.profile != implementer}
+    reviewer_models = {models.get(run.id) for run in card.runs if run.profile != implementer}
     work_models = {models.get(run.id) for run in card.runs if run.profile == implementer}
-    unknown = None in review_models or None in work_models
+    unknown = None in reviewer_models or None in work_models
     facts.append(Fact("every review run's session model differs from every implementation run's session model",
-                      not unknown and bool(review_models) and bool(work_models) and not (review_models & work_models),
-                      f"review models {sorted(map(str, review_models))}, implementation models {sorted(map(str, work_models))}"))
+                      not unknown and bool(reviewer_models) and bool(work_models) and not (reviewer_models & work_models),
+                      f"review models {sorted(map(str, reviewer_models))}, implementation models {sorted(map(str, work_models))}"))
     return facts
 
 
