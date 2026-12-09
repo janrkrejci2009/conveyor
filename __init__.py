@@ -9,8 +9,8 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, kanban, merge
-from .reviewer import REVIEW_TOOL, route_review
+from . import chain, checkout, doctor, gates, kanban, merge
+from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
     from hermes_cli.plugins import PluginContext
@@ -81,6 +81,9 @@ def register(ctx: PluginContext) -> None:
         refusal = chain.reviewer_handoff(args, roles=roles, **chain_scope())
         if refusal:
             return refusal
+        gate = handoff_gate(args)
+        if gate:
+            return gate
         review_chain = chain.read_setting(ctx.get_config)
         directive = route_review(
             tool_name, args,
@@ -100,6 +103,23 @@ def register(ctx: PluginContext) -> None:
             return handoff
         directive = handoff or directive
         return directive
+
+    def read_card():
+        shown = runner(kanban.show_argv(os.environ.get("HERMES_KANBAN_BOARD", ""), os.environ.get("HERMES_KANBAN_TASK", "")),
+                       kanban.TIMEOUT_SECONDS)
+        if shown.returncode != 0:
+            return None
+        try:
+            return merge.parse_card(shown.stdout)
+        except ValueError:
+            return None
+
+    def handoff_gate(args):
+        own = os.environ.get("HERMES_KANBAN_TASK", "")
+        if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
+            return None
+        message = gates.handoff_refusal(args, show=read_card, git=merge.run_command)
+        return {"action": "block", "message": message} if message else None
 
     def chain_scope() -> dict:
         return {

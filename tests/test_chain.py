@@ -129,6 +129,12 @@ def worker(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", RUN)
 
 
+@pytest.fixture(autouse=True)
+def gates_pass(plugin, monkeypatch):
+    """The handoff gates have their own tests; here the chain is under test."""
+    monkeypatch.setattr(plugin.gates, "handoff_refusal", lambda *a, **k: "")
+
+
 @pytest.fixture
 def make(plugin, runner):
     def build(profile, review_chain=("qa", "sec"), source="kanban", dispatch_result=OK):

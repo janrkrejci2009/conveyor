@@ -129,6 +129,7 @@ def test_chain_starting_with_own_profile_blocks_a_call_with_no_reviewer():
 
 
 def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch, implementer):
+    monkeypatch.setattr(plugin.gates, "handoff_refusal", lambda *a, **k: "")
     ctx = FakeContext(settings={"review_chain": ["rev"]})
     plugin.register(ctx)
     hook = ctx.hooks["pre_tool_call"]

@@ -96,6 +96,7 @@ class Card:
     status: str = ""
     events: tuple[Event, ...] = ()
     workspace: str = ""
+    body: str = ""
 
 
 @dataclass(frozen=True)
@@ -281,7 +282,8 @@ def parse_card(text: str) -> Card:
     events = tuple(Event(_text(item.get("kind")), _int(item.get("run_id")))
                    for item in data.get("events") or [] if isinstance(item, dict))
     task = data.get("task") if isinstance(data.get("task"), dict) else {}
-    return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events, _text(task.get("workspace_path")))
+    return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events, _text(task.get("workspace_path")),
+                _text(task.get("body")))
 
 
 def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
