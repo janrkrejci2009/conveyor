@@ -272,7 +272,7 @@ def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
                    "kanban_comment", "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "still the card's active run",
                    "inside the worker's own process", "hermes_cli.kanban_db and hermes_cli.kanban_db_connect",
-                   "never through the terminal tool or a `hermes kanban` command", "1.5 seconds",
+                   "never through the terminal tool or a `hermes kanban` command", "gives the board 12 seconds to answer",
                    "model_override_set event", "one UPDATE of the model and provider override that also requires "
                    "that active run"):
         assert phrase in text, phrase

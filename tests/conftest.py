@@ -1,5 +1,7 @@
 import importlib.util
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -125,3 +127,13 @@ def isolated_hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "isolated-hermes"))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def settle_board_threads():
+    """A hook call that gave up on a locked board leaves a thread that ends when the database answers."""
+    yield
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and any(
+            thread.name == "conveyor-board" and thread.is_alive() for thread in threading.enumerate()):
+        time.sleep(0.02)

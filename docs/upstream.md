@@ -143,7 +143,7 @@ Gap: Hermes runs the children of a worker's `terminal` tool with `HERMES_DELEGAT
 
 ## Not confirmed
 
-None. All fifteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed. Item 15 was reproduced by the Hermes operator's compatibility audit and is covered by tests against a stand-in `hermes` command; it was not run live by the card that fixed it. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
+None. All fifteen items were confirmed in the cited code. Item 15 was reproduced by the Hermes operator's compatibility audit and is covered by tests against a stand-in of Hermes's Kanban layer; `acceptance/check_model_hook.py` runs it against the installed Hermes and has not been run by the card that fixed it.
 
 ## Open upstream items
 

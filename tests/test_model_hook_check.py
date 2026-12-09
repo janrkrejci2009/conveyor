@@ -60,7 +60,7 @@ def broken_copy(tmp_path, old, new):
 def test_a_hook_that_works_from_the_workers_process_passes_every_check(env):
     code, lines = checked(env)
     assert code == 0
-    assert [line.split()[0] for line in lines] == ["ok"] * 9
+    assert [line.split()[0] for line in lines] == ["ok"] * 10
 
 
 def test_the_hook_never_uses_the_fenced_terminal(env):
@@ -84,8 +84,8 @@ def test_a_terminal_command_that_fails_for_another_reason_is_not_run(env):
 
 
 def test_a_hook_that_changes_nothing_fails_the_check(env, tmp_path):
-    copy = broken_copy(tmp_path, "                switched = self._write(kb, conn, task, run_id, target, record)",
-                       "                switched = Switched(Status.UNCHANGED)")
+    copy = broken_copy(tmp_path, "                    switched = self._write(kb, conn, task, run_id, target, record, job)",
+                       "                    switched = Switched(Status.UNCHANGED)")
     code, lines = checked(env, copy)
     assert code == 1 and lines[-1].startswith("FAIL kanban_request_review did not put the review model")
 

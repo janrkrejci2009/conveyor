@@ -68,8 +68,24 @@ class Board:
         self._run("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task,))
         self._run("UPDATE task_runs SET ended_at = 1700000100 WHERE task_id = ? AND ended_at IS NULL", (task,))
 
+    def archive(self, task="t_1"):
+        """What `archive_task` of Hermes does to a card that is running: archived, its run closed, no active run."""
+        self._run("UPDATE tasks SET status = 'archived', current_run_id = NULL WHERE id = ?", (task,))
+        self._run("UPDATE task_runs SET ended_at = 1700000100, outcome = 'reclaimed' "
+                  "WHERE task_id = ? AND ended_at IS NULL", (task,))
+
     def start_run(self, task, run_id):
         self._run("UPDATE tasks SET current_run_id = ? WHERE id = ?", (run_id, task))
+
+    def show(self, task="t_1") -> dict:
+        """What `hermes kanban show --json` prints for the card."""
+        conn = self._connect()
+        row = conn.execute("SELECT id, status, model_override, provider_override FROM tasks WHERE id = ?",
+                           (task,)).fetchone()
+        runs = conn.execute("SELECT id, profile, outcome, ended_at FROM task_runs WHERE task_id = ? ORDER BY id",
+                            (task,)).fetchall()
+        conn.close()
+        return {"task": dict(row), "runs": [dict(run) for run in runs]}
 
     def events(self, task="t_1") -> list:
         conn = self._connect()

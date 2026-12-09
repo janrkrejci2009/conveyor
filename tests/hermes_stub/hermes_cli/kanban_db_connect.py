@@ -1,5 +1,8 @@
 """`hermes_cli/kanban_db_connect.py` of Hermes v0.23.6+2657, reduced to `connect` and `write_txn`.
 
+`connect` waits for a lock as long as `HERMES_KANBAN_BUSY_TIMEOUT_MS` says (120 s by default), and its queries,
+the read of the journal mode among them, wait too, so a locked board can hold it before it returns.
+
 The real `connect` opens the board's database read-only when this process is fenced, and the real
 `write_txn` refuses a fenced process. The paths are resolved the way `kanban_db_path` does: the
 `HERMES_KANBAN_DB` pin of a worker wins, else the board's own directory under `HERMES_KANBAN_HOME`.
@@ -34,8 +37,10 @@ def connect(db_path=None, *, board=None):
         return conn
     if not path.exists():
         raise ValueError("kanban board does not exist")
-    conn = sqlite3.connect(path, isolation_level=None, timeout=120)
+    busy_ms = int(os.environ.get("HERMES_KANBAN_BUSY_TIMEOUT_MS", "120000"))
+    conn = sqlite3.connect(path, isolation_level=None, timeout=busy_ms / 1000.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode")  # the installed `connect` reads the journal mode before it returns
     return conn
 
 

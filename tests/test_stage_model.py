@@ -1,9 +1,11 @@
 """The model hooks against a real SQLite board, reached through the stand-in Kanban layer in `tests/hermes_stub`."""
 
+import contextlib
 import importlib
 import json
 import sqlite3
 import sys
+import threading
 import time
 
 import pytest
@@ -411,8 +413,12 @@ def test_a_card_that_is_not_on_the_board_posts_one_comment(ctx, board, monkeypat
     assert len(comments(ctx)) == 1
 
 
-def test_an_archived_card_is_not_written_and_posts_one_comment(ctx, board, caplog):
-    board.set_status("t_1", "archived")
+@pytest.mark.parametrize("how", ["status_only", "as_hermes_archives_a_running_card"])
+def test_an_archived_card_is_not_written_and_posts_one_comment(ctx, board, caplog, how):
+    if how == "status_only":
+        board.set_status("t_1", "archived")
+    else:
+        board.archive()
     with caplog.at_level("WARNING", logger="conveyor"):
         assert pre(ctx) is None
     assert board.override() == SONNET and board.events() == []
@@ -420,6 +426,21 @@ def test_an_archived_card_is_not_written_and_posts_one_comment(ctx, board, caplo
     assert len(comments(ctx)) == 1
     assert [r.getMessage() for r in caplog.records] == [
         "conveyor: could not switch the card to the review model: the card is archived"]
+
+
+def test_a_card_archived_by_hermes_while_the_tool_runs_is_not_undone_and_posts_one_comment(ctx, board):
+    write_state()
+    pre(ctx)
+    board.archive()
+    post(ctx, FAILED)
+    assert board.override() == REVIEW
+    assert [body[:len(RESTORE_FAILED)] for body in comments(ctx)] == [RESTORE_FAILED]
+
+
+def test_a_card_whose_run_ended_without_an_archive_stays_silent(ctx, board):
+    board.end_run()
+    assert pre(ctx) is None
+    assert comments(ctx) == []
 
 
 def test_a_model_the_kanban_layer_rejects_is_not_written_and_posts_one_comment(ctx, board, caplog):
@@ -456,6 +477,90 @@ def test_a_locked_board_is_given_up_on_at_the_busy_timeout(ctx, board, monkeypat
         holder.close()
     assert board.override() == SONNET and board.events() == []
     assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
+
+
+def locked_at_open(board, seconds):
+    """Hold the whole database, so that the stand-in `connect` waits at its read of the journal mode."""
+    holder = sqlite3.connect(board.path, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN EXCLUSIVE")
+
+    def release():
+        time.sleep(seconds)
+        holder.execute("ROLLBACK")
+        holder.close()
+    thread = threading.Thread(target=release)
+    thread.start()
+    return thread
+
+
+def test_a_board_that_is_locked_when_it_is_opened_is_given_up_on_at_the_time_limit_and_written_nothing_later(
+        ctx, board, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "20000")
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.3)
+    release = locked_at_open(board, 1.0)
+    try:
+        started = time.monotonic()
+        with caplog.at_level("WARNING", logger="conveyor"):
+            assert pre(ctx) is None
+        assert time.monotonic() - started < 0.9
+    finally:
+        release.join()
+    deadline = time.monotonic() + 10
+    while any(t.name == "conveyor-board" and t.is_alive() for t in threading.enumerate()) \
+            and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert board.override() == SONNET and board.events() == []
+    assert not state_file().exists() and list(stage_model.state_dir().glob("*")) == []
+    assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
+    assert [r.getMessage() for r in caplog.records] == [
+        "conveyor: could not switch the card to the review model: the board did not answer in time"]
+    assert notified() == []
+
+
+def test_an_undo_on_a_board_that_is_locked_when_it_is_opened_gives_up_and_posts_one_comment(ctx, board, monkeypatch):
+    write_state()
+    pre(ctx)
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "20000")
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.3)
+    release = locked_at_open(board, 1.0)
+    try:
+        assert post(ctx, FAILED) is None
+    finally:
+        release.join()
+    assert [body[:len(RESTORE_FAILED)] for body in comments(ctx)] == [RESTORE_FAILED]
+
+
+def slow_event(monkeypatch, seconds):
+    kanban_db = importlib.import_module("hermes_cli.kanban_db")
+    original = kanban_db._append_event
+
+    def slow(*args, **kwargs):
+        time.sleep(seconds)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(kanban_db, "_append_event", slow)
+
+
+def test_a_write_that_has_begun_when_the_time_is_up_is_waited_for_and_stays_whole(ctx, board, monkeypatch):
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.2)
+    slow_event(monkeypatch, 0.6)
+    assert pre(ctx) is None
+    assert board.override() == REVIEW and len(board.events()) == 1
+    assert json.loads(state_file().read_text()) == STATE
+    assert comments(ctx) == []
+
+
+def test_a_write_that_has_begun_and_outlasts_the_grace_posts_one_comment_and_stays_whole(ctx, board, monkeypatch):
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.1)
+    monkeypatch.setattr(stage_model, "BOARD_GRACE_SECONDS", 0.1)
+    slow_event(monkeypatch, 0.8)
+    assert pre(ctx) is None
+    assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
+    deadline = time.monotonic() + 10
+    while any(t.name == "conveyor-board" and t.is_alive() for t in threading.enumerate()) \
+            and time.monotonic() < deadline:
+        time.sleep(0.02)
+    # the write had begun, so it ends whole: the card and its file agree
+    assert board.override() == REVIEW and json.loads(state_file().read_text()) == STATE
 
 
 def test_a_kanban_object_that_raises_does_not_escape(ctx, board, monkeypatch):
@@ -644,3 +749,130 @@ def test_the_kanban_layer_reads_a_card_with_its_runs_and_whether_the_run_is_the_
 def test_the_kanban_layer_refuses_to_read_a_card_that_is_not_there(board):
     with pytest.raises(stage_model.BoardError, match="the card was not found"):
         stage_model.HermesKanban().read("shop", "t_9", "1")
+
+
+def broken_commit(monkeypatch, *, committed):
+    """`write_txn` whose COMMIT fails: rolled back, or (`committed`) raised only after it went through."""
+    kanban_db = importlib.import_module("hermes_cli.kanban_db")
+
+    @contextlib.contextmanager
+    def txn(conn, **kwargs):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT" if committed else "ROLLBACK")
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(kanban_db, "write_txn", txn)
+    return kanban_db.write_txn
+
+
+def test_a_commit_that_fails_leaves_the_card_and_no_file_and_a_later_handoff_stores_the_right_override(
+        ctx, board, monkeypatch):
+    before = importlib.import_module("hermes_cli.kanban_db").write_txn
+    broken_commit(monkeypatch, committed=False)
+    assert pre(ctx) is None
+    assert board.override() == SONNET and board.events() == []
+    assert list(stage_model.state_dir().glob("*")) == [] and notified() == []
+    assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
+    monkeypatch.setattr(importlib.import_module("hermes_cli.kanban_db"), "write_txn", before)
+    board.set_override("t_1", *OTHER)
+    pre(ctx)
+    assert board.override() == REVIEW
+    assert json.loads(state_file().read_text())["implementer"] == {"model": "other-model", "provider": "other-provider"}
+
+
+def test_a_commit_that_fails_leaves_an_earlier_state_file_as_it_was(ctx, board, monkeypatch):
+    write_state()
+    first = state_file().read_bytes()
+    board.set_override("t_1", *OTHER)
+    broken_commit(monkeypatch, committed=False)
+    pre(ctx)
+    assert board.override() == OTHER and state_file().read_bytes() == first
+    assert list(stage_model.state_dir().glob("*")) == [state_file()]
+
+
+def test_a_failure_after_the_commit_went_through_keeps_the_card_and_publishes_its_file(ctx, board, monkeypatch):
+    broken_commit(monkeypatch, committed=True)
+    assert pre(ctx) is None
+    assert board.override() == REVIEW and len(board.events()) == 1
+    assert json.loads(state_file().read_text()) == STATE
+    assert list(stage_model.state_dir().glob("*")) == [state_file()]
+    assert comments(ctx) == [] and notified() == [("t_1", ("model_override", "provider_override"))]
+
+
+def test_a_state_file_that_cannot_be_put_in_place_puts_the_card_back_and_posts_one_comment(ctx, board, monkeypatch):
+    def refuse(source, destination):
+        raise PermissionError("no")
+    monkeypatch.setattr(stage_model.os, "replace", refuse)
+    assert pre(ctx) is None
+    assert board.override() == SONNET
+    assert [kind for kind, _ in board.events()] == ["model_override_set", "model_override_set"]
+    assert list(stage_model.state_dir().glob("*")) == []
+    assert [body[:55] for body in comments(ctx)] == ["conveyor could not save the implementer's model, so it "]
+
+
+def test_a_state_file_that_cannot_be_put_in_place_and_a_card_that_cannot_be_put_back_say_so(ctx, board, monkeypatch):
+    def refuse(source, destination):
+        raise PermissionError("no")
+    monkeypatch.setattr(stage_model.os, "replace", refuse)
+    original = stage_model.HermesKanban._write
+    calls = []
+
+    def second_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise sqlite3.OperationalError("disk I/O error")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(stage_model.HermesKanban, "_write", staticmethod(second_fails))
+    assert pre(ctx) is None
+    assert len(comments(ctx)) == 1 and comments(ctx)[0].startswith(SWITCH_FAILED[:-1])
+    assert list(stage_model.state_dir().glob("*")) == []
+
+
+def test_the_undo_puts_back_what_the_card_carried_right_before_not_what_the_file_remembers(ctx, board):
+    write_state()
+    board.set_override("t_1", *OTHER)
+    pre(ctx)
+    assert board.override() == REVIEW
+    post(ctx, FAILED)
+    assert board.override() == OTHER
+    assert json.loads(state_file().read_text()) == STATE
+
+
+def test_the_undo_of_a_return_puts_back_what_the_card_carried_right_before(ctx, board):
+    ctx.settings = {}
+    write_state()
+    board.set_override("t_1", *OTHER)
+    pre(ctx, tool="kanban_request_changes")
+    assert board.override() == SONNET
+    post(ctx, FAILED, tool="kanban_request_changes")
+    assert board.override() == OTHER
+
+
+def test_the_undo_of_a_return_whose_tool_call_succeeded_changes_nothing(ctx, board):
+    ctx.settings = {}
+    write_state()
+    board.set_override("t_1", *OTHER)
+    pre(ctx, tool="kanban_request_changes")
+    assert post(ctx, OK, tool="kanban_request_changes") is None
+    assert board.override() == SONNET
+
+
+def test_the_undo_is_armed_by_the_change_that_was_written_and_by_no_other(ctx, board):
+    write_state()
+    board.set_override("t_1", *OTHER)
+    pre(ctx)
+    post(ctx, FAILED)
+    assert board.override() == OTHER
+    events = len(board.events())
+    post(ctx, FAILED)
+    assert board.override() == OTHER and len(board.events()) == events
+
+
+def test_a_handoff_twice_in_the_same_run_leaves_no_temporary_file(ctx, board):
+    pre(ctx)
+    pre(ctx)
+    assert list(stage_model.state_dir().glob("*")) == [state_file()]

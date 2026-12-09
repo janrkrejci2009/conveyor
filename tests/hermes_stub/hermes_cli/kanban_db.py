@@ -94,6 +94,20 @@ def block_task(conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] 
     return True
 
 
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+    """The installed one closes the active run in the same transaction that archives the card."""
+    with write_txn(conn):
+        row = conn.execute("SELECT current_run_id FROM tasks WHERE id = ? AND status != 'archived'",
+                           (task_id,)).fetchone()
+        if row is None:
+            return False
+        conn.execute("UPDATE task_runs SET ended_at = ?, outcome = 'reclaimed' WHERE id = ?",
+                     (int(time.time()), row["current_run_id"]))
+        conn.execute("UPDATE tasks SET status = 'archived', current_run_id = NULL WHERE id = ?", (task_id,))
+        _append_event(conn, task_id, "archived", None, run_id=row["current_run_id"])
+    return True
+
+
 def _assert_not_delegated_child_mutation(path=None) -> None:
     from agent.delegation_context import kanban_path_is_fenced
 

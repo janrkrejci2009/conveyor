@@ -236,6 +236,21 @@ def _checks(env, cli, out, kb, conn, task, run, pin, home, plugin) -> int:
         return fail("a run that has ended changed the card or posted a comment.")
     out("ok   a run that has ended changes nothing")
 
+    ctx.comments.clear()
+    try:
+        archived = kb.archive_task(conn, task)
+    except Exception as error:
+        out(f"not run: the throwaway card could not be archived ({type(error).__name__}).")
+        return 2
+    if not archived or kb.get_task(conn, task).status != "archived":
+        out("not run: the throwaway card could not be archived.")
+        return 2
+    with environment(**worker):
+        ctx.pre("kanban_request_review")
+    if override() != IMPLEMENTER or len(writes()) != before or len(ctx.comments) != 1:
+        return fail("an archived card was written, or the hook did not post exactly one comment.")
+    out("ok   an archived card is not written, and the hook posts one comment")
+
     if ctx.terminal_calls != [PROBE.format(board=BOARD, task=task)]:
         return fail("a hook used the terminal tool.")
     out("ok   no hook used the terminal tool")

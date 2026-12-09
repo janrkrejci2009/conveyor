@@ -1,10 +1,13 @@
 """The completion check of the review chain, reading the card from a real SQLite board through the stand-in Kanban layer."""
 
 import json
+import sqlite3
+import threading
+import time
 
 import pytest
 
-from conveyor import chain
+from conveyor import chain, stage_model
 
 SHA = "a" * 40
 URL = "https://github.com/acme/shop/pull/7"
@@ -102,4 +105,25 @@ def test_a_kanban_layer_that_cannot_be_loaded_blocks_the_completion(qa, monkeypa
     import sys
     monkeypatch.setitem(sys.modules, "hermes_cli", None)
     assert complete(qa) == BLOCKED_READ
+    assert qa.dispatched == []
+
+
+def test_a_board_that_is_locked_when_it_is_opened_blocks_the_completion_at_the_time_limit(qa, board, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "20000")
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.3)
+    holder = sqlite3.connect(board.path, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN EXCLUSIVE")
+
+    def release():
+        time.sleep(1.0)
+        holder.execute("ROLLBACK")
+        holder.close()
+    thread = threading.Thread(target=release)
+    thread.start()
+    try:
+        started = time.monotonic()
+        assert complete(qa) == BLOCKED_READ
+        assert time.monotonic() - started < 0.9
+    finally:
+        thread.join()
     assert qa.dispatched == []

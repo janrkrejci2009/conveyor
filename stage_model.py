@@ -12,20 +12,25 @@ tool call.
 The hook runs inside the worker's own process and reaches the board's database
 through Hermes's Kanban layer, in one write transaction: it checks that the calling
 run is still the card's active run, writes the override and the `model_override_set`
-event, and only then commits. A run that lost the card changes nothing and leaves no
-file behind. The hook does not use the `terminal` tool: the terminal of a worker is
-fenced, and Hermes refuses every Kanban write that a command run there makes. The fence
-marker is in the environment of the terminal's children only, not in the worker's process.
+event, prepares the implementer's file, and only then commits. A run that lost the card
+changes nothing and leaves no file behind, and the file is published only after the
+commit, so a transaction that did not commit leaves none. The board gets a fixed time:
+a call that is still waiting for the database when the time is up changes nothing, even if
+the database answers later. The hook does not use the `terminal` tool: the terminal of a
+worker is fenced, and Hermes refuses every Kanban write that a command run there makes. The
+fence marker is in the environment of the terminal's children only, not in the worker's process.
 """
 
 from __future__ import annotations
 
 import json
+import contextvars
 import logging
 import os
 import re
+import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Protocol
@@ -36,9 +41,13 @@ from .reviewer import REVIEW_TOOL, WORKER_SESSION
 
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
-# Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call. The
-# board's connection waits for a lock this long per attempt, and Hermes retries the start and the end
-# of a write transaction five times, so a hook call stays under that limit.
+# Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call. A hook call
+# gives the board BOARD_SECONDS to answer, opening the database included, and BOARD_GRACE_SECONDS more
+# to finish a write that had already begun: 17 seconds at most, so the comment about a failure still
+# fits. After a write transaction has the database's write lock, it ends in milliseconds.
+BOARD_SECONDS = 12.0
+BOARD_GRACE_SECONDS = 5.0
+# Per attempt, once connected: Hermes retries the start and the end of a write transaction five times.
 BUSY_TIMEOUT_MS = 1500
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -82,6 +91,7 @@ class Decision:
     action: Action
     target: Override = Override()
     record: bool = False  # the card's current override must be read and stored first
+    previous: Override = Override()  # what the card carried before the change, once it was written
 
 
 NOTHING = Decision(Action.NOTHING)
@@ -165,15 +175,36 @@ def read_state(path: Path) -> Optional[State]:
         return None
 
 
-def write_state(path: Path, state: State) -> None:
+class PendingState:
+    """A state file written next to its place and not yet in it."""
+
+    def __init__(self, path: Path, partial: Path):
+        self.path, self.partial = path, partial
+
+    def publish(self) -> None:
+        os.replace(self.partial, self.path)
+
+    def discard(self) -> None:
+        try:
+            self.partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def prepare_state(path: Path, state: State) -> PendingState:
+    """Write `state` beside `path`. Only `publish` puts it in place, so a change that did not commit leaves no file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".tmp")
+    partial = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     body = {
         "implementer": {"model": state.implementer.model, "provider": state.implementer.provider},
         "review": {"model": state.review.model, "provider": state.review.provider},
     }
-    partial.write_text(json.dumps(body), encoding="utf-8")
-    os.replace(partial, path)
+    try:
+        partial.write_text(json.dumps(body), encoding="utf-8")
+    except OSError:
+        PendingState(path, partial).discard()
+        raise
+    return PendingState(path, partial)
 
 
 class BoardError(Exception):
@@ -204,24 +235,48 @@ class CardView:
     runs: tuple[Run, ...]
 
 
-Record = Callable[[Override], None]
+Prepare = Callable[[Override], PendingState]
 
 
 class Kanban(Protocol):
     def read(self, board: str, task: str, run_id: str) -> CardView:
-        """Raises `BoardError` when the card cannot be read."""
+        """Raises `BoardError` when the card cannot be read in time."""
 
     def switch(self, board: str, task: str, run_id: str, target: Override,
-               record: Optional[Record] = None) -> Switched:
+               prepare: Optional[Prepare] = None) -> Switched:
         """Set the card's override to `target` when `run_id` is the card's active run, in one transaction.
 
-        `record` gets the override the card had, inside the transaction and after the write: when it raises,
-        the write is rolled back. Raises `BoardError` when the card cannot be written.
+        `prepare` gets the override the card had, inside the transaction and after the write, and returns
+        a file that is published once the transaction has committed and discarded when it has not: when it
+        raises, the write is rolled back. Raises `BoardError` when the card cannot be written, and writes
+        nothing after it raised.
         """
 
 
 def _owns(current: Any, run_id: str) -> bool:
     return current is not None and run_id.isdigit() and str(current) == run_id
+
+
+class _Job:
+    """Who decides whether a write may begin: the thread that wants it, or the caller whose time ran out."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = "waiting"
+
+    def begin(self) -> bool:
+        with self._lock:
+            if self._state != "waiting":
+                return False
+            self._state = "writing"
+            return True
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._state != "waiting":
+                return False
+            self._state = "cancelled"
+            return True
 
 
 class HermesKanban:
@@ -230,6 +285,31 @@ class HermesKanban:
     Those modules are not a public plugin API, so every one is imported when it is used, and a
     missing or changed one is a failure of the one call that needed it.
     """
+
+    def _bounded(self, job: _Job, work: Callable[[], Any]) -> Any:
+        """Run `work` on its own thread and give the board BOARD_SECONDS. Once the time is up, `work` is
+        cancelled unless its write has begun, and a cancelled `work` writes nothing when the database answers."""
+        box: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                box["value"] = work()
+            except BaseException as error:
+                box["error"] = error
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="conveyor-board",
+                                  daemon=True)
+        thread.start()
+        thread.join(BOARD_SECONDS)
+        if thread.is_alive():
+            if job.cancel():
+                raise BoardError("the board did not answer in time")
+            thread.join(BOARD_GRACE_SECONDS)
+            if thread.is_alive():
+                raise BoardError("the board did not finish the write in time")
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
 
     @contextmanager
     def _open(self, board: str) -> Iterator[tuple[Any, Any]]:
@@ -254,6 +334,9 @@ class HermesKanban:
                 pass
 
     def read(self, board: str, task: str, run_id: str) -> CardView:
+        return self._bounded(_Job(), lambda: self._read(board, task, run_id))
+
+    def _read(self, board: str, task: str, run_id: str) -> CardView:
         try:
             with self._open(board) as (kb, conn):
                 card = kb.get_task(conn, task)
@@ -271,15 +354,44 @@ class HermesKanban:
             raise BoardError("the card could not be read") from None
 
     def switch(self, board: str, task: str, run_id: str, target: Override,
-               record: Optional[Record] = None) -> Switched:
+               prepare: Optional[Prepare] = None) -> Switched:
+        job = _Job()
+        return self._bounded(job, lambda: self._switch(board, task, run_id, target, prepare, job))
+
+    def _switch(self, board: str, task: str, run_id: str, target: Override, prepare: Optional[Prepare],
+                job: _Job) -> Switched:
         try:
             with self._open(board) as (kb, conn):
-                switched = self._write(kb, conn, task, run_id, target, record)
-                if switched.status is Status.WRITTEN:
+                pending: list[PendingState] = []
+                attempted: list[Override] = []
+
+                def record(previous: Override) -> None:
+                    attempted.append(previous)
+                    if prepare is not None:
+                        pending.append(prepare(previous))
+
+                try:
+                    switched = self._write(kb, conn, task, run_id, target, record, job)
+                except Exception:
+                    # The update ran and the transaction then failed. A failed COMMIT is rolled back, but
+                    # one that raised after it went through has written the card: the file goes with it.
+                    if not (attempted and self._carries(conn, task, target)):
+                        for file in pending:
+                            file.discard()
+                        raise
+                    switched = Switched(Status.WRITTEN, attempted[0])
+                if switched.status is not Status.WRITTEN:
+                    return switched
+                try:
+                    kb.notify_task_updated(conn, task, ("model_override", "provider_override"))
+                except Exception:
+                    pass
+                for file in pending:
                     try:
-                        kb.notify_task_updated(conn, task, ("model_override", "provider_override"))
-                    except Exception:
-                        pass
+                        file.publish()
+                    except OSError:
+                        file.discard()
+                        self._put_back(kb, conn, task, run_id, switched.previous)
                 return switched
         except BoardError:
             raise
@@ -289,7 +401,24 @@ class HermesKanban:
             raise BoardError("the card could not be updated") from None
 
     @staticmethod
-    def _write(kb: Any, conn: Any, task: str, run_id: str, target: Override, record: Optional[Record]) -> Switched:
+    def _carries(conn: Any, task: str, target: Override) -> bool:
+        try:
+            row = conn.execute("SELECT model_override, provider_override FROM tasks WHERE id = ?", (task,)).fetchone()
+        except Exception:
+            return False
+        return row is not None and Override(_text(row[0]), _text(row[1])) == target
+
+    def _put_back(self, kb: Any, conn: Any, task: str, run_id: str, previous: Override) -> None:
+        """The card was written and its file could not be put in place: the card goes back to what it carried."""
+        try:
+            self._write(kb, conn, task, run_id, previous, None, None)
+        except Exception:
+            raise BoardError("the implementer's model could not be saved, and the card could not be put back") from None
+        raise StateFileError("the state file could not be written")
+
+    @staticmethod
+    def _write(kb: Any, conn: Any, task: str, run_id: str, target: Override, record: Optional[Callable[[Override], None]],
+               job: Optional[_Job]) -> Switched:
         """What `kanban_db.set_model_override` does, with the run check in the same transaction as the write."""
         with kb.write_txn(conn):
             row = conn.execute(
@@ -297,10 +426,10 @@ class HermesKanban:
                 (task,)).fetchone()
             if row is None:
                 raise BoardError("the card was not found")
-            if not _owns(row[1], run_id):
-                return Switched(Status.STALE)
             if row[0] == "archived":
                 raise BoardError("the card is archived")
+            if not _owns(row[1], run_id):
+                return Switched(Status.STALE)
             try:
                 model, provider = kb._validate_model_override(target.model, target.provider)
             except ValueError:
@@ -308,6 +437,8 @@ class HermesKanban:
             previous = Override(_text(row[2]), _text(row[3]))
             if previous == Override(model or "", provider or ""):
                 return Switched(Status.UNCHANGED, previous)
+            if job is not None and not job.begin():
+                raise BoardError("the board did not answer in time")
             changed = conn.execute(
                 "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ? AND current_run_id = ?",
                 (model, provider, task, int(run_id)))
@@ -327,8 +458,8 @@ def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task:
                      comment: Commenter) -> Decision:
     """Change the card's model before the tool call commits, when `run_id` is the card's active run.
 
-    Returns the decision only when the card was written, which is what the undo after a failed
-    tool call needs. Never raises.
+    Returns the decision only when the card was written, with the override the card carried
+    right before: the undo after a failed tool call puts that back. Never raises.
     """
     try:
         return _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id,
@@ -348,14 +479,14 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
     if decision.action is Action.NOTHING:
         return decision
 
-    def store(previous: Override) -> None:
+    def prepare(previous: Override) -> PendingState:
         try:
-            write_state(path, State(previous, settings.review))
+            return prepare_state(path, State(previous, settings.review))
         except OSError:
             raise StateFileError("the state file could not be written") from None
 
     try:
-        switched = kanban.switch(board, own_task, run_id, decision.target, store if decision.record else None)
+        switched = kanban.switch(board, own_task, run_id, decision.target, prepare if decision.record else None)
     except StateFileError as error:
         _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model",
                 str(error))
@@ -363,13 +494,14 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
     except Exception as error:
         _report(comment, own_task, _what(decision.action), _category(error))
         return NOTHING
-    return decision if switched.status is Status.WRITTEN else NOTHING
+    return replace(decision, previous=switched.previous) if switched.status is Status.WRITTEN else NOTHING
 
 
 def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Settings, own_task: str, board: str,
                     session_source: Any, run_id: str, directory: Path, kanban: Kanban,
-                    comment: Commenter) -> Decision:
-    """Undo `before_tool_call` when the tool call failed. Never raises."""
+                    comment: Commenter, previous: Override) -> Decision:
+    """Undo `before_tool_call` when the tool call failed, by putting `previous` back: the override
+    that call's change replaced. Never raises."""
     try:
         path = state_path(directory, board, own_task)
         if path is None:
@@ -378,11 +510,11 @@ def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Setting
         if decision.action is Action.NOTHING:
             return NOTHING
         try:
-            switched = kanban.switch(board, own_task, run_id, decision.target)
+            switched = kanban.switch(board, own_task, run_id, previous)
         except Exception as error:
             _report(comment, own_task, _what(decision.action), _category(error))
             return NOTHING
-        return decision if switched.status is Status.WRITTEN else NOTHING
+        return replace(decision, target=previous) if switched.status is Status.WRITTEN else NOTHING
     except Exception:
         return NOTHING
 
