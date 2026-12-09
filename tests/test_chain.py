@@ -1,5 +1,4 @@
 import json
-import subprocess
 
 import pytest
 
@@ -9,7 +8,7 @@ SHA = "a" * 40
 NEW_SHA = "b" * 40
 URL = "https://github.com/acme/shop/pull/7"
 RUN = "42"
-SHOW = ["hermes", "kanban", "--board", "shop", "show", "t_1", "--json"]
+SHOW = ("shop", "t_1", RUN)
 REVIEW = ["conveyor:worker-contract", "conveyor:review"]
 IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
 
@@ -64,10 +63,10 @@ def fill(reviewer, chain=("qa", "sec"), sha=SHA):
 
 
 class FakeContext:
-    def __init__(self, profile_name, runner, settings=None, source="kanban", dispatch_result=OK):
+    def __init__(self, profile_name, kanban, settings=None, source="kanban", dispatch_result=OK):
         self.profile_name, self.settings, self.source = profile_name, settings or {}, source
         self.hooks, self.dispatched, self.dispatch_result = {}, [], dispatch_result
-        self.state_at_dispatch, self.runner = [], runner
+        self.state_at_dispatch, self.kanban = [], kanban
 
     def register_skill(self, name, path):
         pass
@@ -93,22 +92,36 @@ class FakeContext:
         return self.dispatch_result
 
 
-class FakeRunner:
+class FakeKanban:
+    """The board as the hooks reach it. `stdout` is the card in `hermes kanban show --json` shape, and a nonzero `returncode` is a board that cannot be read. Each call to the board adds one `(board, card, run)` to `calls`."""
+
     def __init__(self):
         self.calls, self.stdout, self.returncode = [], LIVE, 0
 
-    def __call__(self, argv, timeout):
-        self.calls.append((argv, timeout))
-        return subprocess.CompletedProcess(argv, self.returncode, self.stdout, "boom" if self.returncode else "")
+    def _card(self, board, task, run_id):
+        self.calls.append((board, task, run_id))
+        if self.returncode:
+            raise stage_model.BoardError("the card could not be read")
+        try:
+            runs = merge.parse_card(self.stdout).runs
+            data = json.loads(self.stdout[self.stdout.index("{"):])
+        except ValueError:
+            raise stage_model.BoardError("the card could not be read") from None
+        live = any(str(run.get("id")) == run_id and run.get("ended_at") is None for run in data["runs"])
+        return live, runs
 
-    @property
-    def argvs(self):
-        return [argv for argv, _ in self.calls]
+    def read(self, board, task, run_id):
+        live, runs = self._card(board, task, run_id)
+        return stage_model.CardView(live, stage_model.Override(), runs)
+
+    def switch(self, board, task, run_id, target, record=None):
+        live, _ = self._card(board, task, run_id)
+        return stage_model.Switched(stage_model.Status.UNCHANGED if live else stage_model.Status.STALE)
 
 
 @pytest.fixture
-def runner():
-    return FakeRunner()
+def kanban():
+    return FakeKanban()
 
 
 @pytest.fixture(autouse=True)
@@ -127,11 +140,11 @@ def worker(monkeypatch):
 
 
 @pytest.fixture
-def make(plugin, runner, monkeypatch):
-    monkeypatch.setattr(stage_model, "run_local", runner)
+def make(plugin, kanban, monkeypatch):
+    monkeypatch.setattr(stage_model, "HermesKanban", lambda: kanban)
 
     def build(profile, review_chain=("qa", "sec"), source="kanban", dispatch_result=OK):
-        ctx = FakeContext(profile, runner, {"review_chain": list(review_chain)}, source, dispatch_result)
+        ctx = FakeContext(profile, kanban, {"review_chain": list(review_chain)}, source, dispatch_result)
         plugin.register(ctx)
         return ctx
     return build
@@ -168,28 +181,28 @@ def complete(ctx, metadata=None, **extra):
                                       args={"summary": "s", "metadata": APPROVED if metadata is None else metadata, **extra})
 
 
-def test_a_two_reviewer_card_relays_through_the_implementer_and_merges(make, runner):
+def test_a_two_reviewer_card_relays_through_the_implementer_and_merges(make, kanban):
     impl, qa, sec = make("impl"), make("qa"), make("sec")
 
     assert hand_over(impl) == fill("qa")
     assert stored() == FRESH
-    assert runner.argvs == [SHOW]
+    assert kanban.calls == [SHOW]
 
     assert complete(qa) == RELAYED
     assert qa.dispatched == [("kanban_request_changes", {"task_id": "t_1", "reason": REASON})]
-    assert runner.argvs == [SHOW, SHOW]
+    assert kanban.calls == [SHOW, SHOW]
     assert stored() == AFTER_QA
 
     assert hand_over(impl) == fill("sec")
     assert stored() == AFTER_QA
-    assert runner.argvs == [SHOW, SHOW, SHOW]
+    assert kanban.calls == [SHOW, SHOW, SHOW]
 
     final = complete(sec)
     assert final == {"action": "modify", "args": {"metadata": {
         "review_outcome": "approved", "approved_head_sha": SHA,
         "conveyor_chain": {"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]}}}}
     assert sec.dispatched == []
-    assert runner.argvs == [SHOW, SHOW, SHOW, SHOW]
+    assert kanban.calls == [SHOW, SHOW, SHOW, SHOW]
 
     shown = merge.parse_card(json.dumps({
         "task": {"id": "t_1", "status": "done"},
@@ -224,7 +237,7 @@ def test_a_failing_previous_handoff_does_not_overwrite_the_state(make):
     assert stored() == AFTER_QA
 
 
-def test_the_approval_is_recorded_before_the_card_is_returned(make, runner):
+def test_the_approval_is_recorded_before_the_card_is_returned(make, kanban):
     write_state(FRESH)
     qa = make("qa")
     assert complete(qa) == RELAYED
@@ -232,7 +245,7 @@ def test_the_approval_is_recorded_before_the_card_is_returned(make, runner):
 
 
 @pytest.mark.parametrize("result", ['{"error": "the run ended"}', "not json", RuntimeError("tool crashed")])
-def test_a_failed_dispatch_keeps_the_approval_and_the_retry_returns_the_card_again(make, runner, result):
+def test_a_failed_dispatch_keeps_the_approval_and_the_retry_returns_the_card_again(make, kanban, result):
     write_state(FRESH)
     qa = make("qa", dispatch_result=result)
     assert complete(qa) == RETRY
@@ -243,7 +256,7 @@ def test_a_failed_dispatch_keeps_the_approval_and_the_retry_returns_the_card_aga
     assert stored() == AFTER_QA
 
 
-def test_an_approval_that_cannot_be_recorded_returns_nothing(make, runner, monkeypatch):
+def test_an_approval_that_cannot_be_recorded_returns_nothing(make, kanban, monkeypatch):
     def broken(*a, **k):
         raise OSError("disk")
     monkeypatch.setattr(chain, "write_chain", broken)
@@ -257,9 +270,9 @@ def test_an_approval_that_cannot_be_recorded_returns_nothing(make, runner, monke
 
 @pytest.mark.parametrize("show, run_id", [(ENDED, RUN), (LIVE, "41"), (LIVE, "99"), (LIVE, "")])
 @pytest.mark.parametrize("state, profile", [(FRESH, "qa"), (AFTER_QA, "sec")])
-def test_a_stale_run_causes_no_side_effect(make, runner, monkeypatch, show, run_id, state, profile):
+def test_a_stale_run_causes_no_side_effect(make, kanban, monkeypatch, show, run_id, state, profile):
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run_id)
-    runner.stdout = show
+    kanban.stdout = show
     write_state(state)
     ctx = make(profile)
     assert complete(ctx) is None
@@ -267,15 +280,15 @@ def test_a_stale_run_causes_no_side_effect(make, runner, monkeypatch, show, run_
     assert stored() == state
 
 
-def test_a_stale_run_is_checked_before_the_metadata(make, runner):
-    runner.stdout = ENDED
+def test_a_stale_run_is_checked_before_the_metadata(make, kanban):
+    kanban.stdout = ENDED
     write_state(FRESH)
     assert complete(make("qa"), {"review_outcome": "approved"}) is None
 
 
 @pytest.mark.parametrize("returncode, stdout", [(1, ""), (0, "no card here")])
-def test_an_unreadable_card_blocks_and_changes_nothing(make, runner, returncode, stdout):
-    runner.returncode, runner.stdout = returncode, stdout
+def test_an_unreadable_card_blocks_and_changes_nothing(make, kanban, returncode, stdout):
+    kanban.returncode, kanban.stdout = returncode, stdout
     write_state(FRESH)
     qa = make("qa")
     assert complete(qa) == {
@@ -331,15 +344,15 @@ def test_an_explicit_reviewer_that_is_next_goes_through(make):
     assert hand_over(make("impl"), reviewer="SEC") == fill("sec")
 
 
-def test_with_no_chain_an_explicit_reviewer_is_a_chain_of_one(make, runner):
+def test_with_no_chain_an_explicit_reviewer_is_a_chain_of_one(make, kanban):
     assert hand_over(make("impl", []), reviewer="lead") == fill("lead", chain=("lead",))
     assert stored() == {"implementer": "impl", "chain": ["lead"], "head_sha": SHA, "approvals": [], "pr": URL}
-    runner.stdout = card(handoff_run(chain=("lead",)))
+    kanban.stdout = card(handoff_run(chain=("lead",)))
     assert complete(make("lead", [])) == {"action": "modify", "args": {"metadata": {
         **APPROVED, "conveyor_chain": {"chain": ["lead"], "head_sha": SHA, "approvals": ["lead"]}}}}
 
 
-def test_a_reviewer_out_of_turn_is_blocked_and_told_to_return_the_card(make, runner):
+def test_a_reviewer_out_of_turn_is_blocked_and_told_to_return_the_card(make, kanban):
     write_state(FRESH)
     sec = make("sec")
     assert complete(sec) == {
@@ -348,7 +361,7 @@ def test_a_reviewer_out_of_turn_is_blocked_and_told_to_return_the_card(make, run
                    "kanban_request_changes with the reason \"conveyor: qa reviews this card next; the implementer "
                    "hands the card over again\".",
     }
-    assert runner.argvs == [SHOW] and sec.dispatched == []
+    assert kanban.calls == [SHOW] and sec.dispatched == []
     assert stored() == FRESH
 
 
@@ -367,7 +380,7 @@ def test_a_reviewer_out_of_turn_is_blocked_and_told_to_return_the_card(make, run
      "with it as approved_head_sha, or return the card with kanban_request_changes."),
 ])
 @pytest.mark.parametrize("state, profile", [(FRESH, "qa"), (AFTER_QA, "sec")])
-def test_a_completion_that_is_not_an_approval_of_the_pinned_head_is_blocked(make, runner, metadata, message,
+def test_a_completion_that_is_not_an_approval_of_the_pinned_head_is_blocked(make, kanban, metadata, message,
                                                                            state, profile):
     write_state(state)
     ctx = make(profile)
@@ -376,13 +389,13 @@ def test_a_completion_that_is_not_an_approval_of_the_pinned_head_is_blocked(make
     assert stored() == state
 
 
-def test_profile_match_ignores_case(make, runner):
+def test_profile_match_ignores_case(make, kanban):
     write_state(FRESH)
     assert complete(make("QA")) == RELAYED
 
 
 @pytest.mark.parametrize("profile", ["impl", "other"])
-def test_a_completion_by_a_profile_outside_the_required_chain_is_blocked(make, runner, profile):
+def test_a_completion_by_a_profile_outside_the_required_chain_is_blocked(make, kanban, profile):
     write_state(FRESH)
     ctx = make(profile)
     assert complete(ctx) == {
@@ -396,16 +409,16 @@ def test_a_completion_by_a_profile_outside_the_required_chain_is_blocked(make, r
 
 
 @pytest.mark.parametrize("extra, source", [({"task_id": "t_2"}, "kanban"), ({}, "cli"), ({}, "")])
-def test_a_completion_outside_the_worker_card_passes_through(make, runner, extra, source):
+def test_a_completion_outside_the_worker_card_passes_through(make, kanban, extra, source):
     write_state(FRESH)
     assert complete(make("qa", source=source), **extra) is None
-    assert runner.calls == []
+    assert kanban.calls == []
 
 
-def test_a_completion_with_no_state_file_on_a_card_whose_handoff_requires_a_chain_is_blocked(make, runner):
+def test_a_completion_with_no_state_file_on_a_card_whose_handoff_requires_a_chain_is_blocked(make, kanban):
     qa = make("qa")
     assert complete(qa) == MISSING
-    assert runner.argvs == [SHOW] and qa.dispatched == []
+    assert kanban.calls == [SHOW] and qa.dispatched == []
     assert not state_file().exists()
 
 
@@ -418,28 +431,28 @@ def test_a_completion_with_no_state_file_on_a_card_whose_handoff_requires_a_chai
     {**FRESH, "chain": ["qa", "ops"]},
     {**FRESH, "chain": ["sec"]},
 ])
-def test_a_state_file_that_does_not_match_the_required_chain_blocks_the_completion(make, runner, data):
+def test_a_state_file_that_does_not_match_the_required_chain_blocks_the_completion(make, kanban, data):
     write_state(data)
     qa = make("qa")
     assert complete(qa) == MISSING
     assert qa.dispatched == []
 
 
-def test_a_handoff_by_a_profile_inside_the_chain_it_pins_is_not_the_required_chain(make, runner):
-    runner.stdout = card(handoff_run(), handoff_run(chain=("sec",), run_id=43, profile="sec"))
+def test_a_handoff_by_a_profile_inside_the_chain_it_pins_is_not_the_required_chain(make, kanban):
+    kanban.stdout = card(handoff_run(), handoff_run(chain=("sec",), run_id=43, profile="sec"))
     write_state({"implementer": "sec", "chain": ["sec"], "head_sha": SHA, "approvals": []})
     sec = make("sec")
     assert complete(sec) == MISSING
     assert sec.dispatched == []
 
 
-def test_a_completion_on_a_card_whose_handoff_requires_no_chain_passes_through(make, runner):
-    runner.stdout = NO_CHAIN
+def test_a_completion_on_a_card_whose_handoff_requires_no_chain_passes_through(make, kanban):
+    kanban.stdout = NO_CHAIN
     assert complete(make("qa")) is None
-    assert runner.argvs == [SHOW]
+    assert kanban.calls == [SHOW]
 
 
-def test_a_return_leaves_the_chain_state_unchanged(make, runner):
+def test_a_return_leaves_the_chain_state_unchanged(make, kanban):
     write_state(AFTER_QA)
     before = state_file().read_bytes()
     ctx = make("sec")
@@ -447,7 +460,7 @@ def test_a_return_leaves_the_chain_state_unchanged(make, runner):
     assert ctx.hooks["pre_tool_call"](tool_name="kanban_request_changes", args=args) is None
     ctx.hooks["post_tool_call"](tool_name="kanban_request_changes", args=args, result=OK)
     assert state_file().read_bytes() == before
-    assert runner.calls == []
+    assert kanban.calls == []
 
 
 def test_completing_the_card_deletes_the_chain_file_even_when_the_model_cleanup_fails(make, monkeypatch):
@@ -480,18 +493,18 @@ def test_a_chain_that_starts_with_the_workers_own_profile_is_refused(make):
     assert not state_file().exists()
 
 
-def test_a_profile_with_no_chain_is_left_alone(make, runner):
-    runner.stdout = NO_CHAIN
+def test_a_profile_with_no_chain_is_left_alone(make, kanban):
+    kanban.stdout = NO_CHAIN
     ctx = make("impl", [])
     assert hand_over(ctx) is None
     assert complete(ctx) is None
     assert not state_file().exists()
     assert ctx.dispatched == []
-    assert runner.calls == [(SHOW, stage_model.TIMEOUT_SECONDS)] * 2
+    assert kanban.calls == [SHOW] * 2
 
 
 @pytest.mark.parametrize("extra", [{}, {"reviewer": "sec"}])
-def test_a_reviewer_that_requests_review_is_blocked(make, runner, extra):
+def test_a_reviewer_that_requests_review_is_blocked(make, kanban, extra):
     write_state(FRESH)
     qa = make("qa", [])
     assert hand_over(qa, **extra) == {
@@ -501,7 +514,7 @@ def test_a_reviewer_that_requests_review_is_blocked(make, runner, extra):
                    "implementer, call kanban_request_changes.",
     }
     assert stored() == FRESH
-    assert runner.calls == []
+    assert kanban.calls == []
 
 
 def test_an_implementer_cannot_write_the_required_chain_itself(make):
@@ -535,7 +548,7 @@ def relay(ctx, metadata):
     return ctx.hooks["pre_tool_call"](tool_name="kanban_request_review", args={"summary": "s", "metadata": metadata})
 
 
-def test_a_same_head_relay_without_a_pr_carries_the_pinned_pr_forward(make, runner):
+def test_a_same_head_relay_without_a_pr_carries_the_pinned_pr_forward(make, kanban):
     impl = make("impl")
     hand_over(impl)
     assert complete(make("qa")) == RELAYED
@@ -567,13 +580,13 @@ def test_a_chain_that_lists_the_implementer_or_repeats_a_reviewer_is_refused(mak
     assert not state_file().exists()
 
 
-def test_the_required_chain_holds_after_the_implementer_profile_loses_its_role(make, runner, home):
+def test_the_required_chain_holds_after_the_implementer_profile_loses_its_role(make, kanban, home):
     home.add("impl", auto_load=REVIEW)
     write_state(FRESH)
     assert complete(make("qa")) == RELAYED
 
 
-def test_a_profile_in_the_pinned_chain_cannot_request_review_even_without_the_review_role(make, runner, home):
+def test_a_profile_in_the_pinned_chain_cannot_request_review_even_without_the_review_role(make, kanban, home):
     home.add("qa", auto_load=IMPLEMENT)
     write_state(FRESH)
     assert hand_over(make("qa", [])) == {
@@ -583,11 +596,11 @@ def test_a_profile_in_the_pinned_chain_cannot_request_review_even_without_the_re
                    "implementer, call kanban_request_changes.",
     }
     assert stored() == FRESH
-    assert runner.calls == []
+    assert kanban.calls == []
 
 
 @pytest.mark.parametrize("broken", ["missing", "unreadable"])
-def test_a_profile_whose_role_cannot_be_read_cannot_request_review(make, runner, home, broken):
+def test_a_profile_whose_role_cannot_be_read_cannot_request_review(make, kanban, home, broken):
     directory = home.root / "profiles" / "impl"
     if broken == "missing":
         (directory / "config.yaml").unlink()
@@ -599,14 +612,14 @@ def test_a_profile_whose_role_cannot_be_read_cannot_request_review(make, runner,
                    "over. Call kanban_block and ask the operator to run `hermes conveyor doctor impl`.",
     }
     assert not state_file().exists()
-    assert runner.calls == []
+    assert kanban.calls == []
 
 
-def test_the_hooks_run_hermes_in_the_workers_own_process(make, runner):
+def test_a_completion_reads_the_card_once_through_the_kanban_layer(make, kanban):
     write_state(FRESH)
     qa = make("qa")
     assert complete(qa) == RELAYED
-    assert runner.calls == [(SHOW, stage_model.TIMEOUT_SECONDS)]
+    assert kanban.calls == [SHOW]
 
 
 def test_with_no_chain_naming_the_own_profile_as_reviewer_is_refused(make):

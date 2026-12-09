@@ -6,21 +6,10 @@ All notable changes to conveyor are listed here, newest first.
 
 Version 0.1.0 is not published yet, so the manifest keeps it.
 
-- Fixed the review model switch. The hooks ran `hermes kanban set-model` through the `terminal` tool, and Hermes refuses every Kanban write from the children of a worker's terminal, so the card never changed model. The hooks now start `hermes kanban` as a child of the worker's own process, which carries no fence marker, with an 8 second timeout.
-- The hooks run `hermes kanban show --json` again after each `set-model`, and count the change only when the card shows the new override.
-- A failed or unconfirmed model change, a `show` that fails, and a board or card name that cannot be used now write one warning line to the log (a category, never an id or a model name) and post the existing comment on the card. A stale run stays silent.
+- Fixed the review model switch. The hooks ran `hermes kanban set-model` through the `terminal` tool, and Hermes refuses every Kanban write from the children of a worker's terminal (they carry `HERMES_DELEGATED_CHILD_CONTEXT`), so the card never changed model. The hooks now write the board's database from the worker's own process, which carries no fence marker, through Hermes's Kanban modules (`hermes_cli.kanban_db_connect.connect` and `hermes_cli.kanban_db.write_txn`, imported when a hook needs them). No hook starts a `hermes kanban` command or uses the `terminal` tool.
+- The check that the calling run is still the card's active run and the write of the model now share one transaction: an `UPDATE` of `model_override` and `provider_override` that also requires `current_run_id`, with the `model_override_set` event and the task-updated notification that `set_model_override` gives. A run that has ended can no longer change the model or leave a state file, and the undo after a failed tool call is armed only by a change that was written. The state file of the first handoff is stored inside the transaction, so a refused write leaves none.
+- The completion check of the review chain reads the card's active run and its runs from the board's database, not from `hermes kanban show --json`.
+- A failed model change (a Kanban layer that cannot be loaded, a board that cannot be opened or stays locked, an archived or missing card, a model or provider that Hermes rejects, a write that fails halfway) writes one warning line to the log (a category, never an id or a model name) and posts the existing comment on the card, and the tool call goes ahead. A stale run stays silent. The connection waits at most 1.5 seconds for a lock.
 - The hooks do nothing in a `delegate_task` child (`ctx.in_delegated_child()`).
-- A review state with a provider and no model is never written to the card.
-- `acceptance/check_model_hook.py`, run by `acceptance/fresh_install.sh`, checks on the installed Hermes that `set-model` is refused under `HERMES_DELEGATED_CHILD_CONTEXT` and works without it, on a throwaway board.
-- `docs/upstream.md` item 15 records the fence and the plugin guide that still tells a hook to use the terminal tool.
-
-## 0.1.0
-
-First version. Not published yet.
-
-- Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.
-- `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles.
-- A review chain: an ordered list of reviewer profiles that review the same card. The implementer's handoff pins the chain and the commit, each approval but the last returns the card to the implementer, and the last approval carries a proof of the full chain.
-- Review on a different model: `review_model` and `review_provider` set the card's model for the review and put the implementer's model back when a reviewer returns the card.
-- A merge queue, off by default: `hermes conveyor merge run` merges an approved pull request at the approved commit after a gitleaks scan, and `hermes conveyor merge status` lists the requests.
-- Acceptance scripts in `acceptance/` that check an install and a live card, and a release check, `acceptance/publish_ready.sh`.
+- `acceptance/check_model_hook.py`, run by `acceptance/fresh_install.sh`, registers this checkout's plugin on a throwaway board of the installed Hermes, with a terminal that carries the fence marker, calls the hooks as Hermes does, and reads the card's model, provider and events back from the board's database.
+- `docs/upstream.md` records the fence, the plugin guide that still tells a hook to use the terminal tool (item 15), and the dependence on Hermes's Kanban modules (items 12 and 14).

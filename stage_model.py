@@ -7,13 +7,15 @@ override is cleared, so each reviewer runs on its own profile's model. Both
 overrides live in one file per card under the Hermes home, because the implementer
 and the reviewer are different profiles and only the implementer's profile reads
 `review_model`. No model decides any of it, and a failed change never stops the
-tool call. Every side effect waits for proof that the calling run is still the
-card's active run, so a stale run changes nothing.
+tool call.
 
-The hook runs inside the worker's own process and starts `hermes kanban` itself. It does
-not use the `terminal` tool: the terminal of a worker is fenced, and Hermes refuses every
-Kanban write that a command run there makes. The fence marker is in the environment of the
-terminal's children only, not in the worker's process.
+The hook runs inside the worker's own process and reaches the board's database
+through Hermes's Kanban layer, in one write transaction: it checks that the calling
+run is still the card's active run, writes the override and the `model_override_set`
+event, and only then commits. A run that lost the card changes nothing and leaves no
+file behind. The hook does not use the `terminal` tool: the terminal of a worker is
+fenced, and Hermes refuses every Kanban write that a command run there makes. The fence
+marker is in the environment of the terminal's children only, not in the worker's process.
 """
 
 from __future__ import annotations
@@ -22,21 +24,22 @@ import json
 import logging
 import os
 import re
-import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional, Protocol
 
 from .doctor import hermes_root
-from .merge import CommandResult
+from .merge import Run
 from .reviewer import REVIEW_TOOL, WORKER_SESSION
 
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
-# Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call.
-# One `show`, one `set-model` and one `show` that confirms it, at this limit, stay under that.
-TIMEOUT_SECONDS = 8
+# Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call. The
+# board's connection waits for a lock this long per attempt, and Hermes retries the start and the end
+# of a write transaction five times, so a hook call stays under that limit.
+BUSY_TIMEOUT_MS = 1500
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 log = logging.getLogger("conveyor")
@@ -137,58 +140,6 @@ def decide_after(tool_name: Any, args: Any, result: Any, settings: Settings, own
     return NOTHING
 
 
-def set_model_argv(board: str, task: str, override: Override) -> list[str]:
-    argv = ["hermes", "kanban", "--board", board, "set-model", task]
-    if not override.model:
-        return argv + ["none"]
-    argv.append(override.model)
-    if override.provider:
-        argv += ["--provider", override.provider]
-    return argv
-
-
-def show_argv(board: str, task: str) -> list[str]:
-    return ["hermes", "kanban", "--board", board, "show", task, "--json"]
-
-
-def parse_override(output: str) -> Optional[Override]:
-    try:
-        task = json.loads(output)["task"]
-        return Override(_text(task.get("model_override")), _text(task.get("provider_override")))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return None
-
-
-def _first_object(text: str) -> Any:
-    decoder = json.JSONDecoder()
-    for start, char in enumerate(text):
-        if char == "{":
-            try:
-                return decoder.raw_decode(text[start:])[0]
-            except ValueError:
-                continue
-    return None
-
-
-def run_is_live(show_output: str, run_id: str) -> Optional[bool]:
-    """Whether `run_id` is the card's active run, from `hermes kanban show --json`; None when unreadable.
-
-    `show --json` has no `current_run_id`. Hermes keeps exactly the active run open
-    (`current_run_id IS NULL` if and only if the run row is terminal), so an open
-    run with this id is the active one.
-    """
-    data = _first_object(show_output)
-    runs = data.get("runs") if isinstance(data, dict) else None
-    if not isinstance(runs, list):
-        return None
-    if not run_id:
-        return False
-    for run in runs:
-        if isinstance(run, dict) and str(run.get("id")) == run_id:
-            return run.get("ended_at") is None
-    return False
-
-
 def state_dir(root: Optional[Path] = None) -> Path:
     return (hermes_root() if root is None else root) / "plugin-data" / "conveyor" / "cards"
 
@@ -225,57 +176,168 @@ def write_state(path: Path, state: State) -> None:
     os.replace(partial, path)
 
 
-Runner = Callable[[list[str], int], Any]
+class BoardError(Exception):
+    """A failure on the board. The message is a fixed category: never an id, a model or text from the board."""
 
 
-def run_local(argv: list[str], timeout: int) -> CommandResult:
-    """Run `argv` as a child of the worker's process, with the worker's environment. Never raises.
+class StateFileError(BoardError):
+    """The implementer's override could not be stored, so the board was left as it was."""
 
-    That environment has no fence marker, so Hermes lets `hermes kanban set-model` write.
-    The exit code is 127 for a missing command and 124 for a timeout or any other failure to run it.
+
+class Status(Enum):
+    WRITTEN = "written"      # the card now carries the target
+    UNCHANGED = "unchanged"  # the card already carried the target, so nothing was written
+    STALE = "stale"          # the calling run is not the card's active run, so nothing was touched
+
+
+@dataclass(frozen=True)
+class Switched:
+    status: Status
+    previous: Override = Override()
+
+
+@dataclass(frozen=True)
+class CardView:
+    """A card as the review chain reads it: whether the calling run is its active run, and its runs in order."""
+    live: bool
+    override: Override
+    runs: tuple[Run, ...]
+
+
+Record = Callable[[Override], None]
+
+
+class Kanban(Protocol):
+    def read(self, board: str, task: str, run_id: str) -> CardView:
+        """Raises `BoardError` when the card cannot be read."""
+
+    def switch(self, board: str, task: str, run_id: str, target: Override,
+               record: Optional[Record] = None) -> Switched:
+        """Set the card's override to `target` when `run_id` is the card's active run, in one transaction.
+
+        `record` gets the override the card had, inside the transaction and after the write: when it raises,
+        the write is rolled back. Raises `BoardError` when the card cannot be written.
+        """
+
+
+def _owns(current: Any, run_id: str) -> bool:
+    return current is not None and run_id.isdigit() and str(current) == run_id
+
+
+class HermesKanban:
+    """The board's database, through the Kanban layer of the Hermes that runs this process.
+
+    Those modules are not a public plugin API, so every one is imported when it is used, and a
+    missing or changed one is a failure of the one call that needed it.
     """
-    try:
-        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                              check=False, stdin=subprocess.DEVNULL)
-    except FileNotFoundError:
-        return CommandResult(127, "", f"command not found: {argv[0]}")
-    except subprocess.TimeoutExpired:
-        return CommandResult(124, "", f"timed out: {argv[0]}")
-    except Exception as error:
-        return CommandResult(124, "", type(error).__name__)
-    return CommandResult(done.returncode, done.stdout, done.stderr)
+
+    @contextmanager
+    def _open(self, board: str) -> Iterator[tuple[Any, Any]]:
+        try:
+            from hermes_cli import kanban_db as kb
+            from hermes_cli import kanban_db_connect as connection
+        except Exception:
+            raise BoardError("the Kanban layer could not be loaded") from None
+        try:
+            conn = connection.connect(board=board)
+        except PermissionError:
+            raise BoardError("the board refuses writes from this process") from None
+        except Exception:
+            raise BoardError("the board could not be opened") from None
+        try:
+            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            yield kb, conn
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def read(self, board: str, task: str, run_id: str) -> CardView:
+        try:
+            with self._open(board) as (kb, conn):
+                card = kb.get_task(conn, task)
+                if card is None:
+                    raise BoardError("the card was not found")
+                runs = tuple(
+                    Run(_text(run.profile), _text(run.outcome),
+                        run.metadata if isinstance(run.metadata, dict) else {}, int(run.id), _text(run.summary))
+                    for run in kb.list_runs(conn, task))
+                return CardView(_owns(card.current_run_id, run_id),
+                                Override(_text(card.model_override), _text(card.provider_override)), runs)
+        except BoardError:
+            raise
+        except Exception:
+            raise BoardError("the card could not be read") from None
+
+    def switch(self, board: str, task: str, run_id: str, target: Override,
+               record: Optional[Record] = None) -> Switched:
+        try:
+            with self._open(board) as (kb, conn):
+                switched = self._write(kb, conn, task, run_id, target, record)
+                if switched.status is Status.WRITTEN:
+                    try:
+                        kb.notify_task_updated(conn, task, ("model_override", "provider_override"))
+                    except Exception:
+                        pass
+                return switched
+        except BoardError:
+            raise
+        except PermissionError:
+            raise BoardError("the board refuses writes from this process") from None
+        except Exception:
+            raise BoardError("the card could not be updated") from None
+
+    @staticmethod
+    def _write(kb: Any, conn: Any, task: str, run_id: str, target: Override, record: Optional[Record]) -> Switched:
+        """What `kanban_db.set_model_override` does, with the run check in the same transaction as the write."""
+        with kb.write_txn(conn):
+            row = conn.execute(
+                "SELECT status, current_run_id, model_override, provider_override FROM tasks WHERE id = ?",
+                (task,)).fetchone()
+            if row is None:
+                raise BoardError("the card was not found")
+            if not _owns(row[1], run_id):
+                return Switched(Status.STALE)
+            if row[0] == "archived":
+                raise BoardError("the card is archived")
+            try:
+                model, provider = kb._validate_model_override(target.model, target.provider)
+            except ValueError:
+                raise BoardError("a provider without a model is not an override") from None
+            previous = Override(_text(row[2]), _text(row[3]))
+            if previous == Override(model or "", provider or ""):
+                return Switched(Status.UNCHANGED, previous)
+            changed = conn.execute(
+                "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ? AND current_run_id = ?",
+                (model, provider, task, int(run_id)))
+            if changed.rowcount != 1:
+                raise BoardError("the card could not be updated")
+            kb._append_event(conn, task, "model_override_set", {"model": model, "provider": provider})
+            if record is not None:
+                record(previous)
+            return Switched(Status.WRITTEN, previous)
 
 
 Commenter = Callable[[str, str], None]
 
 
-def _ran(runner: Runner, argv: list[str]) -> Optional[Any]:
-    outcome = runner(argv, TIMEOUT_SECONDS)
-    return outcome if outcome.returncode == 0 else None
-
-
-def _live_card(runner: Runner, board: str, task: str, run_id: str) -> tuple[Optional[bool], str]:
-    """Whether `run_id` is the card's active run, and the card's `show --json` output.
-
-    The first value is None when the card cannot be read, and False for a stale run.
-    """
-    outcome = _ran(runner, show_argv(board, task))
-    live = run_is_live(outcome.stdout, run_id) if outcome is not None else None
-    return live, outcome.stdout if outcome is not None else ""
-
-
 def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task: str, board: str,
-                     session_source: Any, run_id: str, directory: Path, runner: Runner,
+                     session_source: Any, run_id: str, directory: Path, kanban: Kanban,
                      comment: Commenter) -> Decision:
-    """Change the card's model before the tool call commits, when `run_id` is the card's active run. Never raises."""
+    """Change the card's model before the tool call commits, when `run_id` is the card's active run.
+
+    Returns the decision only when the card was written, which is what the undo after a failed
+    tool call needs. Never raises.
+    """
     try:
         return _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id,
-                                 directory, runner, comment)
+                                 directory, kanban, comment)
     except Exception:
         return NOTHING
 
 
-def _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id, directory, runner, comment):
+def _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id, directory, kanban, comment):
     path = state_path(directory, board, own_task)
     if path is None:
         decision = decide_before(tool_name, args, settings, own_task, session_source, None)
@@ -285,32 +347,27 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
     decision = decide_before(tool_name, args, settings, own_task, session_source, read_state(path))
     if decision.action is Action.NOTHING:
         return decision
-    live, shown = _live_card(runner, board, own_task, run_id)
-    if live is None:
-        _report(comment, own_task, _what(decision.action), "the card could not be read")
-        return NOTHING
-    if not live:
-        return NOTHING
-    if decision.record:
-        current = parse_override(shown)
-        if current is None:
-            _report(comment, own_task, "read the card's current model, so the review model was not set",
-                    "the card's model could not be read")
-            return NOTHING
-        if not decision.target.model and current == Override():
-            return NOTHING
+
+    def store(previous: Override) -> None:
         try:
-            write_state(path, State(current, settings.review))
+            write_state(path, State(previous, settings.review))
         except OSError:
-            _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model",
-                    "the state file could not be written")
-            return NOTHING
-    _change(runner, comment, board, own_task, decision.target, decision.action)
-    return decision
+            raise StateFileError("the state file could not be written") from None
+
+    try:
+        switched = kanban.switch(board, own_task, run_id, decision.target, store if decision.record else None)
+    except StateFileError as error:
+        _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model",
+                str(error))
+        return NOTHING
+    except Exception as error:
+        _report(comment, own_task, _what(decision.action), _category(error))
+        return NOTHING
+    return decision if switched.status is Status.WRITTEN else NOTHING
 
 
 def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Settings, own_task: str, board: str,
-                    session_source: Any, run_id: str, directory: Path, runner: Runner,
+                    session_source: Any, run_id: str, directory: Path, kanban: Kanban,
                     comment: Commenter) -> Decision:
     """Undo `before_tool_call` when the tool call failed. Never raises."""
     try:
@@ -320,33 +377,22 @@ def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Setting
         decision = decide_after(tool_name, args, result, settings, own_task, session_source, read_state(path))
         if decision.action is Action.NOTHING:
             return NOTHING
-        live, _ = _live_card(runner, board, own_task, run_id)
-        if live is None:
-            _report(comment, own_task, _what(decision.action), "the card could not be read")
+        try:
+            switched = kanban.switch(board, own_task, run_id, decision.target)
+        except Exception as error:
+            _report(comment, own_task, _what(decision.action), _category(error))
             return NOTHING
-        if not live:
-            return NOTHING
-        _change(runner, comment, board, own_task, decision.target, decision.action)
-        return decision
+        return decision if switched.status is Status.WRITTEN else NOTHING
     except Exception:
         return NOTHING
 
 
+def _category(error: Exception) -> str:
+    return str(error) if isinstance(error, BoardError) else "the board could not be used"
+
+
 def _what(action: Action) -> str:
     return "switch the card to the review model" if action is Action.SWITCH else "restore the implementer's model"
-
-
-def _change(runner: Runner, comment: Commenter, board: str, task: str, target: Override, action: Action) -> None:
-    """Set the card's override, then read the card again: only a card that shows the target counts as changed."""
-    if target.provider and not target.model:
-        _report(comment, task, _what(action), "a provider without a model is not an override")
-        return
-    if _ran(runner, set_model_argv(board, task, target)) is None:
-        _report(comment, task, _what(action), "set-model failed")
-        return
-    shown = _ran(runner, show_argv(board, task))
-    if shown is None or parse_override(shown.stdout) != target:
-        _report(comment, task, _what(action), "the card does not show the new model")
 
 
 def _report(comment: Commenter, task: str, what: str, why: str) -> None:

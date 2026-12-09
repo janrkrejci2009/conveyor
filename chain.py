@@ -22,15 +22,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .doctor import Role, hermes_root
-from .merge import REQUIRED, Required, parse_card, relay_reason, required_handoff
+from .merge import REQUIRED, Required, relay_reason, required_handoff
 from .reviewer import WORKER_SESSION
-from .stage_model import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, run_is_live, show_argv, tool_succeeded
+from .stage_model import CHANGES_TOOL, SAFE_NAME, Kanban, tool_succeeded
 
 COMPLETE_TOOL = "kanban_complete"
 APPROVED = "approved"
 PROOF_KEY = "conveyor_chain"
 
-Runner = Callable[[list[str], int], Any]
 Dispatch = Callable[[str, dict], Any]
 Roles = Callable[[str], Any]
 
@@ -299,7 +298,7 @@ def _hand_over_again(required: Required) -> dict:
 
 
 def on_completion(tool_name: Any, args: Any, *, profile: Any, session_source: Any, own_task: str, board: str,
-                  run_id: str, directory: Path, runner: Runner, dispatch: Dispatch) -> Optional[dict]:
+                  run_id: str, directory: Path, kanban: Kanban, dispatch: Dispatch) -> Optional[dict]:
     """The pre_tool_call answer for a worker's `kanban_complete` on its own card. Never raises.
 
     The chain in play is the one the implementer's latest handoff run pinned. A card with
@@ -311,14 +310,14 @@ def on_completion(tool_name: Any, args: Any, *, profile: Any, session_source: An
         path = chain_path(directory, board, own_task)
         if path is None:
             return None
-        shown = runner(show_argv(board, own_task), TIMEOUT_SECONDS)
-        live = run_is_live(shown.stdout, run_id) if shown.returncode == 0 else None
-        if live is None:
+        try:
+            card = kanban.read(board, own_task, run_id)
+        except Exception:
             return _block("conveyor could not read the card to check that this run still owns it, so it did not "
                           "complete the card. Call kanban_complete again with the same metadata.")
-        if not live:
+        if not card.live:
             return None
-        required = required_handoff(parse_card(shown.stdout).runs)
+        required = required_handoff(card.runs)
         if required is None:
             return None
         if not required.valid:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Follow the README quick start in a throwaway Hermes home, then check the model hook's `set-model` on a
+# Follow the README quick start in a throwaway Hermes home, then run the model hook against the Kanban layer on a
 # throwaway board. Exit with the code of `hermes conveyor doctor`, or with the code of the model hook check
 # when doctor passes. HOME, HERMES_HOME and HERMES_KANBAN_HOME all point into one temporary
 # directory, so the real Hermes home and the real board are never touched. The commands below are the README's, line for
@@ -65,14 +65,18 @@ status=0
 hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus >&3 2>&4 || status=$?
 echo "doctor exit code: $status" >&3
 
-# The model hook runs `hermes kanban set-model` from the worker's process. A worker's terminal tool carries
-# HERMES_DELEGATED_CHILD_CONTEXT, and Hermes refuses every Kanban write from it. This step proves both on a throwaway
-# board whose root is HERMES_KANBAN_HOME, which Hermes reads before HERMES_HOME.
-echo "step model hook: set-model works from the worker's process and is refused under the fence marker" >&3
+# The model hook writes the card's model into the board's database from the worker's own process. A worker's terminal
+# tool carries HERMES_DELEGATED_CHILD_CONTEXT, and Hermes refuses every Kanban write from it. check_model_hook.py
+# registers this checkout's plugin with a terminal whose commands carry the marker, calls the hooks as Hermes does, and
+# reads the card's model back from a throwaway board whose root is HERMES_KANBAN_HOME, which Hermes reads before
+# HERMES_HOME. It gives the marker to the terminal's children only, as Hermes does: the process of a worker has none,
+# and one in the hook's own process would fence the hook, as it fences a delegate_task child. run_in_hermes.py starts
+# the script in the Python of the Hermes install, where `import hermes_cli` works.
+echo "step model hook: the hooks switch the card's model while the terminal is fenced" >&3
 export HERMES_KANBAN_HOME="$SCRATCH/kanban"
 unset HERMES_KANBAN_DB HERMES_DELEGATED_CHILD_CONTEXT
 hook=0
-python3 acceptance/check_model_hook.py >&3 2>&4 || hook=$?
+python3 acceptance/run_in_hermes.py acceptance/check_model_hook.py >&3 2>&4 || hook=$?
 echo "model hook check exit code: $hook" >&3
 [ "$status" -ne 0 ] && exit "$status"
 exit "$hook"

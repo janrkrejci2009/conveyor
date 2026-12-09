@@ -52,8 +52,7 @@ def register(ctx: PluginContext) -> None:
 
     changed: set[tuple[str, str]] = set()
 
-    def runner(argv, timeout):
-        return stage_model.run_local(argv, timeout)
+    kanban = stage_model.HermesKanban()
 
     def in_delegated_child() -> bool:
         """A delegate_task child shares the worker's process and environment, so it must not take the worker's shortcut."""
@@ -77,7 +76,7 @@ def register(ctx: PluginContext) -> None:
                 session_source=ctx.session_source(),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=stage_model.state_dir(),
-                runner=runner,
+                kanban=kanban,
                 comment=comment,
             )
         except Exception:
@@ -108,7 +107,7 @@ def register(ctx: PluginContext) -> None:
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=chain.chains_dir(),
-                runner=runner,
+                kanban=kanban,
                 dispatch=ctx.dispatch_tool,
             )
         if tool_name != REVIEW_TOOL:

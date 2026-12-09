@@ -1,7 +1,4 @@
 import importlib.util
-import json
-import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -24,44 +21,22 @@ def _load_plugin():
 plugin_module = _load_plugin()
 
 
-def _load_fake_hermes():
-    spec = importlib.util.spec_from_file_location("fake_hermes", ROOT / "tests" / "fake_hermes.py")
+def _load_world():
+    spec = importlib.util.spec_from_file_location("world", ROOT / "tests" / "world.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules["fake_hermes"] = module
+    sys.modules["world"] = module
     spec.loader.exec_module(module)
     return module
 
 
-fake_hermes = _load_fake_hermes()
+world = _load_world()
+STUB = ROOT / "tests" / "hermes_stub"
+STUB_PACKAGES = ("hermes_cli", "agent")
 
 
-class FakeHermes:
-    """A `hermes` command on PATH that answers `kanban show` and `kanban set-model` from `board`, and logs each call."""
+def _stub_module(name):
+    return name in STUB_PACKAGES or name.startswith(tuple(f"{package}." for package in STUB_PACKAGES))
 
-    def __init__(self, directory: Path, monkeypatch):
-        self.board = fake_hermes.Board(directory / "kanban.db")
-        self.log_path = directory / "calls.log"
-        self.log_path.write_text("", encoding="utf-8")
-        bin_dir = directory / "bin"
-        bin_dir.mkdir()
-        command = bin_dir / "hermes"
-        command.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ROOT / "tests" / "fake_hermes.py"}" "$@"\n', encoding="utf-8")
-        command.chmod(0o755)
-        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        monkeypatch.setenv("FAKE_HERMES_DB", str(self.board.path))
-        monkeypatch.setenv("FAKE_HERMES_LOG", str(self.log_path))
-        monkeypatch.delenv(fake_hermes.MARKER, raising=False)
-        self.monkeypatch = monkeypatch
-
-    @property
-    def calls(self) -> list[str]:
-        return [line for line in self.log_path.read_text(encoding="utf-8").splitlines() if line]
-
-    def fence_terminal(self, args) -> str:
-        """The `terminal` tool of a worker: a shell whose children carry the fence marker, as Hermes sets it."""
-        env = {**os.environ, fake_hermes.MARKER: str(self.board.path.parent)}
-        done = subprocess.run(args["command"], shell=True, capture_output=True, text=True, env=env)
-        return json.dumps({"output": done.stdout + done.stderr, "exit_code": done.returncode, "error": None})
 
 ALL_SKILLS = ("implement", "review", "worker-contract")
 
@@ -111,11 +86,30 @@ def plugin():
 
 
 @pytest.fixture
-def hermes(tmp_path, monkeypatch):
-    """A fake `hermes` on PATH and the board behind it. Nothing in the test touches a real Kanban board."""
-    directory = tmp_path / "fake-hermes"
-    directory.mkdir()
-    return FakeHermes(directory, monkeypatch)
+def stub(monkeypatch):
+    """The stand-in Kanban layer in `tests/hermes_stub` is what `import hermes_cli` finds, and no real one is."""
+    for name in [name for name in sys.modules if _stub_module(name)]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.syspath_prepend(str(STUB))
+    monkeypatch.delenv(world.MARKER, raising=False)
+    before = set(sys.modules)
+    yield
+    for name in set(sys.modules) - before:
+        if _stub_module(name):
+            del sys.modules[name]
+
+
+@pytest.fixture
+def board(stub, tmp_path, monkeypatch):
+    """A board whose database the hooks reach through the stand-in Kanban layer.
+
+    The environment is a worker's: `HERMES_KANBAN_DB` pins the board, and the fence marker is not set,
+    as in the process of a real worker. Nothing in the test touches a real Kanban board.
+    """
+    kanban = world.Board(tmp_path / "kanban" / "kanban.db")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kanban.path))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kanban-home"))
+    return kanban
 
 
 @pytest.fixture

@@ -267,12 +267,17 @@ def test_every_setting_the_code_reads_is_in_the_manifest():
 
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
-    for phrase in ("hermes kanban show --json", "hermes kanban set-model", "kanban_request_changes tool through ctx.dispatch_tool",
+    for phrase in ("hermes kanban show --json", "kanban_request_changes tool through ctx.dispatch_tool",
                    "plugin-data/conveyor/chains/", "plugin-data/conveyor/cards/", "plugin-data/conveyor/merge-queue/",
                    "kanban_comment", "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
-                   "hermes kanban comment", "gh pr merge --disable-auto", "8 second", "still the card's active run"):
+                   "hermes kanban comment", "gh pr merge --disable-auto", "still the card's active run",
+                   "inside the worker's own process", "hermes_cli.kanban_db and hermes_cli.kanban_db_connect",
+                   "never through the terminal tool or a `hermes kanban` command", "1.5 seconds",
+                   "model_override_set event", "one UPDATE of the model and provider override that also requires "
+                   "that active run"):
         assert phrase in text, phrase
-    for gone in ("kanban request-changes", "kanban request-review"):
+    for gone in ("kanban request-changes", "kanban request-review", "hermes kanban set-model", "8 second",
+                 "as a child of the worker's own process"):
         assert gone not in text, gone
 
 
