@@ -273,6 +273,7 @@ def worker(plugin, home, monkeypatch, repo):
     monkeypatch.setenv("HERMES_HOME", str(home.root))
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "shop")
+    monkeypatch.setattr(plugin.stage_model, "before_tool_call", lambda *a, **k: plugin.stage_model.NOTHING)
     home.add("impl", auto_load=["conveyor:worker-contract", "conveyor:implement"])
 
     def build(body=None, **settings):

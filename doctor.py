@@ -49,6 +49,7 @@ class ProfileFacts:
     not_lists: tuple[str, ...] = ()
     model: str = ""
     provider: str = ""
+    review_model: str = ""
     merge_enabled: bool = False
 
 
@@ -110,13 +111,19 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
 def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
     if not facts.model:
         return []
+    if facts.review_model:
+        if facts.review_model == facts.model:
+            return [Finding(Level.WARNING, "same-model-review",
+                            f"review_model `{facts.review_model}` is the model this profile implements with, "
+                            "so every review runs on the implementer's model.")]
+        return []
     findings = []
     for entry, reviewer in zip(facts.review_chain, reviewers):
         if reviewer.config_found and not same_profile(entry, facts.name) \
                 and (reviewer.model, reviewer.provider) == (facts.model, facts.provider):
             findings.append(Finding(Level.WARNING, "same-model-review",
                                     f"review_chain lists `{entry}`, which runs on the same model as this profile "
-                                    f"(`{facts.model}`). Give `{entry}` a different `model.default`."))
+                                    f"(`{facts.model}`). Give `{entry}` a different `model.default`, or set `review_model`."))
     return findings
 
 
@@ -215,6 +222,7 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         not_lists=tuple(not_lists),
         model=text(_section(model, "default")),
         provider=text(_section(model, "provider")),
+        review_model=text(_section(config, "plugins", "entries", PLUGIN, "settings", "review_model")),
         merge_enabled=_section(config, "plugins", "entries", PLUGIN, "settings", "merge_enabled") is True,
     )
 

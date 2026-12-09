@@ -145,18 +145,34 @@ def warnings(home, name):
     return [(f.level.value, f.code, f.message) for f in report.findings]
 
 
-def test_reviewer_on_the_implementers_model_warns(home):
+def test_reviewer_on_the_implementers_model_warns_when_review_model_is_empty(home):
     home.add("impl", auto_load=IMPLEMENT, review_chain=["qa", "sec"], model="sonnet", provider="anthropic")
     home.add("qa", auto_load=REVIEW, model="sonnet", provider="anthropic")
     home.add("sec", auto_load=REVIEW, model="gpt-x", provider="openai-codex")
     assert warnings(home, "impl") == [("warning", "same-model-review",
         "review_chain lists `qa`, which runs on the same model as this profile (`sonnet`). "
-        "Give `qa` a different `model.default`.")]
+        "Give `qa` a different `model.default`, or set `review_model`.")]
 
 
 def test_same_model_name_on_another_provider_does_not_warn(home):
     home.add("impl", auto_load=IMPLEMENT, review_chain=["qa"], model="sonnet", provider="anthropic")
     home.add("qa", auto_load=REVIEW, model="sonnet", provider="other")
+    assert warnings(home, "impl") == []
+
+
+def test_review_model_equal_to_the_implementers_model_warns_once(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["qa", "sec"], model="sonnet", provider="anthropic",
+             review_model="sonnet")
+    home.add("qa", auto_load=REVIEW, model="sonnet", provider="anthropic")
+    home.add("sec", auto_load=REVIEW, model="sonnet", provider="anthropic")
+    assert warnings(home, "impl") == [("warning", "same-model-review",
+        "review_model `sonnet` is the model this profile implements with, so every review runs on the implementer's model.")]
+
+
+def test_review_model_that_differs_gives_no_warning_even_when_reviewers_share_the_model(home):
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["qa"], model="sonnet", provider="anthropic",
+             review_model="gpt-x")
+    home.add("qa", auto_load=REVIEW, model="sonnet", provider="anthropic")
     assert warnings(home, "impl") == []
 
 

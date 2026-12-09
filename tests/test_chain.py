@@ -4,7 +4,7 @@ import subprocess
 import pytest
 
 from conftest import terminal_result
-from conveyor import chain, doctor, merge
+from conveyor import chain, doctor, merge, stage_model
 
 SHA = "a" * 40
 NEW_SHA = "b" * 40
@@ -180,23 +180,23 @@ def test_a_two_reviewer_card_relays_through_the_implementer_and_merges(make, run
 
     assert hand_over(impl) == fill("qa")
     assert stored() == FRESH
-    assert runner.argvs == []
+    assert runner.argvs == [SHOW]
 
     assert complete(qa) == RELAYED
     assert qa.dispatched == [("kanban_request_changes", {"task_id": "t_1", "reason": REASON})]
-    assert runner.argvs == [SHOW]
+    assert runner.argvs == [SHOW, SHOW]
     assert stored() == AFTER_QA
 
     assert hand_over(impl) == fill("sec")
     assert stored() == AFTER_QA
-    assert runner.argvs == [SHOW]
+    assert runner.argvs == [SHOW, SHOW, SHOW]
 
     final = complete(sec)
     assert final == {"action": "modify", "args": {"metadata": {
         "review_outcome": "approved", "approved_head_sha": SHA,
         "conveyor_chain": {"chain": ["qa", "sec"], "head_sha": SHA, "approvals": ["qa", "sec"]}}}}
     assert sec.dispatched == []
-    assert runner.argvs == [SHOW, SHOW]
+    assert runner.argvs == [SHOW, SHOW, SHOW, SHOW]
 
     shown = merge.parse_card(json.dumps({
         "task": {"id": "t_1", "status": "done"},
@@ -457,18 +457,25 @@ def test_a_return_leaves_the_chain_state_unchanged(make, runner):
     assert runner.calls == []
 
 
-def test_completing_the_card_deletes_the_chain_file(make):
+def test_completing_the_card_deletes_the_chain_file_even_when_the_model_cleanup_fails(make, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(stage_model, "forget_card", broken)
     write_state(AFTER_QA)
     make("sec").hooks["kanban_task_completed"](task_id="t_1", board="shop", run_id=3)
     assert not state_file().exists()
 
 
-def test_a_failing_chain_cleanup_logs_one_warning(make, monkeypatch, caplog):
+def test_the_model_cleanup_still_runs_when_the_chain_cleanup_fails(make, monkeypatch, caplog):
     def broken(*a, **k):
         raise OSError("disk")
     monkeypatch.setattr(chain, "forget_card", broken)
+    cards = stage_model.state_dir()
+    cards.mkdir(parents=True)
+    (cards / "shop--t_1.json").write_text("{}")
     with caplog.at_level("WARNING", logger="conveyor"):
         make("sec").hooks["kanban_task_completed"](task_id="t_1", board="shop", run_id=3)
+    assert not (cards / "shop--t_1.json").exists()
     assert [r.getMessage() for r in caplog.records] == [
         "conveyor: review-chain cleanup failed for board=shop card=t_1 run=3: OSError"]
 
@@ -487,8 +494,8 @@ def test_a_profile_with_no_chain_is_left_alone(make, runner):
     assert complete(ctx) is None
     assert not state_file().exists()
     assert ctx.dispatched == []
-    assert runner.calls == [(SHOW, 12)]
-    assert ctx.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}]
+    assert runner.calls == [(SHOW, 12), (SHOW, 12)]
+    assert ctx.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}] * 2
 
 
 @pytest.mark.parametrize("extra", [{}, {"reviewer": "sec"}])

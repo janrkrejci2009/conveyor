@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, gates, kanban, merge
+from . import chain, checkout, doctor, gates, kanban, merge, stage_model
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -55,7 +55,31 @@ def register(ctx: PluginContext) -> None:
     for name, path in skill_files().items():
         ctx.register_skill(name, path)
 
-    runner = kanban.terminal_runner(ctx.dispatch_tool)
+    def comment(task: str, body: str) -> None:
+        ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
+
+    changed: set[tuple[str, str]] = set()
+    runner = stage_model.terminal_runner(ctx.dispatch_tool)
+
+    def stage(call, tool_name, args, *extra) -> stage_model.Decision:
+        try:
+            return call(
+                tool_name, args, *extra,
+                settings=stage_model.read_settings(ctx.get_config),
+                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                session_source=ctx.session_source(),
+                run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
+                directory=stage_model.state_dir(),
+                runner=runner,
+                comment=comment,
+            )
+        except Exception:
+            return stage_model.NOTHING
+
+    def remember(tool_name, decision) -> None:
+        if decision.action is not stage_model.Action.NOTHING:
+            changed.add((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
 
     def roles(profile: str) -> list:
         facts = doctor.read_profile(doctor.hermes_root(), profile)
@@ -64,6 +88,9 @@ def register(ctx: PluginContext) -> None:
         return doctor.roles_of(facts)
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
+        if tool_name == stage_model.CHANGES_TOOL:
+            remember(tool_name, stage(stage_model.before_tool_call, tool_name, args))
+            return None
         if tool_name == chain.COMPLETE_TOOL:
             return chain.on_completion(
                 tool_name, args,
@@ -102,6 +129,10 @@ def register(ctx: PluginContext) -> None:
         if handoff and handoff.get("action") == "block":
             return handoff
         directive = handoff or directive
+        final = dict(args) if isinstance(args, dict) else {}
+        if directive and directive.get("action") == "modify":
+            final.update(directive.get("args") or {})
+        remember(tool_name, stage(stage_model.before_tool_call, tool_name, final))
         return directive
 
     def read_card():
@@ -136,6 +167,10 @@ def register(ctx: PluginContext) -> None:
                 chain.after_handoff(args, result, review_chain=chain.read_setting(ctx.get_config), **chain_scope())
             except Exception as error:
                 log.warning("conveyor: review chain handoff failed: %s", type(error).__name__)
+        if tool_name in (REVIEW_TOOL, stage_model.CHANGES_TOOL) and \
+                (os.environ.get("HERMES_KANBAN_TASK", ""), tool_name) in changed:
+            changed.discard((os.environ.get("HERMES_KANBAN_TASK", ""), tool_name))
+            stage(stage_model.after_tool_call, tool_name, args, result)
         return None
 
     def on_task_completed(task_id=None, profile_name=None, board=None, run_id=None, **kwargs):
@@ -145,6 +180,10 @@ def register(ctx: PluginContext) -> None:
 
         name = (board.strip() if isinstance(board, str) else "") or os.environ.get("HERMES_KANBAN_BOARD", "")
         task = task_id.strip() if isinstance(task_id, str) else ""
+        try:
+            stage_model.forget_card(stage_model.state_dir(), name, task)
+        except Exception as error:
+            warn("stage-model cleanup", error)
         try:
             chain.forget_card(chain.chains_dir(), name, task)
         except Exception as error:

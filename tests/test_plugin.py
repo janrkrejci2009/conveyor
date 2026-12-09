@@ -201,14 +201,33 @@ def test_completion_enqueues_a_merge_only_when_enabled(plugin, tmp_path, monkeyp
     assert queued(tmp_path) == ["shop--t_1--7.json"]
 
 
-def test_completion_logs_one_warning_when_the_chain_cleanup_fails(plugin, tmp_path, monkeypatch, caplog):
+def test_completion_still_enqueues_when_the_state_cleanup_fails(plugin, tmp_path, monkeypatch):
     def broken(*a, **k):
         raise OSError("disk")
-    monkeypatch.setattr(plugin.chain, "forget_card", broken)
+    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
+    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
+    assert queued(tmp_path) == ["shop--t_1.json"]
+
+
+def test_completion_still_cleans_the_state_when_the_enqueue_fails(plugin, tmp_path, monkeypatch):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(plugin.merge, "enqueue", broken)
+    card = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "cards"
+    card.mkdir(parents=True)
+    (card / "shop--t_1.json").write_text("{}")
+    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
+    assert not (card / "shop--t_1.json").exists()
+
+
+def test_completion_logs_one_warning_when_the_cleanup_fails(plugin, tmp_path, monkeypatch, caplog):
+    def broken(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
     with caplog.at_level("WARNING", logger="conveyor"):
         completed_hooks(plugin, monkeypatch, {})(task_id="t_1", board="shop", run_id=7)
     assert [r.getMessage() for r in caplog.records] == [
-        "conveyor: review-chain cleanup failed for board=shop card=t_1 run=7: OSError"]
+        "conveyor: stage-model cleanup failed for board=shop card=t_1 run=7: OSError"]
 
 
 def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, monkeypatch, caplog):
@@ -223,7 +242,7 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
     assert caplog.records[0].name == "conveyor"
 
 
-SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
+SETTING_TYPES = {"review_chain": "list", "review_model": "str", "review_provider": "str", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool"}
 
@@ -242,16 +261,16 @@ def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
 
 def test_every_setting_the_code_reads_is_in_the_manifest():
     read = set()
-    for name in ("__init__.py", "chain.py", "merge.py"):
+    for name in ("__init__.py", "chain.py", "stage_model.py", "merge.py"):
         read |= set(re.findall(r'\bget(?:_config)?\("([a-z_]+)", default=', (ROOT / name).read_text(encoding="utf-8")))
     assert read == set(MANIFEST["config_schema"])
 
 
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
-    for phrase in ("hermes kanban show --json", "kanban_request_changes tool through ctx.dispatch_tool",
-                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/",
-                   "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
+    for phrase in ("hermes kanban show --json", "hermes kanban set-model", "kanban_request_changes tool through ctx.dispatch_tool",
+                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/cards/", "plugin-data/conveyor/merge-queue/",
+                   "kanban_comment", "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
     for gone in ("kanban request-changes", "kanban request-review"):
