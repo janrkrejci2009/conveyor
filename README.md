@@ -1,6 +1,6 @@
 # conveyor
 
-conveyor is for people who run Hermes agents on their repositories and want each change delivered with no human in the session. It runs software work through the Hermes Agent Kanban: one card per delivery, reviewed in order by different profiles on different models, and merged at the approved commit when you turn the merge queue on. Where pstack teaches one agent how to work inside a session, conveyor runs that work between agents, so a reviewer on a different model can check what the implementer built.
+conveyor is for people who run Hermes agents on their repositories and want each change delivered with no human in the session. It runs software work through the Hermes Agent Kanban: one card per delivery, written with its tests and its proofs before work starts, reviewed in order by different profiles on different models, and merged at the approved commit when you turn the merge queue on. Each step starts when the one before it ends, from a Kanban event, with no cron. Where pstack teaches one agent how to work inside a session, conveyor runs that work between agents, so a reviewer on a different model can check what the implementer built.
 
 ## Quick start
 
@@ -100,14 +100,16 @@ The example uses one big subscription and one small one. Claude, the big one, ru
 
     ```bash
     cat > brief.md <<'EOF'
-    GOAL        apply_discount rejects a percent outside the range 0 to 100.
-    SCOPE       pricing.py and tests/test_pricing.py. No other file.
+    GOAL           apply_discount rejects a percent outside the range 0 to 100.
+    SCOPE          pricing.py
+    OUT OF SCOPE   Every other file, and the tests in tests/.
     ACCEPTANCE
-    - apply_discount(200, 101) raises ValueError.
-    - apply_discount(200, -1) raises ValueError.
-    - apply_discount(200, 25) still returns 150.
-    VERIFY      python3 -m unittest discover -s tests -v
-    CONTEXT     A 150 percent coupon produced a negative price. The base branch is main.
+    - apply_discount(200, 101) raises ValueError. Proof: python3 -c "from pricing import apply_discount; apply_discount(200, 101)"; expect a ValueError traceback and exit code 1.
+    - apply_discount(200, 25) still returns 150. Proof: python3 -c "from pricing import apply_discount; print(apply_discount(200, 25))"; expect 150.
+    FAKES          None: the function calls no outside service.
+    TESTS          <sha of the first commit of the branch, which holds the failing tests>
+    VERIFY         python3 -m unittest discover -s tests -v
+    CONTEXT        A 150 percent coupon produced a negative price. The base branch is main.
     EOF
 
     hermes kanban create "Reject discounts outside 0 to 100" \
@@ -115,9 +117,18 @@ The example uses one big subscription and one small one. Claude, the big one, ru
       --workspace "worktree:/absolute/path/to/your/repo" --branch card/discount-guard
     ```
 
-    Hermes creates the worktree and the branch at the repository's current HEAD, not at the base the brief names, so check out the base branch first. To use a worktree you already created, pass `--workspace "dir:/absolute/path/to/worktree"` and leave out `--branch`. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor returns the card to the implementer for a short relay run, which hands it to reviewer-opus. That approving run shows the outcome `changes_requested` on the card, because it is a return; its reason starts with `conveyor: approved by`. The card is done when reviewer-opus approves.
+    Hermes creates the worktree and the branch at the repository's current HEAD, not at the base the brief names, so check out the base branch first. Before the card runs, the Architect commits the failing tests in that worktree as the first commit of the branch, and puts that commit's sha in `TESTS`. To use a worktree you already created, pass `--workspace "dir:/absolute/path/to/worktree"` and leave out `--branch`. Follow the card with `hermes kanban list`, and read one card with `hermes kanban show <task_id>`. The card goes to reviewer-gpt first. After it approves, conveyor returns the card to the implementer for a short relay run, which hands it to reviewer-opus. That approving run shows the outcome `changes_requested` on the card, because it is a return; its reason starts with `conveyor: approved by`. The card is done when reviewer-opus approves.
 
-11. Optional: merge approved pull requests. This does nothing until you set `merge_enabled`, list your repository in `merge_repos`, and schedule `hermes conveyor merge run`. It needs `gh` logged in and `gitleaks` on the `PATH`. [docs/merge.md](docs/merge.md) gives the settings and the launchd, systemd, and Hermes cron schedules.
+11. Optional: merge approved pull requests. The merge runs on the Kanban dispatch tick of the gateway, so conveyor must be enabled in the profile that launched the gateway (the default profile in this example), and a reviewer's completion queues the request, so the last reviewer needs `merge_enabled` too. Nothing is scheduled. It needs `gh` logged in and `gitleaks` on the `PATH`. [docs/merge.md](docs/merge.md) gives the settings.
+
+    ```bash
+    hermes plugins install "file://$PWD" --enable
+    hermes config set plugins.entries.conveyor.settings.merge_enabled true
+    hermes config set plugins.entries.conveyor.settings.merge_repos '["acme/shop"]'
+    hermes -p reviewer-opus config set plugins.entries.conveyor.settings.merge_enabled true
+    ```
+
+    Restart the gateway after the change, so its dispatcher loads the plugin.
 
 ## How the parts fit
 
@@ -126,8 +137,8 @@ A profile is a role. A card is a task.
 | Part | Holds |
 |---|---|
 | Profile | The role skills, in `skills.auto_load`. Tools and permissions. |
-| Card | The brief in the card body. The model and the provider, in the card's native fields. |
-| Plugin | The skills, the doctor check, the review chain, the review model, and the merge queue. |
+| Card | The brief in the card body. No model: each run uses its profile's model. |
+| Plugin | The skills, the doctor check, the review chain, the handoff checks, the escalation, and the merge queue. |
 
 One card goes through both roles. The implementer profile works the card and calls `kanban_request_review`. Hermes moves the card to the reviewer profile, and the reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`.
 
@@ -135,41 +146,53 @@ The role lives in the profile, not on the card. Hermes passes a card's `skills` 
 
 ## Write a card
 
-The card body is the brief. A worker cannot ask you a question, so the brief has to answer it.
+The card body is the brief, and the Architect writes it with the tests. A card is ready only when the brief has every field below, and the implementer blocks the card back to the Architect when one is missing or empty. A worker cannot ask you a question, so the brief has to answer it.
 
 ```text
-GOAL        apply_discount rejects a percent outside the range 0 to 100.
-SCOPE       pricing.py and tests/test_pricing.py. No other file.
+GOAL           apply_discount rejects a percent outside the range 0 to 100.
+SCOPE          pricing.py
+OUT OF SCOPE   Every other file, and the tests in tests/.
 ACCEPTANCE
-- apply_discount(200, 101) raises ValueError.
-- apply_discount(200, -1) raises ValueError.
-- apply_discount(200, 25) still returns 150.
-VERIFY      python3 -m unittest discover -s tests -v
-CONTEXT     Bug report: a 150 percent coupon produced a negative price. The base branch is main.
+- apply_discount(200, 101) raises ValueError. Proof: python3 -c "from pricing import apply_discount; apply_discount(200, 101)"; expect a ValueError traceback and exit code 1.
+- apply_discount(200, 25) still returns 150. Proof: python3 -c "from pricing import apply_discount; print(apply_discount(200, 25))"; expect 150.
+FAKES          None: the function calls no outside service.
+TESTS          3f9c2ab the first commit of the branch, with the failing tests
+VERIFY         python3 -m unittest discover -s tests -v
+CONTEXT        Bug report: a 150 percent coupon produced a negative price. The base branch is main.
 ```
 
 | Field | Required | Meaning |
 |---|---|---|
 | `GOAL` | Yes | The outcome, in one sentence. |
-| `ACCEPTANCE` | Yes | Checkable criteria, one per line. |
+| `SCOPE` | Yes | Paths the worker may write. |
+| `OUT OF SCOPE` | Yes | Paths and behavior the worker must leave alone. |
+| `ACCEPTANCE` | Yes | One criterion per line. Each has its proof: the command to run on this Mac and the result to expect. |
+| `FAKES` | Yes | The mock or fake that stands in for each outside dependency (an account, a key, a service), or that building it is part of the card. `None` when there is no dependency. |
+| `TESTS` | Yes | The sha of the Architect's commit with the failing acceptance tests: the first commit of the card's branch. |
 | `VERIFY` | Yes, unless the repository's `AGENTS.md` names a verification command | Exact commands that prove the work. |
-| `SCOPE` | No | Paths the worker may write. |
 | `CONTEXT` | No | Pointers to files, pull requests, and parent cards. |
 | `REVIEWER` | No | The profile that reviews this card. With `review_chain` set, it must be the chain's next reviewer. |
 | `FORBIDDEN` | No | Bans for this card. |
 
-A worker blocks a card whose brief has no `GOAL` or no `ACCEPTANCE`.
-
-Create the card with the native command. The model is a field of the card, so one profile can run different models on different cards. The card also has a reasoning effort field, but no `hermes kanban` command or Kanban tool sets it after the card exists, so conveyor does not manage it.
+The card names no model: each run uses the model of the profile that runs it. The card also has a reasoning effort field, but no `hermes kanban` command or Kanban tool sets it after the card exists, so conveyor does not manage it.
 
 ```bash
 hermes kanban create "Reject discounts outside 0 to 100" \
 	--body-file brief.md --assignee implementer \
-	--workspace "worktree:/path/to/repo" --branch card/discount-guard \
-	--model <model> --provider <provider>
+	--workspace "worktree:/path/to/repo" --branch card/discount-guard
 ```
 
 Replace `/path/to/repo` with the absolute path of the repository. Hermes starts a new worktree at that repository's current `HEAD`, not at the base the brief names, so check out the base in the repository first. Without a path, Hermes uses the board's `default_workdir`, and it fails to start the card when the board has none.
+
+## From card to merge
+
+Each step starts from an event of the Kanban, never from a timer.
+
+1. The Architect writes the brief and commits the failing tests as the first commit of the branch.
+2. The implementer checks the brief, makes the tests pass, and runs each proof on this Mac, with a mock or fake for what it cannot reach. It hands the card over with the proof of every criterion. conveyor refuses the handoff when a proof is missing, when `not_verified` holds an acceptance criterion, or when a file of the Architect's commit changed. A wrong test is not edited: the implementer blocks the card back to the Architect with the reason.
+3. Each reviewer runs the same proofs again and checks that the Architect's files are untouched. See [docs/review-chain.md](docs/review-chain.md).
+4. The third real return of a card (a return that is not the relay between two reviewers) is not made: the reviewer blocks the card for the Architect, who decides to raise the model or to rewrite the brief, the tests, or the split of the card. To raise the model, the Architect runs `hermes kanban set-model <card> <model> --provider <provider>`, once per card. conveyor keeps that model and applies it to the implementer's rounds only: it sets it when the dispatcher claims the card for an implementer, and clears it when the card leaves the implementer, so every reviewer runs on its own profile's model. The Architect needs conveyor enabled in its profile, so the hook sees the change.
+5. When the last reviewer approves, the next dispatch tick merges the pull request, retries a GitHub failure on the tick after, and fast-forwards the local checkout. See [docs/merge.md](docs/merge.md).
 
 ## Choosing a method
 
@@ -212,15 +235,15 @@ Both role skills end with a Kanban call whose `metadata` a reader can check agai
 |---|---|---|
 | `branch`, `base`, `head_sha` | Implementer | The card's branch, its base, and the commit at handoff. |
 | `verify` | Both | Each `VERIFY` command the worker ran, with its exit code. |
-| `acceptance` | Implementer | One line per criterion, with the test or command that satisfies it. |
-| `not_verified` | Both | Each thing the worker could not check, with the reason. |
+| `acceptance` | Implementer | One object per `ACCEPTANCE` criterion: `criterion`, `command` (the proof it ran on this Mac), `exit_code`, `output`. |
+| `not_verified` | Both | Each thing the worker could not check, with the reason. It never holds an acceptance criterion. |
 | `review_outcome`, `approved_head_sha` | Reviewer | The verdict and the commit the reviewer approved. |
 
 ## Doctor findings
 
 `hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile in the `review_chain` of one of them. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
 
-A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
+A profile with no role skill passes when its `merge_enabled` is `true`: it is the profile that launched the gateway and only merges. A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
 | Code | Level | Meaning |
 |---|---|---|
@@ -239,7 +262,7 @@ A missing `skills.auto_load` skill does not stop a Hermes worker. The worker sta
 | `reviewer-without-role` | error | An entry of `review_chain` names a profile whose one role is not `review`. |
 | `reviewer-broken` | error | An entry of `review_chain` names a review profile that has errors of its own. The message lists their codes. |
 | `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
-| `same-model-review` | warning | A review would run on the model that implemented the card: `review_model` equals the implementer's `model.default`, or, with `review_model` empty, a `review_chain` entry has the implementer's model and provider. |
+| `same-model-review` | warning | A `review_chain` entry has the implementer's model and provider, so that review runs on the model that implemented the card. |
 | `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
@@ -262,21 +285,18 @@ When the implementer profile sets no `review_chain`, a call that names a reviewe
 
 A return by any reviewer goes to the implementer. A new `head_sha` at the next handoff starts the chain again at the first reviewer, and the same `head_sha` keeps the approvals already given. To keep a card with one specific reviewer, put `REVIEWER` in the brief. See [docs/review-chain.md](docs/review-chain.md).
 
-## Review on a different model
-
-Set `review_model` (and optionally `review_provider`) in the implementer profile, and conveyor changes the card's model override before `kanban_request_review` commits and puts the implementer's override back before `kanban_request_changes` commits. With `review_model` empty, conveyor clears a pinned override for the review, so each reviewer runs on its own profile's model. Every change first checks that the calling run is still the card's active run, so a stale run changes nothing. See [docs/review-model.md](docs/review-model.md).
-
 ## Merge queue
 
-When a reviewer completes a card, conveyor can queue a merge request, and `hermes conveyor merge run` merges the pull request at the commit the reviewer approved. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. The queue also requires the chain proof: the last reviewer's completion must carry `conveyor_chain`, which conveyor adds only to a card that went through a `review_chain` or a named reviewer. A card whose implementer handed it over with no `review_chain` and no named reviewer has no required chain, and the queue rejects it with `no-handoff`. A card whose proof does not match the required chain is rejected with `chain-incomplete`. See [docs/merge.md](docs/merge.md).
+When a reviewer completes a card, conveyor queues a merge request. On each Kanban dispatch tick of the gateway, conveyor starts one pass of the queue on a background thread, and the pass merges the pull request at the commit the reviewer approved. A GitHub failure stays queued, and the next tick tries again. It does nothing until a human sets `merge_enabled` and lists the repository in `merge_repos`. The queue also requires the chain proof: the last reviewer's completion must carry `conveyor_chain`, which conveyor adds only to a card that went through a `review_chain` or a named reviewer. A card whose proof does not match the required chain is rejected with `chain-incomplete`. After a merge, conveyor fetches the card's repository and fast-forwards its local base branch when that branch is checked out, clean, and holds no commit of its own. Otherwise it comments on the card why it did not. See [docs/merge.md](docs/merge.md).
 
 ## What conveyor does on your machine
 
-- In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and every `kanban_complete`, to check that the run is still the card's active run. When `show` fails, the worker's completion is blocked and the worker is asked to call again, on cards that have no review chain too. When the profile or the card calls for it, they also run `hermes kanban set-model`. The hooks run each `hermes kanban` command through Hermes's `terminal` tool with `ctx.dispatch_tool`, the way the Hermes plugin guide says a hook runs a `hermes` subcommand, with a 12 second timeout. A failed model change posts one `kanban_comment` on the card.
+- In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and every `kanban_complete`, to read the card: its brief, its runs, and whether the run is still the active one. When `show` fails, the worker's call is blocked and the worker is asked to call again. The hooks run each `hermes kanban` command through Hermes's `terminal` tool with `ctx.dispatch_tool`, with a 12 second timeout. On a handoff they also run `git` in the card's workspace, read-only, to compare the Architect's tests commit with the commit handed over.
 - When a reviewer that is not the last in a `review_chain` approves, conveyor calls the native `kanban_request_changes` tool through the plugin API to return the card to the implementer, and blocks that approval.
-- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one model file per card (`cards/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
+- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one escalation model per card that got one (`escalations/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
+- The hooks `kanban_task_claimed`, `kanban_task_blocked`, `on_kanban_task_updated` and `on_kanban_worker_spawned` read and write a card's model override through the Hermes Kanban Python API, in the process that fires them, and only for a card that has an escalation model. A failed write is logged, and the next claim or exit repeats it.
 - `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
-- `hermes conveyor merge run` runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch. It starts these commands itself, because it is a command you run and not a hook. When `gh pr view` reports a merged head other than the approved commit, it records `head-changed` and deletes and comments nothing. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls are the only network access conveyor makes.
+- Each merge pass runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch, then `git` in the card's checkout (`fetch`, and a fast-forward only when it is safe). The pass is started by the dispatch tick hook, on a thread of the gateway. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls and `git fetch` are the only network access conveyor makes.
 - The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says so. No skill tells a worker to merge.
 
 ## Upstream notes
@@ -288,7 +308,7 @@ When a reviewer completes a card, conveyor can queue a merge request, and `herme
 | Command | Does |
 |---|---|
 | `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error or when it finds no profile. |
-| `hermes conveyor merge run [--dry-run] [--json]` | Processes the pending merge requests. Exits 1 when one is rejected or failed. |
+| `hermes conveyor merge dry-run [--json]` | Prints what the next merge pass would do. Runs no `gh` and moves no file. |
 | `hermes conveyor merge status [--json]` | Lists pending, done, and failed merge requests. |
 
 `hermes conveyor` with no subcommand prints a usage line and exits 2.
@@ -301,11 +321,12 @@ The skills are instructions, and a worker acts on them with the tools and permis
 
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.
 - The review chain ran end to end on three live cards with two reviewers each. On the last one, which ran with the required-chain check and the reviewer refusal, the second reviewer returned the card once, the implementer relayed it at the same commit, and the merge queue merged the pull request at the approved commit. The terminal-tool runner, the merge queue's check of each earlier approval's return run and of the merged head, and the refusal of a chain that lists its implementer or a reviewer twice came after that card and have run under tests only. See [docs/review-chain.md](docs/review-chain.md).
-- The hooks run `hermes` through the profile's `terminal` tool, so a profile whose terminal backend has no `hermes` CLI on its PATH, such as a container backend, cannot read its card: conveyor then refuses its completions and changes no model.
+- The hooks run `hermes` through the profile's `terminal` tool, so a profile whose terminal backend has no `hermes` CLI on its PATH, such as a container backend, cannot read its card: conveyor then refuses its handoffs, returns and completions.
 - conveyor does not set a card's reasoning effort. No Hermes command or tool changes it after the card is created.
-- The review model switch needs `plugins.hook_callback_timeout` at 30 seconds or more. See [docs/review-model.md](docs/review-model.md).
+- The handoff check runs `show` and a few `git` commands inside the 30 second limit that Hermes sets on a `pre_tool_call` hook (`plugins.hook_callback_timeout`).
+- The escalation model reaches the worker because the worker reads the card from the database after the claim hook. The task object the dispatcher passes to the spawn is older, and only its model check before the spawn uses it. See [docs/upstream.md](docs/upstream.md).
 - The merge queue does not check the pull request's base branch, and a short window stays open between its last check and the GitHub call. See [docs/merge.md](docs/merge.md).
-- The merge queue was tested live against one private repository on the free GitHub plan: one approved pull request merged, and one whose head moved after approval was refused. The launchd and systemd examples in [docs/merge.md](docs/merge.md) were not run.
+- The merge queue was tested live against one private repository on the free GitHub plan: one approved pull request merged, and one whose head moved after approval was refused.
 - An implementer profile whose `approvals.deny` blocks `git push` cannot open pull requests. The worker blocks the card, as the contract says. Allow pushing the card's branch; Hermes itself refuses an unattended push to `main` or `master`.
 - Doctor checks the conveyor skills only. A method skill whose name is wrong is skipped without an error.
 

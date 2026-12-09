@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
-from . import doctor
+from . import checkout, doctor
 
 PLUGIN = doctor.PLUGIN
 METHODS = ("squash", "merge", "rebase")
@@ -95,6 +95,8 @@ class Card:
     task_id: str = ""
     status: str = ""
     events: tuple[Event, ...] = ()
+    workspace: str = ""
+    body: str = ""
 
 
 @dataclass(frozen=True)
@@ -280,7 +282,8 @@ def parse_card(text: str) -> Card:
     events = tuple(Event(_text(item.get("kind")), _int(item.get("run_id")))
                    for item in data.get("events") or [] if isinstance(item, dict))
     task = data.get("task") if isinstance(data.get("task"), dict) else {}
-    return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events)
+    return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events, _text(task.get("workspace_path")),
+                _text(task.get("body")))
 
 
 def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
@@ -482,6 +485,11 @@ def enqueue(root: Path, *, board: Any, task_id: Any, run_id: Any = None, profile
     return path if written else None
 
 
+def has_pending(root: Path) -> bool:
+    pending = queue_dir(root) / PENDING
+    return pending.is_dir() and any(pending.glob("*.json"))
+
+
 def read_entry(path: Path) -> Entry:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -601,6 +609,18 @@ def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
     return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
 
 
+def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str) -> str:
+    """Move the local checkout to the merged base. Returns the status it records; never raises."""
+    try:
+        found = _PR_URL.match(url)
+        result = checkout.sync(lambda argv: runner(argv), workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base)
+        if result.detail and not result.ok:
+            runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, result.detail])
+        return result.status
+    except Exception:
+        return "error"
+
+
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
     base = queue_dir(root)
 
@@ -676,6 +696,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         done["merge_commit"] = view.commit
     done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
     done["commented"] = _comment(runner, entry, decision.url, view)
+    if card.workspace and view.base:
+        done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base)
     finish(entry, DONE, done)
     return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
@@ -739,34 +761,35 @@ def render_status(report: Mapping[str, Sequence[Mapping[str, Any]]], as_json: bo
 
 
 def setup_parser(subparsers) -> None:
-    merge = subparsers.add_parser("merge", help="Merge approved pull requests from the merge queue")
+    merge = subparsers.add_parser("merge", help="Show the merge queue, or print what the next pass would do")
     commands = merge.add_subparsers(dest="merge_command")
-    run = commands.add_parser("run", help="Process the pending merge requests")
-    run.add_argument("--dry-run", action="store_true", help="Print each decision; run no gh and move no file")
-    run.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    dry = commands.add_parser("dry-run", help="Print each decision the next pass would make; run no gh and move no file")
+    dry.set_defaults(dry_run=True)
+    dry.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     show = commands.add_parser("status", help="List pending, done, and failed merge requests")
     show.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
 
 def handle(args, settings: MergeSettings, *, root: Optional[Path] = None, runner: Runner = run_command,
            clock: Clock = _utc_now) -> int:
+    """The CLI only reads: merging itself runs from the Kanban dispatch tick."""
     home = doctor.hermes_root() if root is None else root
     command = getattr(args, "merge_command", None)
     if command == "status":
         print(render_status(status(home), bool(getattr(args, "json", False))))
         return 0
-    if command == "run":
+    if command == "dry-run":
         if not settings.enabled:
             print("Merging is disabled: set merge_enabled to true to turn it on. Nothing was read or changed.")
             return 0
         try:
-            outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=bool(args.dry_run))
+            outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=True)
         except Busy:
             print("Another merge run is in progress. Nothing was read or changed.")
             return 0
         text = render_run(outcomes, bool(args.json))
         if text:
             print(text)
-        return 1 if any(o.bad for o in outcomes) else 0
-    print("Usage: hermes conveyor merge {run [--dry-run] [--json] | status [--json]}")
+        return 0
+    print("Usage: hermes conveyor merge {dry-run [--json] | status [--json]}")
     return 2

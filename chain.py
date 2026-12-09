@@ -24,7 +24,7 @@ from typing import Any, Callable, Optional
 from .doctor import Role, hermes_root
 from .merge import REQUIRED, Required, parse_card, relay_reason, required_handoff
 from .reviewer import WORKER_SESSION
-from .stage_model import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, run_is_live, show_argv, tool_succeeded
+from .kanban import CHANGES_TOOL, SAFE_NAME, TIMEOUT_SECONDS, run_is_live, show_argv, tool_succeeded
 
 COMPLETE_TOOL = "kanban_complete"
 APPROVED = "approved"

@@ -1,12 +1,12 @@
 # Merge approved pull requests
 
-When a reviewer completes a card, conveyor can queue a merge request. A command with no LLM then merges the pull request at the commit the reviewer approved, and retries when `gh` fails.
+When a reviewer completes a card, conveyor can queue a merge request. On each Kanban dispatch tick, code with no LLM merges the pull request at the commit the reviewer approved. A `gh` failure stays queued and the next tick tries again, so nothing is scheduled outside Hermes.
 
-conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The runner needs `gh` already logged in on the machine that runs it, and `gitleaks` on the `PATH` unless `merge_secret_scan` is `false`. conveyor never logs in for you.
+conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The pass runs in the gateway process and needs `gh` already logged in on that machine, and `gitleaks` on the `PATH` unless `merge_secret_scan` is `false`. conveyor never logs in for you.
 
 ## Turn it on
 
-In the `config.yaml` of every profile that can complete a card (the reviewer profile at least) and of the profile that runs the command, set:
+In the `config.yaml` of every profile that can complete a card (the last reviewer at least), which queues the request, and of the profile that launched the gateway, whose dispatch tick runs the pass, set:
 
 ```yaml
 plugins:
@@ -33,22 +33,19 @@ plugins:
 
 The card must follow the conveyor handoff: the implementer's review request carries `metadata.pr` and `metadata.head_sha`, plus `metadata.conveyor_required`, which conveyor adds, and the reviewer's completion carries `metadata.review_outcome: approved` and `metadata.approved_head_sha`. The card must also go through a review chain (see [review-chain.md](review-chain.md)): the last reviewer's completion carries `metadata.conveyor_chain`, which conveyor adds. A card whose implementer profile sets no `review_chain` and whose handoff names no `reviewer` has no chain, and the queue rejects it.
 
-## Run it by hand
+## Where it runs
+
+The gateway's dispatcher fires the `on_kanban_dispatch_tick` hook once per tick, on every board it serves (about every 60 seconds). The hook loads from the plugin manager of the home that launched the gateway: with `hermes gateway run` and no `-p`, that is the default profile, so conveyor must be in that profile's `plugins.enabled`, with `merge_enabled`, `merge_repos` and the other settings. Restart the gateway after enabling it. When `merge_enabled` is not `true`, or no request waits in `pending/`, the hook does nothing. Otherwise it starts one pass on a background thread, so a slow `gh` never holds the Kanban tick. One pass works at a time: it takes an exclusive, non-blocking `flock` on `<queue>/.lock`, and a pass that cannot take it ends at once. A pass that fails logs one warning line, and the tick goes on.
+
+`hermes conveyor merge` only reads:
 
 ```sh
-hermes conveyor merge run --dry-run   # print each decision, run no gh, move no file
-hermes conveyor merge run             # merge, retry, or reject each pending request
-hermes conveyor merge run --json      # machine-readable output
-hermes conveyor merge status          # counts and entries of pending, done, failed
+hermes conveyor merge dry-run   # print each decision, run no gh, move no file
+hermes conveyor merge dry-run --json
+hermes conveyor merge status    # counts and entries of pending, done, failed
 ```
 
-`merge run` exits 0 when nothing was rejected or failed for good in this pass. It exits 1 when any entry was rejected or moved to `failed/`. A retry that is not final does not make it exit 1. With `--dry-run`, a rejection does not make it exit 1, because the run moves no file.
-
-When the queue is empty and the lock was free, `merge run` prints nothing and exits 0, so a scheduler that forwards stdout to a chat stays silent. With entries it prints one line per entry. `--json` still prints `[]` for an empty queue. The disabled and in-progress messages below are still printed.
-
-When `merge_enabled` is not `true`, `merge run` prints that merging is disabled and exits 0. It reads no entry, moves no file, and calls neither `hermes` nor `gh`. Turning the setting off therefore stops entries that are already queued.
-
-One runner works at a time. `merge run` takes an exclusive, non-blocking `flock` on `<queue>/.lock` and holds it until it finishes. A second runner that cannot take the lock prints that another merge run is in progress and exits 0 without touching any entry. `merge status` does not lock.
+Run them with the profile that has `merge_enabled` (`hermes -p <profile> conveyor merge ...`). With `merge_enabled` off, `dry-run` prints that merging is disabled and exits 0, and a rejection in a dry run does not change the exit code, because the run moves no file.
 
 For a pull request that passes every check, the runner runs, in order:
 
@@ -73,7 +70,7 @@ The `gh pr diff` and `gitleaks` lines run only when `merge_secret_scan` is `true
 Before `gh pr merge`, the runner runs `gh pr diff <url> --patch` and gives its output to `gitleaks stdin --no-banner --redact --exit-code 2` on standard input. The patch lives in memory only. Nothing of it is written to a file. `--exit-code 2` makes gitleaks exit 2 for a leak, so the runner can tell a leak from a gitleaks error, which exits 1.
 
 - Exit 0: the merge goes on.
-- Exit 2: a leak. The entry is rejected with `secret-found`, never retried, and no merge runs. The terminal shows gitleaks' own redacted output and nothing else about the leak.
+- Exit 2: a leak. The entry is rejected with `secret-found`, never retried, and no merge runs. Nothing about the leak is written to a file or to the log.
 - Any other exit, a missing `gitleaks` binary (exit 127), or a failing `gh pr diff`: a retry with `scan-failed`, counted like a failed `gh pr merge`.
 
 The scan runs on the patch GitHub serves for the pull request at that moment. `--match-head-commit` still decides whether the merge happens. `--dry-run` runs no scan.
@@ -84,6 +81,10 @@ When `gh pr view` reports `MERGED`, the entry is `done`. Two follow-up steps the
 
 - Delete the branch (`merge_delete_branch`): `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<head branch>`. The runner skips it, and records `branch_deleted: false`, when the pull request comes from a fork or the view does not say it comes from the same repository, when the head branch is the base branch, or when the branch name has an empty, `.` or `..` part. A failed call also records `false`. The branch name is percent-encoded in the path.
 - Comment on the card: `hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head branch> -> <base branch>) <pr url>"`. The head and base branches come from the same `gh pr view` call that checked the state. The runner skips the comment when the view gives no merge commit, head branch, or base branch. A skipped or failed comment records `commented: false`.
+
+## The local checkout
+
+After a verified merge, the pass also updates the local checkout, and the result goes in the `done/` file as `local_checkout`. The checkout is the repository that owns the card's workspace: `task.workspace_path` in `hermes kanban show --json`, which is a worktree, and `git rev-parse --git-common-dir` there names the checkout. The checkout's `origin` must be the pull request's repository. conveyor runs `git fetch origin <base>`, then `git merge --ff-only origin/<base>` only when the base branch is the one checked out, has no commit that origin lacks, and has no uncommitted change to tracked files. In any other case it changes nothing and posts one `hermes kanban comment` on the card that names the reason: `no-workspace`, `not-a-checkout`, `wrong-remote`, `fetch-failed`, `not-on-base`, `dirty`, `local-commits`, or `ff-failed`. A card with no workspace path is skipped. None of this changes the merge.
 
 ## What the runner checks
 
@@ -113,7 +114,7 @@ To retry a request that is in `failed/`, move its file back to `pending/` and se
 
 ## Codes
 
-Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed` and `gh-timeout`. Raw `gh` and `hermes` error text is printed to the terminal of `merge run`, with GitHub tokens removed, and is never written to a file.
+Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed` and `gh-timeout`. Raw `gh` and `hermes` error text is never written to a file.
 
 | Code | Meaning |
 | --- | --- |
@@ -145,97 +146,3 @@ The base branch of the pull request is not checked. A pull request retargeted af
 ```
 
 `<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, `merge_commit` when `gh` reported one, `branch_deleted`, and `commented`.
-
-## Schedule it
-
-The examples below were not executed. Check the paths and the `hermes` location on your machine first, and run the command by hand once.
-
-### macOS: launchd
-
-`QueueDirectories` starts the job whenever the directory has files in it. The job must empty the directory or launchd throttles it, so a pending request that keeps failing makes launchd restart the job repeatedly. Set `ThrottleInterval` to a value you accept.
-
-Save as `~/Library/LaunchAgents/conveyor.merge.plist`, replacing the placeholders:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>conveyor.merge</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/path/to/hermes</string>
-    <string>conveyor</string>
-    <string>merge</string>
-    <string>run</string>
-  </array>
-  <key>QueueDirectories</key>
-  <array>
-    <string>/path/to/hermes-root/plugin-data/conveyor/merge-queue/pending</string>
-  </array>
-  <key>ThrottleInterval</key>
-  <integer>60</integer>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-</dict>
-</plist>
-```
-
-Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/conveyor.merge.plist`. The `pending` directory must exist before you load it. Create it with `mkdir -p`.
-
-### Linux: systemd path unit
-
-`~/.config/systemd/user/conveyor-merge.path`:
-
-```ini
-[Unit]
-Description=Watch the conveyor merge queue
-
-[Path]
-DirectoryNotEmpty=/path/to/hermes-root/plugin-data/conveyor/merge-queue/pending
-Unit=conveyor-merge.service
-
-[Install]
-WantedBy=default.target
-```
-
-`~/.config/systemd/user/conveyor-merge.service`:
-
-```ini
-[Unit]
-Description=Run the conveyor merge queue
-
-[Service]
-Type=oneshot
-ExecStart=/path/to/hermes conveyor merge run
-```
-
-Enable with `systemctl --user enable --now conveyor-merge.path`. A pending request that keeps failing keeps the directory non-empty, so systemd may stop the path unit after repeated triggers. Check `systemctl --user status conveyor-merge.path`.
-
-### Hermes cron: a script job, no LLM
-
-Hermes cron can run a script on a schedule with no agent and deliver its standard output. An empty output is a silent run, so an empty queue sends nothing. This example was not executed. The flags come from `hermes cron create --help` and the Hermes cron docs on script-only jobs. It assumes the script directory is `~/.hermes/scripts/`, which is where `--script` must point.
-
-Create `~/.hermes/scripts/conveyor-merge.sh`, using the full path of `hermes` on your machine, because a cron job may have a shorter `PATH` than your shell:
-
-```sh
-#!/usr/bin/env bash
-exec /path/to/hermes conveyor merge run
-```
-
-Make it executable and schedule it:
-
-```sh
-chmod +x ~/.hermes/scripts/conveyor-merge.sh
-hermes cron create "every 5m" --no-agent --script conveyor-merge.sh --name conveyor-merge --deliver local
-hermes cron list
-hermes cron run <job id>
-```
-
-`--deliver` takes `local` here so that nothing is sent anywhere until you check the output. Change it to a chat target such as `telegram` when you want the lines in a chat.
-
-How the job behaves, from the cron docs: empty output is silent, non-empty output is delivered as written, and a nonzero exit code delivers an error alert. `merge run` exits 1 when an entry was rejected or moved to `failed/`, so that run sends both its lines and an alert. The job needs `gh` logged in and `gitleaks` reachable for the user that runs Hermes. The cron docs say a script does not inherit provider credentials from the Hermes process environment. A `GH_TOKEN` set only in your shell therefore may not reach `gh`, so use a `gh auth login` credential instead. That last point was not tested.

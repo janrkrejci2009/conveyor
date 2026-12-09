@@ -2,7 +2,7 @@
 # Follow the README quick start in a throwaway Hermes home and exit with the code of
 # `hermes conveyor doctor`. HOME and HERMES_HOME both point into one temporary
 # directory, so the real Hermes home is never touched. The commands below are the README's, line for
-# line (tests/test_acceptance.py compares them). Steps 1, 8, 10 and 11 and the three
+# line (tests/test_acceptance.py compares them). Steps 1, 8 and 10, the plugin install of step 11 and the three
 # sign-in checks of step 3 are not run: they need a network, a sign-in, or a live
 # card. When a command fails, print its step, the command and its output, and exit 1.
 set -eEu
@@ -57,6 +57,11 @@ hermes -p implementer config set plugins.entries.conveyor.settings.review_chain 
 step 7 "tell the dispatcher about the profiles"
 hermes config set kanban.dispatch_profiles '["implementer", "reviewer-gpt", "reviewer-opus"]'
 hermes config set kanban.review_dispatch true
+
+step 11 "turn the merge queue on in the gateway profile and the last reviewer"
+hermes config set plugins.entries.conveyor.settings.merge_enabled true
+hermes config set plugins.entries.conveyor.settings.merge_repos '["acme/shop"]'
+hermes -p reviewer-opus config set plugins.entries.conveyor.settings.merge_enabled true
 
 step 9 "doctor"
 trap - ERR

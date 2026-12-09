@@ -9,6 +9,7 @@ First version. Not published yet.
 - Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles.
 - A review chain: an ordered list of reviewer profiles that review the same card. The implementer's handoff pins the chain and the commit, each approval but the last returns the card to the implementer, and the last approval carries a proof of the full chain.
-- Review on a different model: `review_model` and `review_provider` set the card's model for the review and put the implementer's model back when a reviewer returns the card.
-- A merge queue, off by default: `hermes conveyor merge run` merges an approved pull request at the approved commit after a gitleaks scan, and `hermes conveyor merge status` lists the requests.
+- A card that came back three times is blocked for the Architect, who may raise its model with `hermes kanban set-model`. conveyor keeps that model, sets it when the dispatcher claims the card for an implementer, and clears it when the card leaves the implementer, so reviewers run on their own models.
+- A definition of ready in the brief (`GOAL`, `SCOPE`, `OUT OF SCOPE`, `ACCEPTANCE` with a proof for each criterion, `FAKES`, `TESTS`), and a definition of done in the handoff: a proof object per criterion, none in `not_verified`, and the Architect's tests commit left unchanged. conveyor refuses a review request that breaks either.
+- A merge queue, off by default: the Kanban dispatch tick merges an approved pull request at the approved commit after a gitleaks scan, retries a GitHub failure on the next tick, and fast-forwards the local checkout. `hermes conveyor merge dry-run` and `hermes conveyor merge status` only read.
 - Acceptance scripts in `acceptance/` that check an install and a live card, and a release check, `acceptance/publish_ready.sh`.

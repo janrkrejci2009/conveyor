@@ -25,13 +25,15 @@ This step is done when you can name the commit you review and list the changed p
 
 Run each `VERIFY` command at the commit you review and read the output. The implementer's report is a claim that you test.
 
+Then run the proof of every `ACCEPTANCE` criterion yourself, with the command in the brief, at the commit you review, and compare the result with the one the brief expects and with `metadata.acceptance`. A proof that gives another result than the implementer reported is a blocking finding.
+
 After the last `VERIFY` command, run `git status --short` again. If a command changed a tracked file, that is a blocking finding that names the files. Do not approve on this run, and do not restore or clean the files. The implementer owns them.
 
 A command that you cannot run gives an **inconclusive** result. An inconclusive result is not a pass. Report it in `not_verified`. When the command covers an `ACCEPTANCE` line that nothing else covers, the verdict cannot be approval.
 
 ## 3. Review on two axes
 
-**Brief.** Map each `ACCEPTANCE` line to evidence: a part of the diff, or a command you ran. Look for a criterion with no evidence, behavior that differs from the brief, and work the brief did not ask for.
+**Brief.** Map each `ACCEPTANCE` line to evidence: a part of the diff, or a command you ran. Run `git diff <tests sha> HEAD -- <files of that commit>`, where the `TESTS` field names the sha: it must be empty, because the Architect's tests are not the implementer's to change. A change there is a blocking finding. Look for a criterion with no evidence, behavior that differs from the brief, and work the brief did not ask for.
 
 **Standards.** The repository's documented standards come first: `AGENTS.md`, `CONTRIBUTING.md`, lint and type configuration. Skip what tooling already enforces. Then check this baseline:
 
@@ -57,7 +59,7 @@ A blocking finding states where the defect is, how to reproduce it, why it break
 Take the first case that applies. Make one terminal call.
 
 1. **A human decision or an outside prerequisite is missing.** Call `kanban_block`.
-2. **A blocking finding remains, and three earlier rounds already returned this card.** Call `kanban_block` with the open findings and your recommendation. A fourth return means that the brief or the approach needs a human.
+2. **A blocking finding remains, and this would be the 3rd real return of the card.** A real return is a `changes_requested` run whose reason does not start with `conveyor: approved by`; count them in `kanban_show`, since the last time the card was blocked. Do not call `kanban_request_changes`: conveyor refuses it. Post the open findings with `kanban_comment`, then call `kanban_block` with `kind` `needs_input` and a reason that says the card came back 3 times and the Architect must decide whether to raise the model or to rewrite the brief, the tests, or the split of the card.
 3. **A blocking finding remains.** Post the findings with `kanban_comment`, with the commands you ran and their exit codes. Then call `kanban_request_changes`.
 4. **No blocking finding.** Call `kanban_complete`. Put `review_outcome: "approved"`, `approved_head_sha`, `verify`, and `not_verified` in `metadata`. `approved_head_sha` is the handoff's `head_sha`, which you checked in step 1. If the answer says conveyor recorded your approval and returned the card to the implementer, your review is done. Call no other Kanban tool and stop. If it names another commit or a missing field, follow it. If it says to call `kanban_complete` again, do that once more with the same metadata. If it tells you to call `kanban_request_changes` with a reason, call it with exactly that reason and stop.
 

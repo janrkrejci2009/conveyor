@@ -58,7 +58,8 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert sorted(ctx.skills) == ["implement", "review", "worker-contract"]
     assert all(path.is_file() for path in ctx.skills.values())
     assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
-        "kanban_task_completed", "post_tool_call", "pre_tool_call"]
+        "kanban_task_blocked", "kanban_task_claimed", "kanban_task_completed", "on_kanban_dispatch_tick",
+        "on_kanban_task_updated", "on_kanban_worker_spawned", "post_tool_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
@@ -129,6 +130,7 @@ def test_chain_starting_with_own_profile_blocks_a_call_with_no_reviewer():
 
 
 def test_registered_hook_passes_the_worker_card_from_the_environment(plugin, monkeypatch, implementer):
+    monkeypatch.setattr(plugin.gates, "handoff_refusal", lambda *a, **k: "")
     ctx = FakeContext(settings={"review_chain": ["rev"]})
     plugin.register(ctx)
     hook = ctx.hooks["pre_tool_call"]
@@ -179,7 +181,7 @@ def test_conveyor_with_no_subcommand_prints_usage_and_exits_2(plugin, capsys):
     assert handler(args) == 2
     out = capsys.readouterr().out
     assert out.startswith("Usage: hermes conveyor {doctor ")
-    assert "merge {run" in out
+    assert "merge {dry-run" in out
 
 
 def completed_hooks(plugin, monkeypatch, settings):
@@ -200,33 +202,14 @@ def test_completion_enqueues_a_merge_only_when_enabled(plugin, tmp_path, monkeyp
     assert queued(tmp_path) == ["shop--t_1--7.json"]
 
 
-def test_completion_still_enqueues_when_the_state_cleanup_fails(plugin, tmp_path, monkeypatch):
+def test_completion_logs_one_warning_when_the_chain_cleanup_fails(plugin, tmp_path, monkeypatch, caplog):
     def broken(*a, **k):
         raise OSError("disk")
-    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
-    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
-    assert queued(tmp_path) == ["shop--t_1.json"]
-
-
-def test_completion_still_cleans_the_state_when_the_enqueue_fails(plugin, tmp_path, monkeypatch):
-    def broken(*a, **k):
-        raise OSError("disk")
-    monkeypatch.setattr(plugin.merge, "enqueue", broken)
-    card = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "cards"
-    card.mkdir(parents=True)
-    (card / "shop--t_1.json").write_text("{}")
-    completed_hooks(plugin, monkeypatch, {"merge_enabled": True})(task_id="t_1", board="shop")
-    assert not (card / "shop--t_1.json").exists()
-
-
-def test_completion_logs_one_warning_when_the_cleanup_fails(plugin, tmp_path, monkeypatch, caplog):
-    def broken(*a, **k):
-        raise OSError("disk")
-    monkeypatch.setattr(plugin.stage_model, "forget_card", broken)
+    monkeypatch.setattr(plugin.chain, "forget_card", broken)
     with caplog.at_level("WARNING", logger="conveyor"):
         completed_hooks(plugin, monkeypatch, {})(task_id="t_1", board="shop", run_id=7)
     assert [r.getMessage() for r in caplog.records] == [
-        "conveyor: stage-model cleanup failed for board=shop card=t_1 run=7: OSError"]
+        "conveyor: review-chain cleanup failed for board=shop card=t_1 run=7: OSError"]
 
 
 def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, monkeypatch, caplog):
@@ -241,7 +224,7 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
     assert caplog.records[0].name == "conveyor"
 
 
-SETTING_TYPES = {"review_chain": "list", "review_model": "str", "review_provider": "str", "merge_enabled": "bool",
+SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool"}
 
@@ -260,16 +243,16 @@ def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
 
 def test_every_setting_the_code_reads_is_in_the_manifest():
     read = set()
-    for name in ("__init__.py", "chain.py", "stage_model.py", "merge.py"):
+    for name in ("__init__.py", "chain.py", "merge.py"):
         read |= set(re.findall(r'\bget(?:_config)?\("([a-z_]+)", default=', (ROOT / name).read_text(encoding="utf-8")))
     assert read == set(MANIFEST["config_schema"])
 
 
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
-    for phrase in ("hermes kanban show --json", "hermes kanban set-model", "kanban_request_changes tool through ctx.dispatch_tool",
-                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/cards/", "plugin-data/conveyor/merge-queue/",
-                   "kanban_comment", "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
+    for phrase in ("hermes kanban show --json", "kanban_request_changes tool through ctx.dispatch_tool",
+                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/",
+                   "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
     for gone in ("kanban request-changes", "kanban request-review"):
@@ -364,4 +347,99 @@ def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_s
 
 def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
     text = (ROOT / "skills" / "implement" / "SKILL.md").read_text(encoding="utf-8")
-    assert "with the same `metadata.head_sha` and `metadata.pr` as your last handoff" in text
+    assert "with the same `metadata.head_sha`, `metadata.pr`, and `metadata.acceptance` as your last handoff" in text
+
+
+def tick_hook(plugin, monkeypatch, settings):
+    """The dispatch-tick hook with the background thread run inline, and the queue runs it records."""
+    passes = []
+    monkeypatch.setattr(plugin, "_spawn", lambda work: work())
+    monkeypatch.setattr(plugin.merge, "run_queue", lambda root, settings, **kw: passes.append(settings) or [])
+    ctx = FakeContext(settings=settings)
+    plugin.register(ctx)
+    return ctx.hooks["on_kanban_dispatch_tick"], passes
+
+
+def put_pending(tmp_path, name="shop--t_1--7.json"):
+    folder = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "merge-queue" / "pending"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+
+
+def test_a_dispatch_tick_runs_the_merge_queue_when_merging_is_enabled_and_a_request_waits(plugin, tmp_path, monkeypatch):
+    hook, passes = tick_hook(plugin, monkeypatch, {"merge_enabled": True, "merge_repos": ["acme/shop"]})
+    put_pending(tmp_path)
+    assert hook(board="shop", profile_name="default", dry_run=False, outcome="idle", result=None) is None
+    assert [s.repos for s in passes] == [("acme/shop",)]
+
+
+def test_a_dispatch_tick_does_nothing_when_merging_is_off_nothing_waits_or_it_is_a_dry_run(plugin, tmp_path, monkeypatch):
+    hook, passes = tick_hook(plugin, monkeypatch, {"merge_enabled": True})
+    hook(board="shop", dry_run=False)
+    put_pending(tmp_path)
+    hook(board="shop", dry_run=True)
+    off, passes_off = tick_hook(plugin, monkeypatch, {})
+    off(board="shop", dry_run=False)
+    assert passes == [] and passes_off == []
+
+
+def test_a_dispatch_tick_hands_the_pass_to_a_background_thread(plugin, tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(plugin, "_spawn", lambda work: started.append(work))
+    monkeypatch.setattr(plugin.merge, "run_queue", lambda *a, **k: pytest.fail("the tick must not merge inline"))
+    ctx = FakeContext(settings={"merge_enabled": True})
+    plugin.register(ctx)
+    put_pending(tmp_path)
+    ctx.hooks["on_kanban_dispatch_tick"](board="shop", dry_run=False)
+    assert len(started) == 1
+
+
+def test_a_busy_queue_or_a_failing_pass_never_escapes_the_tick(plugin, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(plugin, "_spawn", lambda work: work())
+    ctx = FakeContext(settings={"merge_enabled": True})
+    plugin.register(ctx)
+    put_pending(tmp_path)
+    for error in (plugin.merge.Busy(), OSError("disk")):
+        def broken(*a, **k):
+            raise error
+        monkeypatch.setattr(plugin.merge, "run_queue", broken)
+        with caplog.at_level("WARNING", logger="conveyor"):
+            assert ctx.hooks["on_kanban_dispatch_tick"](board="shop", dry_run=False) is None
+    assert [r.getMessage() for r in caplog.records] == ["conveyor: merge pass failed: OSError"]
+
+
+def skill_text(name):
+    return (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_the_contract_lists_the_fields_of_a_ready_brief_and_the_implementer_blocks_without_them():
+    text = skill_text("worker-contract")
+    for field in ("`GOAL`", "`SCOPE`", "`OUT OF SCOPE`", "`ACCEPTANCE`", "`FAKES`", "`TESTS`"):
+        row = next(line for line in text.splitlines() if line.startswith(f"| {field} |"))
+        assert row.endswith("Block the card. |") or "Block the card." in row
+    assert "before it reads any code, and blocks the card back to the Architect" in text
+    assert "block the card for the Architect" in skill_text("implement")
+
+
+def test_the_contract_asks_for_a_proof_object_per_criterion_and_no_criterion_in_not_verified():
+    text = skill_text("worker-contract")
+    assert "`criterion`, `command`" in text and "`exit_code`" in text and "`output`" in text
+    assert "A criterion you cannot prove is not an item for `not_verified`: block the card" in text
+
+
+def test_the_review_skill_reruns_the_proofs_and_checks_the_architects_files():
+    text = skill_text("review")
+    assert "run the proof of every `ACCEPTANCE` criterion yourself" in text
+    assert "git diff <tests sha> HEAD" in text
+
+
+def test_the_review_skill_blocks_the_card_for_the_architect_on_the_third_real_return():
+    text = skill_text("review")
+    assert "this would be the 3rd real return" in text
+    assert "`kind` `needs_input`" in text and "raise the model" in text
+    assert "three earlier rounds" not in text
+
+
+def test_no_skill_or_doc_names_a_profile_that_does_not_exist():
+    for path in PROSE + sorted((ROOT / "docs").glob("*.md")):
+        assert "developer-opus" not in path.read_text(encoding="utf-8"), path

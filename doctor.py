@@ -49,7 +49,7 @@ class ProfileFacts:
     not_lists: tuple[str, ...] = ()
     model: str = ""
     provider: str = ""
-    review_model: str = ""
+    merge_enabled: bool = False
 
 
 def qualified(skill: str) -> str:
@@ -85,6 +85,8 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
         error("plugin-not-installed", f"The profile has no plugins/{PLUGIN} directory with a plugin.yaml and an __init__.py. Install or link the plugin into this profile.")
 
     roles = roles_of(facts)
+    if not roles and facts.merge_enabled:
+        return findings
     if not roles:
         error("no-role", f"skills.auto_load names no role skill. Add `{qualified(Role.IMPLEMENT.value)}` or `{qualified(Role.REVIEW.value)}`.")
     if len(roles) > 1:
@@ -108,19 +110,13 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
 def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
     if not facts.model:
         return []
-    if facts.review_model:
-        if facts.review_model == facts.model:
-            return [Finding(Level.WARNING, "same-model-review",
-                            f"review_model `{facts.review_model}` is the model this profile implements with, "
-                            "so every review runs on the implementer's model.")]
-        return []
     findings = []
     for entry, reviewer in zip(facts.review_chain, reviewers):
         if reviewer.config_found and not same_profile(entry, facts.name) \
                 and (reviewer.model, reviewer.provider) == (facts.model, facts.provider):
             findings.append(Finding(Level.WARNING, "same-model-review",
                                     f"review_chain lists `{entry}`, which runs on the same model as this profile "
-                                    f"(`{facts.model}`). Give `{entry}` a different `model.default`, or set `review_model`."))
+                                    f"(`{facts.model}`). Give `{entry}` a different `model.default`."))
     return findings
 
 
@@ -219,12 +215,12 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         not_lists=tuple(not_lists),
         model=text(_section(model, "default")),
         provider=text(_section(model, "provider")),
-        review_model=text(_section(config, "plugins", "entries", PLUGIN, "settings", "review_model")),
+        merge_enabled=_section(config, "plugins", "entries", PLUGIN, "settings", "merge_enabled") is True,
     )
 
 
 def role_profiles(root: Path) -> list[str]:
-    """Profiles that load a conveyor skill, plus each profile in the review_chain of one of them.
+    """Profiles that load a conveyor skill or merge, plus each profile in the review_chain of one of them.
 
     A reviewer that lost its skills.auto_load loads no conveyor skill, so the implementer that
     names it is the only way to find it.
@@ -237,7 +233,7 @@ def role_profiles(root: Path) -> list[str]:
     found: list[str] = []
     for name in names:
         facts = read_profile(root, name)
-        if any(skill.startswith(prefix) for skill in facts.auto_load):
+        if facts.merge_enabled or any(skill.startswith(prefix) for skill in facts.auto_load):
             found.append(name)
             found.extend(facts.review_chain)
     unique: list[str] = []
