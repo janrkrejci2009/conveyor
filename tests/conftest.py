@@ -38,8 +38,7 @@ class Home:
         self.root = root
 
     def add(self, name, *, enabled=("conveyor",), disabled=(), auto_load=(), skills_disabled=(),
-            installed=ALL_SKILLS, loadable=True, review_chain=None, config=True, model=None, provider=None, merge_enabled=None,
-            review_model=None):
+            installed=ALL_SKILLS, loadable=True, review_chain=None, config=True, model=None, provider=None, merge_enabled=None):
         directory = self.root if name == "default" else self.root / "profiles" / name
         plugin_dir = directory / "plugins" / "conveyor"
         for skill in installed:
@@ -59,8 +58,6 @@ class Home:
         settings = {}
         if review_chain is not None:
             settings["review_chain"] = review_chain
-        if review_model is not None:
-            settings["review_model"] = review_model
         if merge_enabled is not None:
             settings["merge_enabled"] = merge_enabled
         if settings:

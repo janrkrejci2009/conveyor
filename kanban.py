@@ -18,9 +18,6 @@ TERMINAL_TOOL = "terminal"
 # Two commands at this limit stay under that.
 TIMEOUT_SECONDS = 12
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-Runner = Callable[[list[str], int], Any]
-Dispatch = Callable[[str, dict], Any]
-
 
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
