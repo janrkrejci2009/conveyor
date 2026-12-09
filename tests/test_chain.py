@@ -454,7 +454,7 @@ def test_a_return_leaves_the_chain_state_unchanged(make, runner):
     assert ctx.hooks["pre_tool_call"](tool_name="kanban_request_changes", args=args) is None
     ctx.hooks["post_tool_call"](tool_name="kanban_request_changes", args=args, result=OK)
     assert state_file().read_bytes() == before
-    assert runner.calls == []
+    assert runner.argvs == [SHOW]
 
 
 def test_completing_the_card_deletes_the_chain_file(make):

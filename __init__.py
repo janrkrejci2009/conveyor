@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, gates, kanban, merge
+from . import chain, checkout, doctor, escalation, gates, kanban, merge
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -44,6 +44,14 @@ def handle_cli(args: argparse.Namespace) -> int:
     return 2
 
 
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _cards() -> escalation.Cards:
+    return escalation.kanban_cards()
+
+
 def _spawn(work) -> threading.Thread:
     """Run `work` on a daemon thread: a merge pass can take minutes and must not hold the Kanban tick."""
     thread = threading.Thread(target=work, name="conveyor-merge", daemon=True)
@@ -64,6 +72,8 @@ def register(ctx: PluginContext) -> None:
         return doctor.roles_of(facts)
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
+        if tool_name == kanban.CHANGES_TOOL:
+            return return_gate(args)
         if tool_name == chain.COMPLETE_TOOL:
             return chain.on_completion(
                 tool_name, args,
@@ -114,6 +124,20 @@ def register(ctx: PluginContext) -> None:
         except ValueError:
             return None
 
+    def return_gate(args):
+        own = os.environ.get("HERMES_KANBAN_TASK", "")
+        reason = args.get("reason") if isinstance(args, dict) else ""
+        if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
+            return None
+        if isinstance(reason, str) and reason.strip().lower().startswith(merge.RELAY_PREFIX):
+            return None
+        card = read_card()
+        if card is None:
+            return {"action": "block", "message": "conveyor: could not read the card to count its returns, so it did "
+                    "not return the card. Call kanban_request_changes again with the same reason."}
+        message = escalation.refusal(card, reason if isinstance(reason, str) else "")
+        return {"action": "block", "message": message} if message else None
+
     def handoff_gate(args):
         own = os.environ.get("HERMES_KANBAN_TASK", "")
         if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
@@ -136,7 +160,49 @@ def register(ctx: PluginContext) -> None:
                 chain.after_handoff(args, result, review_chain=chain.read_setting(ctx.get_config), **chain_scope())
             except Exception as error:
                 log.warning("conveyor: review chain handoff failed: %s", type(error).__name__)
+            if kanban.tool_succeeded(result):
+                leave_implementer(os.environ.get("HERMES_KANBAN_BOARD", ""), os.environ.get("HERMES_KANBAN_TASK", ""))
         return None
+
+    def leave_implementer(board, task) -> None:
+        """The card left the implementer: its escalation model must not reach the reviewers."""
+        if not task:
+            return
+        try:
+            result = escalation.clear(_cards(), escalation.escalations_dir(), board, task)
+            if result == "failed":
+                log.warning("conveyor: could not clear the model override of card %s; the next claim repeats it", task)
+        except Exception as error:
+            log.warning("conveyor: clearing the model override of card %s failed: %s", task, type(error).__name__)
+
+    def on_task_blocked(task_id=None, board=None, **kwargs):
+        leave_implementer(_text(board) or os.environ.get("HERMES_KANBAN_BOARD", ""), _text(task_id))
+
+    def on_task_claimed(task_id=None, board=None, assignee=None, **kwargs):
+        """Runs in the dispatcher, after the claim and before the spawn. Only an implementer's card is touched."""
+        try:
+            name = _text(assignee)
+            if not name or doctor.Role.IMPLEMENT not in roles(name):
+                return
+            if escalation.apply(_cards(), escalation.escalations_dir(), _text(board), _text(task_id)) == "failed":
+                log.warning("conveyor: could not set the escalation model on card %s", task_id)
+        except Exception as error:
+            log.warning("conveyor: setting the escalation model on card %s failed: %s", task_id, type(error).__name__)
+
+    def on_task_updated(task_id=None, board=None, changed_fields=(), **kwargs):
+        try:
+            if "model_override" in (changed_fields or ()):
+                escalation.record(_cards(), escalation.escalations_dir(), _text(board), _text(task_id))
+        except Exception as error:
+            log.warning("conveyor: recording the model of card %s failed: %s", task_id, type(error).__name__)
+
+    def on_worker_spawned(task_id=None, board=None, assignee=None, **kwargs):
+        try:
+            name = _text(assignee)
+            if name and doctor.Role.REVIEW in roles(name):
+                escalation.warn_if_overridden(_cards(), _text(board), _text(task_id))
+        except Exception as error:
+            log.warning("conveyor: checking the model of card %s failed: %s", task_id, type(error).__name__)
 
     def on_task_completed(task_id=None, profile_name=None, board=None, run_id=None, **kwargs):
         def warn(step, error):
@@ -145,6 +211,10 @@ def register(ctx: PluginContext) -> None:
 
         name = (board.strip() if isinstance(board, str) else "") or os.environ.get("HERMES_KANBAN_BOARD", "")
         task = task_id.strip() if isinstance(task_id, str) else ""
+        try:
+            escalation.forget_escalation(escalation.escalations_dir(), name, task)
+        except Exception as error:
+            warn("escalation cleanup", error)
         try:
             chain.forget_card(chain.chains_dir(), name, task)
         except Exception as error:
@@ -183,6 +253,10 @@ def register(ctx: PluginContext) -> None:
     ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("kanban_task_completed", on_task_completed)
     ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick)
+    ctx.register_hook("kanban_task_claimed", on_task_claimed)
+    ctx.register_hook("kanban_task_blocked", on_task_blocked)
+    ctx.register_hook("on_kanban_task_updated", on_task_updated)
+    ctx.register_hook("on_kanban_worker_spawned", on_worker_spawned)
     ctx.register_cli_command(
         name="conveyor",
         help="Check the conveyor role profiles and run the merge queue",

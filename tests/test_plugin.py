@@ -58,7 +58,8 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert sorted(ctx.skills) == ["implement", "review", "worker-contract"]
     assert all(path.is_file() for path in ctx.skills.values())
     assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
-        "kanban_task_completed", "on_kanban_dispatch_tick", "post_tool_call", "pre_tool_call"]
+        "kanban_task_blocked", "kanban_task_claimed", "kanban_task_completed", "on_kanban_dispatch_tick",
+        "on_kanban_task_updated", "on_kanban_worker_spawned", "post_tool_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
