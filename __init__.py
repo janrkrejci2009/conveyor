@@ -51,9 +51,23 @@ def register(ctx: PluginContext) -> None:
         ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
 
     changed: set[tuple[str, str]] = set()
-    runner = stage_model.terminal_runner(ctx.dispatch_tool)
+
+    def runner(argv, timeout):
+        return stage_model.run_local(argv, timeout)
+
+    def in_delegated_child() -> bool:
+        """A delegate_task child shares the worker's process and environment, so it must not take the worker's shortcut."""
+        check = getattr(ctx, "in_delegated_child", None)
+        if check is None:
+            return False
+        try:
+            return bool(check())
+        except Exception:
+            return True
 
     def stage(call, tool_name, args, *extra) -> stage_model.Decision:
+        if in_delegated_child():
+            return stage_model.NOTHING
         try:
             return call(
                 tool_name, args, *extra,
@@ -84,6 +98,8 @@ def register(ctx: PluginContext) -> None:
             remember(tool_name, stage(stage_model.before_tool_call, tool_name, args))
             return None
         if tool_name == chain.COMPLETE_TOOL:
+            if in_delegated_child():
+                return None
             return chain.on_completion(
                 tool_name, args,
                 profile=ctx.profile_name,

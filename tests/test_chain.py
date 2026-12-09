@@ -3,7 +3,6 @@ import subprocess
 
 import pytest
 
-from conftest import terminal_result
 from conveyor import chain, doctor, merge, stage_model
 
 SHA = "a" * 40
@@ -68,7 +67,7 @@ class FakeContext:
     def __init__(self, profile_name, runner, settings=None, source="kanban", dispatch_result=OK):
         self.profile_name, self.settings, self.source = profile_name, settings or {}, source
         self.hooks, self.dispatched, self.dispatch_result = {}, [], dispatch_result
-        self.state_at_dispatch, self.runner, self.terminal = [], runner, []
+        self.state_at_dispatch, self.runner = [], runner
 
     def register_skill(self, name, path):
         pass
@@ -86,9 +85,7 @@ class FakeContext:
         return self.source
 
     def dispatch_tool(self, name, args):
-        if name == "terminal":
-            self.terminal.append(args)
-            return terminal_result(self.runner, args)
+        assert name != "terminal", "a hook must not use the terminal tool"
         self.dispatched.append((name, args))
         self.state_at_dispatch.append(stored() if state_file().exists() else None)
         if isinstance(self.dispatch_result, Exception):
@@ -130,7 +127,9 @@ def worker(monkeypatch):
 
 
 @pytest.fixture
-def make(plugin, runner):
+def make(plugin, runner, monkeypatch):
+    monkeypatch.setattr(stage_model, "run_local", runner)
+
     def build(profile, review_chain=("qa", "sec"), source="kanban", dispatch_result=OK):
         ctx = FakeContext(profile, runner, {"review_chain": list(review_chain)}, source, dispatch_result)
         plugin.register(ctx)
@@ -488,8 +487,7 @@ def test_a_profile_with_no_chain_is_left_alone(make, runner):
     assert complete(ctx) is None
     assert not state_file().exists()
     assert ctx.dispatched == []
-    assert runner.calls == [(SHOW, 12), (SHOW, 12)]
-    assert ctx.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}] * 2
+    assert runner.calls == [(SHOW, stage_model.TIMEOUT_SECONDS)] * 2
 
 
 @pytest.mark.parametrize("extra", [{}, {"reviewer": "sec"}])
@@ -604,11 +602,11 @@ def test_a_profile_whose_role_cannot_be_read_cannot_request_review(make, runner,
     assert runner.calls == []
 
 
-def test_the_hooks_run_hermes_through_the_terminal_tool(make, runner):
+def test_the_hooks_run_hermes_in_the_workers_own_process(make, runner):
     write_state(FRESH)
     qa = make("qa")
     assert complete(qa) == RELAYED
-    assert qa.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}]
+    assert runner.calls == [(SHOW, stage_model.TIMEOUT_SECONDS)]
 
 
 def test_with_no_chain_naming_the_own_profile_as_reviewer_is_refused(make):

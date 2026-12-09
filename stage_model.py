@@ -9,14 +9,20 @@ and the reviewer are different profiles and only the implementer's profile reads
 `review_model`. No model decides any of it, and a failed change never stops the
 tool call. Every side effect waits for proof that the calling run is still the
 card's active run, so a stale run changes nothing.
+
+The hook runs inside the worker's own process and starts `hermes kanban` itself. It does
+not use the `terminal` tool: the terminal of a worker is fenced, and Hermes refuses every
+Kanban write that a command run there makes. The fence marker is in the environment of the
+terminal's children only, not in the worker's process.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
-import shlex
+import subprocess
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -28,11 +34,12 @@ from .reviewer import REVIEW_TOOL, WORKER_SESSION
 
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
-TERMINAL_TOOL = "terminal"
 # Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call.
-# One `show` plus one `set-model` at this limit stay under that.
-TIMEOUT_SECONDS = 12
+# One `show`, one `set-model` and one `show` that confirms it, at this limit, stay under that.
+TIMEOUT_SECONDS = 8
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+log = logging.getLogger("conveyor")
 
 
 class Action(Enum):
@@ -219,48 +226,26 @@ def write_state(path: Path, state: State) -> None:
 
 
 Runner = Callable[[list[str], int], Any]
-Dispatch = Callable[[str, dict], Any]
 
 
-def parse_terminal(result: Any, read: Callable[[str], str]) -> CommandResult:
-    """The terminal tool's JSON result as a command result. Exit code 124 when it carries no exit code.
+def run_local(argv: list[str], timeout: int) -> CommandResult:
+    """Run `argv` as a child of the worker's process, with the worker's environment. Never raises.
 
-    A result whose output overflowed the tool's window carries `full_output_path`, the whole
-    output, which `read` returns.
+    That environment has no fence marker, so Hermes lets `hermes kanban set-model` write.
+    The exit code is 127 for a missing command and 124 for a timeout or any other failure to run it.
     """
     try:
-        data = json.loads(result) if isinstance(result, str) else result
-    except ValueError:
-        return CommandResult(124, "", "the terminal tool returned no JSON")
-    if not isinstance(data, dict):
-        return CommandResult(124, "", "the terminal tool returned no JSON object")
-    code, error = data.get("exit_code"), _text(data.get("error"))
-    if not isinstance(code, int) or isinstance(code, bool):
-        return CommandResult(124, "", error or "the terminal tool returned no exit code")
-    output = data.get("output") if isinstance(data.get("output"), str) else ""
-    spill = _text(data.get("full_output_path"))
-    if spill:
-        try:
-            output = read(spill)
-        except OSError:
-            return CommandResult(124, "", "the terminal tool's full output could not be read")
-    return CommandResult(code, output, error)
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              check=False, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return CommandResult(127, "", f"command not found: {argv[0]}")
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "", f"timed out: {argv[0]}")
+    except Exception as error:
+        return CommandResult(124, "", type(error).__name__)
+    return CommandResult(done.returncode, done.stdout, done.stderr)
 
 
-def _read_text(path: str) -> str:
-    return Path(path).read_text(encoding="utf-8")
-
-
-def terminal_runner(dispatch: Dispatch, read: Callable[[str], str] = _read_text) -> Runner:
-    """Run a command through `ctx.dispatch_tool("terminal", ...)`, the supported way for a hook to run `hermes`."""
-    def run(argv: list[str], timeout: int) -> CommandResult:
-        command = " ".join(shlex.quote(part) for part in argv)
-        try:
-            result = dispatch(TERMINAL_TOOL, {"command": command, "timeout": timeout})
-        except Exception as error:
-            return CommandResult(124, "", type(error).__name__)
-        return parse_terminal(result, read)
-    return run
 Commenter = Callable[[str, str], None]
 
 
@@ -269,12 +254,14 @@ def _ran(runner: Runner, argv: list[str]) -> Optional[Any]:
     return outcome if outcome.returncode == 0 else None
 
 
-def _live_card(runner: Runner, board: str, task: str, run_id: str) -> Optional[str]:
-    """The card's `show --json` output when `run_id` is its active run, else None."""
+def _live_card(runner: Runner, board: str, task: str, run_id: str) -> tuple[Optional[bool], str]:
+    """Whether `run_id` is the card's active run, and the card's `show --json` output.
+
+    The first value is None when the card cannot be read, and False for a stale run.
+    """
     outcome = _ran(runner, show_argv(board, task))
-    if outcome is None or run_is_live(outcome.stdout, run_id) is not True:
-        return None
-    return outcome.stdout
+    live = run_is_live(outcome.stdout, run_id) if outcome is not None else None
+    return live, outcome.stdout if outcome is not None else ""
 
 
 def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task: str, board: str,
@@ -291,24 +278,32 @@ def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task:
 def _before_tool_call(tool_name, args, settings, own_task, board, session_source, run_id, directory, runner, comment):
     path = state_path(directory, board, own_task)
     if path is None:
+        decision = decide_before(tool_name, args, settings, own_task, session_source, None)
+        if decision.action is not Action.NOTHING:
+            _report(comment, own_task, _what(decision.action), "the board or card name is unusable")
         return NOTHING
     decision = decide_before(tool_name, args, settings, own_task, session_source, read_state(path))
     if decision.action is Action.NOTHING:
         return decision
-    shown = _live_card(runner, board, own_task, run_id)
-    if shown is None:
+    live, shown = _live_card(runner, board, own_task, run_id)
+    if live is None:
+        _report(comment, own_task, _what(decision.action), "the card could not be read")
+        return NOTHING
+    if not live:
         return NOTHING
     if decision.record:
         current = parse_override(shown)
         if current is None:
-            _report(comment, own_task, "read the card's current model, so the review model was not set")
+            _report(comment, own_task, "read the card's current model, so the review model was not set",
+                    "the card's model could not be read")
             return NOTHING
         if not decision.target.model and current == Override():
             return NOTHING
         try:
             write_state(path, State(current, settings.review))
         except OSError:
-            _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model")
+            _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model",
+                    "the state file could not be written")
             return NOTHING
     _change(runner, comment, board, own_task, decision.target, decision.action)
     return decision
@@ -323,7 +318,13 @@ def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Setting
         if path is None:
             return NOTHING
         decision = decide_after(tool_name, args, result, settings, own_task, session_source, read_state(path))
-        if decision.action is Action.NOTHING or _live_card(runner, board, own_task, run_id) is None:
+        if decision.action is Action.NOTHING:
+            return NOTHING
+        live, _ = _live_card(runner, board, own_task, run_id)
+        if live is None:
+            _report(comment, own_task, _what(decision.action), "the card could not be read")
+            return NOTHING
+        if not live:
             return NOTHING
         _change(runner, comment, board, own_task, decision.target, decision.action)
         return decision
@@ -331,13 +332,26 @@ def after_tool_call(tool_name: Any, args: Any, result: Any, *, settings: Setting
         return NOTHING
 
 
+def _what(action: Action) -> str:
+    return "switch the card to the review model" if action is Action.SWITCH else "restore the implementer's model"
+
+
 def _change(runner: Runner, comment: Commenter, board: str, task: str, target: Override, action: Action) -> None:
+    """Set the card's override, then read the card again: only a card that shows the target counts as changed."""
+    if target.provider and not target.model:
+        _report(comment, task, _what(action), "a provider without a model is not an override")
+        return
     if _ran(runner, set_model_argv(board, task, target)) is None:
-        what = "switch the card to the review model" if action is Action.SWITCH else "restore the implementer's model"
-        _report(comment, task, what)
+        _report(comment, task, _what(action), "set-model failed")
+        return
+    shown = _ran(runner, show_argv(board, task))
+    if shown is None or parse_override(shown.stdout) != target:
+        _report(comment, task, _what(action), "the card does not show the new model")
 
 
-def _report(comment: Commenter, task: str, what: str) -> None:
+def _report(comment: Commenter, task: str, what: str, why: str) -> None:
+    """Warn in the log (the reason is a category, never an id or a value) and comment on the card."""
+    log.warning("conveyor: could not %s: %s", what, why)
     body = (f"conveyor could not {what}. The next run on this card may use the implementer's model "
             "instead of the one intended. Check the card's model with `hermes kanban show`.")
     try:

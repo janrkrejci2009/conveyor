@@ -2,6 +2,18 @@
 
 All notable changes to conveyor are listed here, newest first.
 
+## Unreleased
+
+Version 0.1.0 is not published yet, so the manifest keeps it.
+
+- Fixed the review model switch. The hooks ran `hermes kanban set-model` through the `terminal` tool, and Hermes refuses every Kanban write from the children of a worker's terminal, so the card never changed model. The hooks now start `hermes kanban` as a child of the worker's own process, which carries no fence marker, with an 8 second timeout.
+- The hooks run `hermes kanban show --json` again after each `set-model`, and count the change only when the card shows the new override.
+- A failed or unconfirmed model change, a `show` that fails, and a board or card name that cannot be used now write one warning line to the log (a category, never an id or a model name) and post the existing comment on the card. A stale run stays silent.
+- The hooks do nothing in a `delegate_task` child (`ctx.in_delegated_child()`).
+- A review state with a provider and no model is never written to the card.
+- `acceptance/check_model_hook.py`, run by `acceptance/fresh_install.sh`, checks on the installed Hermes that `set-model` is refused under `HERMES_DELEGATED_CHILD_CONTEXT` and works without it, on a throwaway board.
+- `docs/upstream.md` item 15 records the fence and the plugin guide that still tells a hook to use the terminal tool.
+
 ## 0.1.0
 
 First version. Not published yet.

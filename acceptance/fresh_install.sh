@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Follow the README quick start in a throwaway Hermes home and exit with the code of
-# `hermes conveyor doctor`. HOME and HERMES_HOME both point into one temporary
-# directory, so the real Hermes home is never touched. The commands below are the README's, line for
-# line (tests/test_acceptance.py compares them). Steps 1, 8, 10 and 11 and the three
+# Follow the README quick start in a throwaway Hermes home, then check the model hook's `set-model` on a
+# throwaway board. Exit with the code of `hermes conveyor doctor`, or with the code of the model hook check
+# when doctor passes. HOME, HERMES_HOME and HERMES_KANBAN_HOME all point into one temporary
+# directory, so the real Hermes home and the real board are never touched. The commands below are the README's, line for
+# line (tests/test_plugin.py compares them). Steps 1, 8, 10 and 11 and the three
 # sign-in checks of step 3 are not run: they need a network, a sign-in, or a live
 # card. When a command fails, print its step, the command and its output, and exit 1.
 set -eEu
@@ -63,4 +64,15 @@ trap - ERR
 status=0
 hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus >&3 2>&4 || status=$?
 echo "doctor exit code: $status" >&3
-exit "$status"
+
+# The model hook runs `hermes kanban set-model` from the worker's process. A worker's terminal tool carries
+# HERMES_DELEGATED_CHILD_CONTEXT, and Hermes refuses every Kanban write from it. This step proves both on a throwaway
+# board whose root is HERMES_KANBAN_HOME, which Hermes reads before HERMES_HOME.
+echo "step model hook: set-model works from the worker's process and is refused under the fence marker" >&3
+export HERMES_KANBAN_HOME="$SCRATCH/kanban"
+unset HERMES_KANBAN_DB HERMES_DELEGATED_CHILD_CONTEXT
+hook=0
+python3 acceptance/check_model_hook.py >&3 2>&4 || hook=$?
+echo "model hook check exit code: $hook" >&3
+[ "$status" -ne 0 ] && exit "$status"
+exit "$hook"

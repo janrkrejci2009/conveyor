@@ -17,7 +17,7 @@ Gap: No native Kanban hook fires when a card moves to review through `kanban_req
 
 - Evidence: the Kanban hook names are listed at `hermes_cli/plugins.py:174` and `:188-189`. The bodies of `request_review` (`hermes_cli/kanban_db.py:3218`) and `request_changes` (`:3367`) contain no call to `_fire_task_hook` or `notify_task_updated`. The card-lifecycle hook calls are at `kanban_db.py:2161` (claim), `:2702` (complete) and `:3170` (block).
 - Generic `pre_tool_call` and `post_tool_call` do run for these tool names (`agent/tool_executor.py`, `tools/calls.py:192-196`). They receive the tool name and arguments, not the card transition, and they fire before the tool commits, so conveyor cannot see whether the transition happened.
-- Conveyor workaround: `reviewer.py` and the `on_pre_tool_call` hook in `__init__.py` rewrite the reviewer argument of `kanban_request_review` before the handler runs. `stage_model.py` runs `set-model` from the same `pre_tool_call` hook before `kanban_request_review` and `kanban_request_changes` commit, and from `post_tool_call` when the call failed.
+- Conveyor workaround: `reviewer.py` and the `on_pre_tool_call` hook in `__init__.py` rewrite the reviewer argument of `kanban_request_review` before the handler runs. `stage_model.py` runs `set-model` from the same `pre_tool_call` hook before `kanban_request_review` and `kanban_request_changes` commit, and from `post_tool_call` when the call failed. It starts the command from the worker's own process, not through the terminal tool (item 15).
 - Smallest upstream change: fire `on_kanban_review_requested` and `on_kanban_changes_requested` after commit, with `task_id`, `run_id`, `implementer`, `reviewer` and `status`.
 
 ### 2. `claim_review_task` fires no `kanban_task_claimed`
@@ -34,7 +34,7 @@ Gap: The model, provider and reasoning values on the card apply to the review ru
 
 - Evidence: `gateway/session_kanban.py:52` calls `kanban_launch_policy` for every claimed run, with no lane check. `kanban_launch_policy` (`:65-72`) copies `task.model_override`, `task.provider_override` and `task.reasoning_effort` from the card row. `hermes_cli/kanban_worker_preflight.py` `task_model` resolves the profile model only when no override is set.
 - The override persists after the review. A later implementer run on the same card uses it too (same code path; `set_model_override` at `hermes_cli/kanban_db.py:1446`).
-- Conveyor workaround: `stage_model.py` sets the card's override to `review_model` before `kanban_request_review` commits and restores the implementer's override before `kanban_request_changes` commits. Do not switch the model by hand while a card is in review, because the restore overwrites the change. See `docs/review-model.md`. Without `review_model`, the review run uses the card's model (`README.md`, "Limits of version 0.1").
+- Conveyor workaround: `stage_model.py` sets the card's override to `review_model` before `kanban_request_review` commits and restores the implementer's override before `kanban_request_changes` commits. It runs `hermes kanban set-model` as a child of the worker's own process, because the terminal tool cannot write the board (item 15), and runs `show` again to confirm the card took the change. Do not switch the model by hand while a card is in review, because the restore overwrites the change. See `docs/review-model.md`. Without `review_model`, the review run uses the card's model (`README.md`, "Limits of version 0.1").
 - Smallest upstream change: a per-lane override, for example a `kanban.review_model` key, read in `kanban_launch_policy` when `_retry_status_for_run` (`hermes_cli/kanban_db.py`, `_retry_status_for_run`) returns `review` (the same test used at `gateway/session_kanban.py:45-47`).
 - Related open items: #138109, #128256, #128276.
 
@@ -130,12 +130,20 @@ Gap: Every review run loads the bundled skill `sdlc-review` in addition to the c
 Gap: `hermes kanban set-model` changes a card's override by task id alone. A plugin that must change the model only while its own run is the card's active run has to read the run first and write second, and a successor run can start between the two.
 
 - Evidence: `set_model_override` (`hermes_cli/kanban_db.py:1446`) passes `UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?` to `_set_task_override`, with no `current_run_id` condition. `_cmd_set_model` (`hermes_cli/kanban.py:581`) takes no run id. By contrast, `request_review` adds `AND current_run_id = ?` when it gets `expected_run_id`.
-- Conveyor workaround: `stage_model.py` runs `hermes kanban show --json` and checks that the worker's run is open before each `set-model`. The window between the two calls stays open (see `docs/review-chain.md`, Limits).
+- Conveyor workaround: `stage_model.py` runs `hermes kanban show --json` and checks that the worker's run is open before each `set-model`, then runs `show` again to confirm the override. The window between the first `show` and `set-model` stays open (see `docs/review-chain.md`, Limits). Closing it in the plugin would need `hermes_cli.kanban_db` (item 12), which conveyor does not import.
 - Smallest upstream change: an `expected_run_id` parameter on `set_model_override`, applied as `AND current_run_id = ?` in the same `UPDATE`, and a `--run-id` option on `hermes kanban set-model` that passes it and exits nonzero when no row changed.
+
+### 15. The terminal tool of a worker cannot write the Kanban, and the plugin guide still says to use it
+
+Gap: Hermes runs the children of a worker's `terminal` tool with `HERMES_DELEGATED_CHILD_CONTEXT` in their environment and refuses every Kanban write they make, but the plugin developer guide tells a hook to run `hermes <subcommand>` through `ctx.dispatch_tool("terminal", ...)`. A hook that follows the guide reads a card and cannot change it: `hermes kanban set-model` exits 1 with "delegate_task child contexts cannot mutate Kanban tasks or boards". No plugin API changes a card's model.
+
+- Evidence (Hermes Agent v0.23.6+2657, upstream a15aacf7): `agent/delegation_context.py` (`scrub_kanban_env` removes the worker's identity variables and sets the marker to the fenced board root; `kanban_path_is_fenced`). `hermes_cli/kanban_db_connect.py` (`connect` opens a fenced board with `mode=ro`; `write_txn` calls `_assert_not_delegated_child_mutation`). The guide text is in the developer guide, plugins page, "Act from inside a hook (profile + tools)", read through Context7 (`/websites/hermes-agent_nousresearch_developer-guide`) on 2026-12-09.
+- Conveyor workaround: the hooks start `hermes kanban` as a child of the worker's own process, which has no marker, and do nothing in a `delegate_task` child (`ctx.in_delegated_child()`). `acceptance/check_model_hook.py` checks on the installed Hermes that the command is refused under the marker and works without it.
+- Smallest upstream change: correct the guide to say that a worker's terminal cannot write the Kanban, and add a `ctx.kanban` call (or the module of item 12) that a hook can use to set a card's model, so that no hook needs a child process for it.
 
 ## Not confirmed
 
-None. All fourteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
+None. All fifteen items were confirmed in the cited code. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed. Item 15 was reproduced by the Hermes operator's compatibility audit and is covered by tests against a stand-in `hermes` command; it was not run live by the card that fixed it. Runtime behavior of items 6 and 9 was inferred from code paths and was not executed.
 
 ## Open upstream items
 

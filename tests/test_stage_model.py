@@ -1,10 +1,10 @@
 import json
 import logging
 import subprocess
+import sys
 
 import pytest
 
-from conftest import terminal_result
 from conveyor import stage_model
 from conveyor.stage_model import Action, Decision, Override, Settings, State
 
@@ -17,6 +17,7 @@ TO_SONNET = BASE + ["set-model", "t_1", "sonnet", "--provider", "anthropic"]
 TO_NONE = BASE + ["set-model", "t_1", "none"]
 STATE = {"implementer": {"model": "sonnet", "provider": "anthropic"},
          "review": {"model": "gpt-x", "provider": "openai-codex"}}
+T = stage_model.TIMEOUT_SECONDS
 
 
 def shown(model=None, provider=None, run_ended=None):
@@ -30,6 +31,10 @@ class FakeContext:
         self.source, self.profile_name, self.runner = source, profile_name, runner
         self.hooks, self.cli, self.dispatched = {}, {}, []
         self.comment_fails = False
+        self.delegated = False
+
+    def in_delegated_child(self):
+        return self.delegated
 
     def register_skill(self, name, path):
         pass
@@ -47,8 +52,7 @@ class FakeContext:
         return self.source
 
     def dispatch_tool(self, name, args):
-        if name == "terminal":
-            return terminal_result(self.runner, args)
+        assert name != "terminal", "a hook must not use the terminal tool"
         if self.comment_fails:
             raise RuntimeError("no comment")
         self.dispatched.append((name, args))
@@ -56,13 +60,21 @@ class FakeContext:
 
 
 class FakeRunner:
-    def __init__(self, current=None, fail=()):
-        self.current, self.fail, self.calls = current or shown(), fail, []
+    """`hermes kanban` as a function: `show` returns `current`, and `set-model` rewrites it unless `noop`."""
+
+    def __init__(self, current=None, fail=(), noop=False):
+        self.current, self.fail, self.noop, self.calls = current or shown(), fail, noop, []
 
     def __call__(self, argv, timeout):
         self.calls.append((argv, timeout))
         if "set-model" in argv and "set-model" in self.fail or "show" in argv and "show" in self.fail:
             return subprocess.CompletedProcess(argv, 2, "", "boom")
+        if "set-model" in argv and not self.noop:
+            data = json.loads(self.current)
+            model = argv[argv.index("set-model") + 2]
+            data["task"]["model_override"] = None if model == "none" else model
+            data["task"]["provider_override"] = argv[argv.index("--provider") + 1] if "--provider" in argv else None
+            self.current = json.dumps(data)
         return subprocess.CompletedProcess(argv, 0, self.current if "show" in argv else "", "")
 
     @property
@@ -85,6 +97,7 @@ def worker(monkeypatch, tmp_path):
 @pytest.fixture
 def ctx(plugin, runner, worker, home, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home.root))
+    monkeypatch.setattr(stage_model, "run_local", runner)
     home.add("impl", auto_load=["conveyor:worker-contract", "conveyor:implement"])
     context = FakeContext(runner)
     plugin.register(context)
@@ -111,20 +124,20 @@ def post(ctx, result, tool="kanban_request_review", args=None):
 def test_first_review_reads_and_switches_inside_pre_tool_call(ctx, runner):
     runner.current = shown("sonnet", "anthropic")
     assert pre(ctx) is None
-    assert runner.calls == [(SHOW, 12), (TO_REVIEW, 12)]
+    assert runner.calls == [(SHOW, T), (TO_REVIEW, T), (SHOW, T)]
     assert json.loads(state_file().read_text()) == STATE
 
 
 def test_first_review_of_a_card_without_override_stores_empty_implementer(ctx, runner):
     pre(ctx)
     assert json.loads(state_file().read_text())["implementer"] == {"model": "", "provider": ""}
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 def test_second_review_switches_to_the_stored_review_override_after_one_liveness_read(ctx, runner):
     write_state({**STATE, "review": {"model": "stored-model", "provider": ""}})
     pre(ctx)
-    assert runner.argvs == [SHOW, BASE + ["set-model", "t_1", "stored-model"]]
+    assert runner.argvs == [SHOW, BASE + ["set-model", "t_1", "stored-model"], SHOW]
     assert json.loads(state_file().read_text())["review"]["model"] == "stored-model"
 
 
@@ -132,14 +145,14 @@ def test_review_that_names_a_reviewer_still_switches_and_passes_unchanged(ctx, r
     assert pre(ctx, args={"reviewer": "qa", "task_id": "t_1", "metadata": {"head_sha": "abc"}}) == \
         {"action": "modify", "args": {"reviewer": "qa", "metadata": {
             "head_sha": "abc", "conveyor_required": {"chain": ["qa"], "head_sha": "abc"}}}}
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 def test_review_chain_directive_is_returned_after_the_switch(ctx, runner):
     ctx.settings["review_chain"] = ["rev"]
     assert pre(ctx, args={"summary": "s", "metadata": {"head_sha": "abc"}}) == {"action": "modify", "args": {
         "reviewer": "rev", "metadata": {"head_sha": "abc", "conveyor_required": {"chain": ["rev"], "head_sha": "abc"}}}}
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 def test_blocked_self_review_runs_no_subprocess_and_writes_no_state(ctx, runner):
@@ -164,9 +177,9 @@ def test_failed_review_after_a_switch_in_the_same_call_rolls_back(ctx, runner):
     write_state()
     pre(ctx)
     post(ctx, FAILED)
-    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, SHOW, TO_SONNET, SHOW]
     post(ctx, FAILED)
-    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW, SHOW, TO_SONNET, SHOW]
 
 
 def test_failed_changes_after_a_restore_in_the_same_call_switches_back(ctx, runner):
@@ -174,14 +187,14 @@ def test_failed_changes_after_a_restore_in_the_same_call_switches_back(ctx, runn
     write_state()
     pre(ctx, tool="kanban_request_changes")
     post(ctx, FAILED, tool="kanban_request_changes")
-    assert runner.argvs == [SHOW, TO_SONNET, SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW, SHOW, TO_REVIEW, SHOW]
 
 
 def test_changes_in_a_reviewer_session_without_review_model_restores_the_implementer(ctx, runner):
     ctx.settings = {}
     write_state()
     assert pre(ctx, tool="kanban_request_changes", args={"reason": "fix"}) is None
-    assert runner.calls == [(SHOW, 12), (TO_SONNET, 12)]
+    assert runner.calls == [(SHOW, T), (TO_SONNET, T), (SHOW, T)]
     assert state_file().exists()
 
 
@@ -189,7 +202,7 @@ def test_changes_of_a_card_that_had_no_override_clears_it(ctx, runner):
     ctx.settings = {}
     write_state({**STATE, "implementer": {"model": "", "provider": ""}})
     pre(ctx, tool="kanban_request_changes")
-    assert runner.argvs == [SHOW, TO_NONE]
+    assert runner.argvs == [SHOW, TO_NONE, SHOW]
 
 
 def test_changes_with_no_state_does_nothing(ctx, runner):
@@ -202,7 +215,7 @@ def test_state_in_the_old_shape_counts_as_missing(ctx, runner):
     pre(ctx, tool="kanban_request_changes")
     assert runner.calls == []
     pre(ctx)
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
     assert json.loads(state_file().read_text()) == {
         "implementer": {"model": "", "provider": ""}, "review": {"model": "gpt-x", "provider": "openai-codex"}}
 
@@ -212,7 +225,7 @@ def test_failed_review_puts_the_implementer_override_back(ctx, runner):
     pre(ctx)
     runner.calls.clear()
     post(ctx, FAILED)
-    assert runner.argvs == [SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW]
 
 
 def test_failed_changes_puts_the_review_override_back(ctx, runner):
@@ -221,7 +234,7 @@ def test_failed_changes_puts_the_review_override_back(ctx, runner):
     pre(ctx, tool="kanban_request_changes")
     runner.calls.clear()
     post(ctx, FAILED, tool="kanban_request_changes")
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 @pytest.mark.parametrize("tool", ["kanban_request_review", "kanban_request_changes"])
@@ -236,7 +249,7 @@ def test_result_that_is_not_json_counts_as_failed(ctx, runner):
     pre(ctx)
     runner.calls.clear()
     post(ctx, "Error: nope")
-    assert runner.argvs == [SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW]
 
 
 def test_failing_set_model_lets_the_call_through_and_posts_one_comment(ctx, runner):
@@ -256,12 +269,87 @@ def test_failing_set_model_keeps_the_route_review_directive(ctx, runner):
     assert len(ctx.dispatched) == 1
 
 
-def test_failing_show_changes_nothing_and_posts_nothing(ctx, runner):
+def test_failing_show_changes_nothing_lets_the_call_through_and_posts_one_comment(ctx, runner):
     runner.fail = ("show",)
     assert pre(ctx) is None
     assert runner.argvs == [SHOW]
-    assert ctx.dispatched == []
+    assert [args["body"][:40] for _, args in ctx.dispatched] == ["conveyor could not switch the card to th"]
     assert not state_file().exists()
+
+
+def test_failing_show_on_a_return_posts_one_comment_about_the_restore(ctx, runner):
+    ctx.settings = {}
+    write_state()
+    runner.fail = ("show",)
+    assert pre(ctx, tool="kanban_request_changes") is None
+    assert runner.argvs == [SHOW]
+    assert [args["body"][:42] for _, args in ctx.dispatched] == ["conveyor could not restore the implementer"]
+
+
+def test_failing_show_in_the_undo_posts_one_comment(ctx, runner):
+    write_state()
+    pre(ctx)
+    runner.fail = ("show",)
+    runner.calls.clear()
+    assert post(ctx, FAILED) is None
+    assert runner.argvs == [SHOW]
+    assert [args["body"][:42] for _, args in ctx.dispatched] == ["conveyor could not restore the implementer"]
+
+
+def test_a_set_model_that_exits_zero_but_changes_nothing_posts_one_comment(ctx, runner):
+    runner.noop = True
+    assert pre(ctx) is None
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
+    assert [args["body"][:40] for _, args in ctx.dispatched] == ["conveyor could not switch the card to th"]
+
+
+def test_a_failed_change_is_logged_with_its_category_and_no_value(ctx, runner, caplog):
+    runner.fail = ("set-model",)
+    with caplog.at_level("WARNING", logger="conveyor"):
+        pre(ctx)
+    assert [r.getMessage() for r in caplog.records] == [
+        "conveyor: could not switch the card to the review model: set-model failed"]
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("show", "the card could not be read"),
+    ("noop", "the card does not show the new model"),
+])
+def test_a_card_that_cannot_be_checked_is_logged_with_its_category(ctx, runner, caplog, change, expected):
+    if change == "show":
+        runner.fail = ("show",)
+    else:
+        runner.noop = True
+    with caplog.at_level("WARNING", logger="conveyor"):
+        pre(ctx)
+    assert [r.getMessage() for r in caplog.records] == [
+        f"conveyor: could not switch the card to the review model: {expected}"]
+
+
+@pytest.mark.parametrize("tool", ["kanban_request_review", "kanban_request_changes", "kanban_complete"])
+def test_a_delegate_task_child_takes_no_part(ctx, runner, tool):
+    ctx.delegated = True
+    write_state()
+    ctx.settings = {} if tool == "kanban_request_changes" else ctx.settings
+    assert pre(ctx, tool=tool, args={"summary": "s"}) is None
+    assert post(ctx, FAILED, tool=tool) is None
+    assert runner.calls == []
+    assert ctx.dispatched == []
+    assert json.loads(state_file().read_text()) == STATE
+
+
+def test_a_context_that_cannot_say_whether_it_is_a_delegate_child_counts_as_one(ctx, runner):
+    def broken():
+        raise RuntimeError("no session")
+    ctx.in_delegated_child = broken
+    assert pre(ctx) is None
+    assert runner.calls == []
+
+
+def test_a_context_without_in_delegated_child_still_switches(ctx, runner):
+    ctx.in_delegated_child = None
+    pre(ctx)
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 @pytest.mark.parametrize("tool, state", [("kanban_request_review", True), ("kanban_request_review", False),
@@ -304,10 +392,10 @@ def test_failing_set_model_and_failing_comment_stay_silent(ctx, runner):
     assert pre(ctx) is None
 
 
-def test_a_terminal_tool_that_raises_does_not_escape(ctx):
+def test_a_runner_that_raises_does_not_escape(ctx, monkeypatch):
     def broken(argv, timeout):
         raise RuntimeError("x")
-    ctx.runner = broken
+    monkeypatch.setattr(stage_model, "run_local", broken)
     assert pre(ctx) is None
     assert post(ctx, FAILED) is None
 
@@ -328,19 +416,31 @@ def test_no_model_change(ctx, runner, setup):
 
 def test_review_call_naming_the_own_card_is_handled(ctx, runner):
     pre(ctx, args={"task_id": "t_1"})
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
-def test_missing_board_in_the_environment_does_nothing(ctx, runner, monkeypatch):
-    monkeypatch.delenv("HERMES_KANBAN_BOARD")
-    pre(ctx)
+@pytest.mark.parametrize("board", ["../x", "", "a b"])
+def test_an_unusable_board_name_runs_nothing_and_posts_one_comment(ctx, runner, monkeypatch, board):
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", board)
+    assert pre(ctx) is None
     assert runner.calls == []
+    assert [args["body"][:40] for _, args in ctx.dispatched] == ["conveyor could not switch the card to th"]
+    assert list(stage_model.state_dir().glob("*")) == []
+
+
+def test_a_return_with_an_unusable_board_name_posts_nothing(ctx, runner, monkeypatch):
+    ctx.settings = {}
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "../x")
+    assert pre(ctx, tool="kanban_request_changes") is None
+    assert post(ctx, FAILED, tool="kanban_request_changes") is None
+    assert runner.calls == [] and ctx.dispatched == []
 
 
 def test_unsafe_card_id_never_reaches_a_path(ctx, runner, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "../x")
     pre(ctx)
     assert runner.calls == []
+    assert list(stage_model.state_dir().glob("*")) == []
 
 
 def test_completion_deletes_the_state_and_runs_no_subprocess(ctx, runner):
@@ -358,7 +458,7 @@ def test_empty_review_model_clears_the_pinned_override_and_records_it(ctx, runne
     ctx.settings = {"review_model": "", "review_provider": "openai-codex"}
     runner.current = shown("sonnet", "anthropic")
     assert pre(ctx) is None
-    assert runner.calls == [(SHOW, 12), (TO_NONE, 12)]
+    assert runner.calls == [(SHOW, T), (TO_NONE, T), (SHOW, T)]
     assert json.loads(state_file().read_text()) == {
         "implementer": {"model": "sonnet", "provider": "anthropic"},
         "review": {"model": "", "provider": ""}}
@@ -368,14 +468,14 @@ def test_return_after_a_cleared_review_restores_the_pinned_override(ctx, runner)
     ctx.settings = {}
     write_state({**STATE, "review": {"model": "", "provider": ""}})
     pre(ctx, tool="kanban_request_changes")
-    assert runner.argvs == [SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW]
 
 
 def test_second_review_with_empty_review_model_clears_again_without_storing_the_override(ctx, runner):
     ctx.settings = {}
     write_state({**STATE, "review": {"model": "", "provider": ""}})
     pre(ctx)
-    assert runner.argvs == [SHOW, TO_NONE]
+    assert runner.argvs == [SHOW, TO_NONE, SHOW]
 
 
 def test_empty_review_model_and_unpinned_card_runs_show_only_and_writes_no_state(ctx, runner):
@@ -392,13 +492,13 @@ def test_failed_review_after_a_cleared_override_puts_the_pinned_one_back(ctx, ru
     pre(ctx)
     runner.calls.clear()
     post(ctx, FAILED)
-    assert runner.argvs == [SHOW, TO_SONNET]
+    assert runner.argvs == [SHOW, TO_SONNET, SHOW]
 
 
 def test_review_model_set_still_moves_a_pinned_card_to_it(ctx, runner):
     runner.current = shown("sonnet", "anthropic")
     pre(ctx)
-    assert runner.argvs == [SHOW, TO_REVIEW]
+    assert runner.argvs == [SHOW, TO_REVIEW, SHOW]
 
 
 def test_decide_before_names_the_actions():
@@ -433,56 +533,42 @@ def test_state_dir_sits_under_the_hermes_home(tmp_path):
     assert stage_model.state_dir(tmp_path) == tmp_path / "plugin-data" / "conveyor" / "cards"
 
 
-class Terminal:
-    """`ctx.dispatch_tool` for the terminal tool: records each call and returns `result`."""
-
-    def __init__(self, result):
-        self.result, self.calls = result, []
-
-    def __call__(self, name, args):
-        self.calls.append((name, args))
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
+def test_run_local_returns_the_exit_code_and_both_streams():
+    done = stage_model.run_local([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"], 10)
+    assert (done.returncode, done.stdout.strip(), done.stderr.strip()) == (3, "out", "err")
 
 
-def test_the_terminal_runner_quotes_each_argument_and_passes_the_timeout():
-    terminal = Terminal(json.dumps({"output": "done", "exit_code": 0, "error": None}))
-    done = stage_model.terminal_runner(terminal)(["hermes", "kanban", "--board", "my board", "set-model", "t_1", "it's"], 12)
-    assert terminal.calls == [("terminal", {
-        "command": "hermes kanban --board 'my board' set-model t_1 'it'\"'\"'s'", "timeout": 12})]
-    assert (done.returncode, done.stdout) == (0, "done")
+def test_run_local_gives_the_child_the_environment_of_the_process(monkeypatch):
+    monkeypatch.setenv("CONVEYOR_PROBE", "from-the-worker")
+    done = stage_model.run_local([sys.executable, "-c", "import os; print(os.environ['CONVEYOR_PROBE'])"], 10)
+    assert done.stdout.strip() == "from-the-worker"
 
 
-def test_the_terminal_runner_reads_the_exit_code_of_the_result():
-    done = stage_model.terminal_runner(Terminal(json.dumps({"output": "boom", "exit_code": 3, "error": None})))(
-        ["hermes"], 12)
-    assert (done.returncode, done.stdout) == (3, "boom")
+def test_run_local_gives_the_child_no_input():
+    done = stage_model.run_local([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], 10)
+    assert (done.returncode, done.stdout.strip()) == (0, "''")
 
 
-@pytest.mark.parametrize("result", [
-    "not json",
-    json.dumps(["a list"]),
-    json.dumps({"output": "", "exit_code": None, "error": "Command timed out after 12 seconds"}),
-    json.dumps({"output": "", "exit_code": True, "error": None}),
-    json.dumps({"error": "terminal tool is disabled"}),
-    RuntimeError("no terminal tool"),
-])
-def test_a_terminal_result_without_an_exit_code_is_a_failure(result):
-    done = stage_model.terminal_runner(Terminal(result))(["hermes"], 12)
-    assert done.returncode == 124
-    assert done.stdout == ""
+def test_run_local_reports_a_missing_command_as_127():
+    done = stage_model.run_local(["conveyor-no-such-command"], 10)
+    assert done.returncode == 127 and done.stdout == ""
 
 
-def test_a_truncated_terminal_result_is_read_whole_from_the_spill_file(tmp_path):
-    spill = tmp_path / "spill.txt"
-    spill.write_text('{"task": {"id": "t_1"}, "runs": []}', encoding="utf-8")
-    result = json.dumps({"output": '{"task": ... [OUTPUT TRUNCATED] ...', "exit_code": 0, "error": None,
-                         "full_output_path": str(spill)})
-    done = stage_model.terminal_runner(Terminal(result))(["hermes"], 12)
-    assert (done.returncode, done.stdout) == (0, '{"task": {"id": "t_1"}, "runs": []}')
+def test_run_local_reports_a_timeout_as_124():
+    done = stage_model.run_local([sys.executable, "-c", "import time; time.sleep(30)"], 1)
+    assert done.returncode == 124 and done.stdout == ""
 
 
-def test_a_truncated_terminal_result_whose_spill_file_is_gone_is_a_failure(tmp_path):
-    result = json.dumps({"output": "{", "exit_code": 0, "error": None, "full_output_path": str(tmp_path / "gone")})
-    assert stage_model.terminal_runner(Terminal(result))(["hermes"], 12).returncode == 124
+def test_run_local_never_raises_on_output_it_cannot_decode():
+    done = stage_model.run_local([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')"], 10)
+    assert done.returncode == 0 and done.stdout
+
+
+def test_a_provider_without_a_model_is_never_written_and_posts_one_comment(ctx, runner, caplog):
+    write_state({**STATE, "review": {"model": "", "provider": "openai-codex"}})
+    with caplog.at_level("WARNING", logger="conveyor"):
+        assert pre(ctx) is None
+    assert runner.argvs == [SHOW]
+    assert [r.getMessage() for r in caplog.records] == [
+        "conveyor: could not switch the card to the review model: a provider without a model is not an override"]
+    assert len(ctx.dispatched) == 1
