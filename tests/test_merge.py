@@ -991,3 +991,69 @@ def test_run_command_passes_stdin_to_the_process():
 def test_run_command_reports_a_missing_binary_as_exit_127():
     result = merge.run_command(["conveyor-no-such-binary-xyz"])
     assert (result.returncode, result.stderr) == (127, "command not found: conveyor-no-such-binary-xyz")
+
+
+def sync_card(workspace="/work/shop/.worktrees/t_1"):
+    data = json.loads(card_json())
+    data["task"]["workspace_path"] = workspace
+    return json.dumps(data)
+
+
+class SyncProbe:
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def __call__(self, run, workspace, repo, base):
+        self.calls.append((workspace, repo, base))
+        return self.result
+
+
+def comments(runner):
+    return [call for call in runner.calls if call[0] == "hermes" and call[4] == "comment"]
+
+
+def test_a_merge_updates_the_local_checkout_of_the_cards_workspace(world, monkeypatch):
+    probe = SyncProbe(merge.checkout.Sync("updated", "conveyor moved the local main to x."))
+    monkeypatch.setattr(merge.checkout, "sync", probe)
+    queue(world.root)
+    (outcome,), runner = run(world, sync_card())
+    assert outcome.action == "merged"
+    assert probe.calls == [("/work/shop/.worktrees/t_1", "acme/shop", "main")]
+    assert comments(runner) == [COMMENT]
+    assert saved(world.root, "done")["local_checkout"] == "updated"
+
+
+def test_a_checkout_that_could_not_move_gets_one_comment_on_the_card_and_the_merge_stays_done(world, monkeypatch):
+    monkeypatch.setattr(merge.checkout, "sync", SyncProbe(merge.checkout.Sync("dirty", "the main checkout is dirty")))
+    queue(world.root)
+    (outcome,), runner = run(world, sync_card())
+    assert outcome.action == "merged" and files(world.root, "done") == ["main--t_1--9.json"]
+    assert comments(runner) == [COMMENT, ["hermes", "kanban", "--board", "main", "comment", "t_1", "the main checkout is dirty"]]
+    assert saved(world.root, "done")["local_checkout"] == "dirty"
+
+
+def test_a_sync_that_raises_never_changes_the_merge(world, monkeypatch):
+    def broken(*a):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(merge.checkout, "sync", broken)
+    queue(world.root)
+    (outcome,), _ = run(world, sync_card())
+    assert outcome.action == "merged"
+    assert saved(world.root, "done")["local_checkout"] == "error"
+
+
+def test_a_card_with_no_workspace_path_is_not_synced(world, monkeypatch):
+    probe = SyncProbe(merge.checkout.Sync("updated"))
+    monkeypatch.setattr(merge.checkout, "sync", probe)
+    queue(world.root)
+    run(world, card_json())
+    assert probe.calls == []
+
+
+def test_a_dry_run_and_a_failed_merge_sync_nothing(world, monkeypatch):
+    probe = SyncProbe(merge.checkout.Sync("updated"))
+    monkeypatch.setattr(merge.checkout, "sync", probe)
+    queue(world.root)
+    run(world, sync_card(), dry_run=True)
+    run(world, sync_card(), gh=(1, "boom"))
+    assert probe.calls == []

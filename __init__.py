@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, doctor, kanban, merge
+from . import chain, checkout, doctor, kanban, merge
 from .reviewer import REVIEW_TOOL, route_review
 
 if TYPE_CHECKING:
