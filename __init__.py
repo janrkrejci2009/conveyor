@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -39,8 +40,15 @@ def handle_cli(args: argparse.Namespace) -> int:
         return doctor.handle(args)
     if command == "merge":
         return merge.handle(args, merge.load_settings())
-    print("Usage: hermes conveyor {doctor [profile ...] [--json] | merge {run [--dry-run] [--json] | status [--json]}}")
+    print("Usage: hermes conveyor {doctor [profile ...] [--json] | merge {dry-run [--json] | status [--json]}}")
     return 2
+
+
+def _spawn(work) -> threading.Thread:
+    """Run `work` on a daemon thread: a merge pass can take minutes and must not hold the Kanban tick."""
+    thread = threading.Thread(target=work, name="conveyor-merge", daemon=True)
+    thread.start()
+    return thread
 
 
 def register(ctx: PluginContext) -> None:
@@ -129,9 +137,32 @@ def register(ctx: PluginContext) -> None:
             warn("merge enqueue", error)
         return None
 
+    def merge_pass(root: Path, settings: merge.MergeSettings) -> None:
+        try:
+            for outcome in merge.run_queue(root, settings):
+                if outcome.bad:
+                    log.warning("conveyor: merge %s for board=%s card=%s: %s", outcome.action, outcome.board,
+                                outcome.task_id, outcome.detail)
+        except merge.Busy:
+            pass
+        except Exception as error:
+            log.warning("conveyor: merge pass failed: %s", type(error).__name__)
+
+    def on_dispatch_tick(dry_run=False, **kwargs):
+        try:
+            settings = merge.settings_from(ctx.get_config)
+            root = doctor.hermes_root()
+            if dry_run or not settings.enabled or not merge.has_pending(root):
+                return None
+            _spawn(lambda: merge_pass(root, settings))
+        except Exception as error:
+            log.warning("conveyor: merge tick failed: %s", type(error).__name__)
+        return None
+
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("kanban_task_completed", on_task_completed)
+    ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick)
     ctx.register_cli_command(
         name="conveyor",
         help="Check the conveyor role profiles and run the merge queue",

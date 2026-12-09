@@ -58,7 +58,7 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert sorted(ctx.skills) == ["implement", "review", "worker-contract"]
     assert all(path.is_file() for path in ctx.skills.values())
     assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
-        "kanban_task_completed", "post_tool_call", "pre_tool_call"]
+        "kanban_task_completed", "on_kanban_dispatch_tick", "post_tool_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
@@ -179,7 +179,7 @@ def test_conveyor_with_no_subcommand_prints_usage_and_exits_2(plugin, capsys):
     assert handler(args) == 2
     out = capsys.readouterr().out
     assert out.startswith("Usage: hermes conveyor {doctor ")
-    assert "merge {run" in out
+    assert "merge {dry-run" in out
 
 
 def completed_hooks(plugin, monkeypatch, settings):
@@ -346,3 +346,61 @@ def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_s
 def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
     text = (ROOT / "skills" / "implement" / "SKILL.md").read_text(encoding="utf-8")
     assert "with the same `metadata.head_sha` and `metadata.pr` as your last handoff" in text
+
+
+def tick_hook(plugin, monkeypatch, settings):
+    """The dispatch-tick hook with the background thread run inline, and the queue runs it records."""
+    passes = []
+    monkeypatch.setattr(plugin, "_spawn", lambda work: work())
+    monkeypatch.setattr(plugin.merge, "run_queue", lambda root, settings, **kw: passes.append(settings) or [])
+    ctx = FakeContext(settings=settings)
+    plugin.register(ctx)
+    return ctx.hooks["on_kanban_dispatch_tick"], passes
+
+
+def put_pending(tmp_path, name="shop--t_1--7.json"):
+    folder = tmp_path / "isolated-hermes" / "plugin-data" / "conveyor" / "merge-queue" / "pending"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("{}")
+
+
+def test_a_dispatch_tick_runs_the_merge_queue_when_merging_is_enabled_and_a_request_waits(plugin, tmp_path, monkeypatch):
+    hook, passes = tick_hook(plugin, monkeypatch, {"merge_enabled": True, "merge_repos": ["acme/shop"]})
+    put_pending(tmp_path)
+    assert hook(board="shop", profile_name="default", dry_run=False, outcome="idle", result=None) is None
+    assert [s.repos for s in passes] == [("acme/shop",)]
+
+
+def test_a_dispatch_tick_does_nothing_when_merging_is_off_nothing_waits_or_it_is_a_dry_run(plugin, tmp_path, monkeypatch):
+    hook, passes = tick_hook(plugin, monkeypatch, {"merge_enabled": True})
+    hook(board="shop", dry_run=False)
+    put_pending(tmp_path)
+    hook(board="shop", dry_run=True)
+    off, passes_off = tick_hook(plugin, monkeypatch, {})
+    off(board="shop", dry_run=False)
+    assert passes == [] and passes_off == []
+
+
+def test_a_dispatch_tick_hands_the_pass_to_a_background_thread(plugin, tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(plugin, "_spawn", lambda work: started.append(work))
+    monkeypatch.setattr(plugin.merge, "run_queue", lambda *a, **k: pytest.fail("the tick must not merge inline"))
+    ctx = FakeContext(settings={"merge_enabled": True})
+    plugin.register(ctx)
+    put_pending(tmp_path)
+    ctx.hooks["on_kanban_dispatch_tick"](board="shop", dry_run=False)
+    assert len(started) == 1
+
+
+def test_a_busy_queue_or_a_failing_pass_never_escapes_the_tick(plugin, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(plugin, "_spawn", lambda work: work())
+    ctx = FakeContext(settings={"merge_enabled": True})
+    plugin.register(ctx)
+    put_pending(tmp_path)
+    for error in (plugin.merge.Busy(), OSError("disk")):
+        def broken(*a, **k):
+            raise error
+        monkeypatch.setattr(plugin.merge, "run_queue", broken)
+        with caplog.at_level("WARNING", logger="conveyor"):
+            assert ctx.hooks["on_kanban_dispatch_tick"](board="shop", dry_run=False) is None
+    assert [r.getMessage() for r in caplog.records] == ["conveyor: merge pass failed: OSError"]

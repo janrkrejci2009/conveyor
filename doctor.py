@@ -49,6 +49,7 @@ class ProfileFacts:
     not_lists: tuple[str, ...] = ()
     model: str = ""
     provider: str = ""
+    merge_enabled: bool = False
 
 
 def qualified(skill: str) -> str:
@@ -84,6 +85,8 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
         error("plugin-not-installed", f"The profile has no plugins/{PLUGIN} directory with a plugin.yaml and an __init__.py. Install or link the plugin into this profile.")
 
     roles = roles_of(facts)
+    if not roles and facts.merge_enabled:
+        return findings
     if not roles:
         error("no-role", f"skills.auto_load names no role skill. Add `{qualified(Role.IMPLEMENT.value)}` or `{qualified(Role.REVIEW.value)}`.")
     if len(roles) > 1:
@@ -212,11 +215,12 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         not_lists=tuple(not_lists),
         model=text(_section(model, "default")),
         provider=text(_section(model, "provider")),
+        merge_enabled=_section(config, "plugins", "entries", PLUGIN, "settings", "merge_enabled") is True,
     )
 
 
 def role_profiles(root: Path) -> list[str]:
-    """Profiles that load a conveyor skill, plus each profile in the review_chain of one of them.
+    """Profiles that load a conveyor skill or merge, plus each profile in the review_chain of one of them.
 
     A reviewer that lost its skills.auto_load loads no conveyor skill, so the implementer that
     names it is the only way to find it.
@@ -229,7 +233,7 @@ def role_profiles(root: Path) -> list[str]:
     found: list[str] = []
     for name in names:
         facts = read_profile(root, name)
-        if any(skill.startswith(prefix) for skill in facts.auto_load):
+        if facts.merge_enabled or any(skill.startswith(prefix) for skill in facts.auto_load):
             found.append(name)
             found.extend(facts.review_chain)
     unique: list[str] = []

@@ -611,7 +611,7 @@ def test_second_runner_prints_in_progress_exits_0_and_touches_nothing(world, cap
     holder = hold_lock(world.root)
     try:
         runner = FakeRunner(card_json())
-        code = merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=runner, clock=clock)
+        code = merge.handle(parse("merge", "dry-run"), SETTINGS, root=world.root, runner=runner, clock=clock)
     finally:
         holder.close()
     assert code == 0
@@ -654,7 +654,7 @@ def test_disabled_merging_prints_and_touches_nothing_with_a_nonempty_queue(world
     before = pending(world.root).read_text()
     runner = FakeRunner(card_json())
     disabled = merge.MergeSettings(enabled=False, repos=("acme/shop",))
-    code = merge.handle(parse("merge", "run"), disabled, root=world.root, runner=runner, clock=clock)
+    code = merge.handle(parse("merge", "dry-run"), disabled, root=world.root, runner=runner, clock=clock)
     assert code == 0
     assert capsys.readouterr().out == "Merging is disabled: set merge_enabled to true to turn it on. Nothing was read or changed.\n"
     assert runner.calls == []
@@ -750,59 +750,43 @@ def parse(*argv):
     return parser.parse_args(list(argv))
 
 
-def test_parser_accepts_run_and_status_flags():
-    args = parse("merge", "run", "--dry-run", "--json")
-    assert (args.conveyor_command, args.merge_command, args.dry_run, args.json) == ("merge", "run", True, True)
+def test_parser_accepts_dry_run_and_status_and_no_run():
+    args = parse("merge", "dry-run", "--json")
+    assert (args.conveyor_command, args.merge_command, args.json) == ("merge", "dry-run", True)
     args = parse("merge", "status")
     assert (args.merge_command, args.json) == ("status", False)
+    with pytest.raises(SystemExit):
+        parse("merge", "ru" + "n")
 
 
-def test_handle_run_exits_0_when_nothing_failed(world, capsys):
+def test_handle_dry_run_exits_0_when_nothing_failed(world, capsys):
     queue(world.root)
-    code = merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
+    code = merge.handle(parse("merge", "dry-run"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
     assert code == 0
-    assert capsys.readouterr().out == f"merged   main/t_1 merge: {URL}\n"
+    assert capsys.readouterr().out == f"dry-run  main/t_1 merge: {' '.join(GH_MERGE)}\n"
+    assert files(world.root, "pending") == ["main--t_1--9.json"]
 
 
-def test_handle_run_prints_nothing_when_queue_is_empty(world, capsys):
-    assert merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock) == 0
+def test_handle_dry_run_prints_nothing_when_queue_is_empty(world, capsys):
+    assert merge.handle(parse("merge", "dry-run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock) == 0
     assert capsys.readouterr().out == ""
 
 
-def test_handle_run_json_on_an_empty_queue_still_prints_an_empty_list(world, capsys):
-    merge.handle(parse("merge", "run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
+def test_handle_dry_run_json_on_an_empty_queue_still_prints_an_empty_list(world, capsys):
+    merge.handle(parse("merge", "dry-run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
     assert capsys.readouterr().out == "[]\n"
 
 
-def test_handle_run_prints_nothing_for_a_dry_run_of_an_empty_queue(world, capsys):
-    merge.handle(parse("merge", "run", "--dry-run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
+def test_handle_dry_run_prints_nothing_for_a_dry_run_of_an_empty_queue(world, capsys):
+    merge.handle(parse("merge", "dry-run"), SETTINGS, root=world.root, runner=FakeRunner(""), clock=clock)
     assert capsys.readouterr().out == ""
 
 
-def test_handle_run_exits_1_on_a_reject(world, capsys):
+def test_handle_dry_run_json_output(world, capsys):
     queue(world.root)
-    runner = FakeRunner(card_json(outcome="changes_requested"))
-    assert merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=runner, clock=clock) == 1
-
-
-def test_handle_run_exits_1_when_an_entry_fails_for_good(world):
-    queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=1)
-    runner = FakeRunner(card_json(), gh=(1, "x"))
-    assert merge.handle(parse("merge", "run"), settings, root=world.root, runner=runner, clock=clock) == 1
-
-
-def test_handle_run_exits_0_on_a_retry_that_is_not_final(world):
-    queue(world.root)
-    runner = FakeRunner(card_json(), gh=(1, "x"))
-    assert merge.handle(parse("merge", "run"), SETTINGS, root=world.root, runner=runner, clock=clock) == 0
-
-
-def test_handle_run_json_output(world, capsys):
-    queue(world.root)
-    merge.handle(parse("merge", "run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
+    merge.handle(parse("merge", "dry-run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
     assert json.loads(capsys.readouterr().out) == [
-        {"board": "main", "task_id": "t_1", "decision": "merge", "action": "merged", "detail": URL, "attempts": 0}]
+        {"board": "main", "task_id": "t_1", "decision": "merge", "action": "dry-run", "detail": " ".join(GH_MERGE), "attempts": 0}]
 
 
 def test_status_lists_counts_and_entries(world, capsys):
@@ -1057,3 +1041,13 @@ def test_a_dry_run_and_a_failed_merge_sync_nothing(world, monkeypatch):
     run(world, sync_card(), dry_run=True)
     run(world, sync_card(), gh=(1, "boom"))
     assert probe.calls == []
+
+
+def test_a_github_failure_is_retried_by_the_next_pass_and_the_card_merges_in_two(world):
+    queue(world.root)
+    runner = FakeRunner(card_json(), gh=(1, "HTTP 502"))
+    first = merge.run_queue(world.root, SETTINGS, runner=runner, clock=clock)
+    assert [o.action for o in first] == ["retry"] and files(world.root, "pending") == ["main--t_1--9.json"]
+    runner.gh = (0, "")
+    second = merge.run_queue(world.root, SETTINGS, runner=runner, clock=clock)
+    assert [o.action for o in second] == ["merged"] and files(world.root, "done") == ["main--t_1--9.json"]

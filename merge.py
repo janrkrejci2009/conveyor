@@ -483,6 +483,11 @@ def enqueue(root: Path, *, board: Any, task_id: Any, run_id: Any = None, profile
     return path if written else None
 
 
+def has_pending(root: Path) -> bool:
+    pending = queue_dir(root) / PENDING
+    return pending.is_dir() and any(pending.glob("*.json"))
+
+
 def read_entry(path: Path) -> Entry:
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -754,34 +759,35 @@ def render_status(report: Mapping[str, Sequence[Mapping[str, Any]]], as_json: bo
 
 
 def setup_parser(subparsers) -> None:
-    merge = subparsers.add_parser("merge", help="Merge approved pull requests from the merge queue")
+    merge = subparsers.add_parser("merge", help="Show the merge queue, or print what the next pass would do")
     commands = merge.add_subparsers(dest="merge_command")
-    run = commands.add_parser("run", help="Process the pending merge requests")
-    run.add_argument("--dry-run", action="store_true", help="Print each decision; run no gh and move no file")
-    run.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    dry = commands.add_parser("dry-run", help="Print each decision the next pass would make; run no gh and move no file")
+    dry.set_defaults(dry_run=True)
+    dry.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     show = commands.add_parser("status", help="List pending, done, and failed merge requests")
     show.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
 
 def handle(args, settings: MergeSettings, *, root: Optional[Path] = None, runner: Runner = run_command,
            clock: Clock = _utc_now) -> int:
+    """The CLI only reads: merging itself runs from the Kanban dispatch tick."""
     home = doctor.hermes_root() if root is None else root
     command = getattr(args, "merge_command", None)
     if command == "status":
         print(render_status(status(home), bool(getattr(args, "json", False))))
         return 0
-    if command == "run":
+    if command == "dry-run":
         if not settings.enabled:
             print("Merging is disabled: set merge_enabled to true to turn it on. Nothing was read or changed.")
             return 0
         try:
-            outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=bool(args.dry_run))
+            outcomes = run_queue(home, settings, runner=runner, clock=clock, dry_run=True)
         except Busy:
             print("Another merge run is in progress. Nothing was read or changed.")
             return 0
         text = render_run(outcomes, bool(args.json))
         if text:
             print(text)
-        return 1 if any(o.bad for o in outcomes) else 0
-    print("Usage: hermes conveyor merge {run [--dry-run] [--json] | status [--json]}")
+        return 0
+    print("Usage: hermes conveyor merge {dry-run [--json] | status [--json]}")
     return 2

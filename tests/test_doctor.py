@@ -263,3 +263,28 @@ def test_cli_json_output(monkeypatch, capsys, home):
 def test_cli_without_subcommand_prints_usage(capsys):
     assert doctor.handle(Namespace(conveyor_command=None)) == 2
     assert capsys.readouterr().out == "Usage: hermes conveyor doctor [profile ...] [--json]\n"
+
+
+def test_a_profile_that_only_merges_needs_no_role(home):
+    home.add("default", auto_load=(), merge_enabled=True)
+    (report,) = doctor.run(home.root, ["default"])
+    assert report.ok and report.roles == () and report.findings == ()
+
+
+def test_a_profile_with_no_role_and_no_merging_still_fails(home):
+    home.add("default", auto_load=(), merge_enabled=False)
+    (report,) = doctor.run(home.root, ["default"])
+    assert [f.code for f in report.findings] == ["no-role", "skill-not-loaded"]
+
+
+def test_a_merge_only_profile_still_needs_the_plugin_enabled_and_installed(home):
+    home.add("default", auto_load=(), merge_enabled=True, enabled=(), loadable=False)
+    (report,) = doctor.run(home.root, ["default"])
+    assert [f.code for f in report.findings] == ["plugin-not-enabled", "plugin-not-installed"]
+
+
+def test_checking_every_profile_includes_the_merge_only_one(home):
+    home.add("default", auto_load=(), merge_enabled=True)
+    home.add("impl", auto_load=IMPLEMENT, review_chain=["rev"])
+    home.add("rev", auto_load=REVIEW)
+    assert [r.profile for r in doctor.run(home.root, [])] == ["default", "impl", "rev"]
