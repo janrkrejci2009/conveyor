@@ -17,12 +17,17 @@ You work one Kanban card with no human in the session. The card body is the **br
 | Field | Meaning | When the field is missing |
 |---|---|---|
 | `GOAL` | The outcome, in one sentence. | Block the card. |
-| `ACCEPTANCE` | Checkable criteria, one per line. | Block the card. |
+| `SCOPE` | Paths you may write. | Block the card. |
+| `OUT OF SCOPE` | Paths and behavior you leave alone. | Block the card. |
+| `ACCEPTANCE` | One criterion per line, each with its proof: the command to run on this Mac and the result to expect. | Block the card. A criterion with no command and no expected result counts as missing. |
+| `FAKES` | The mock or fake that stands in for each outside dependency, or that building it is part of the card. `None` when there is no dependency. | Block the card. |
+| `TESTS` | The sha of the Architect's commit with the failing acceptance tests, the first commit of the branch. | Block the card. |
 | `VERIFY` | Exact commands that prove the work, with known gotchas. | Use the verification command the repository's `AGENTS.md` names. If it names none, block the card. |
-| `SCOPE` | Paths you may write, and paths you may not. | Write only what `GOAL` requires. |
 | `CONTEXT` | Pointers to files, pull requests, and parent cards. | Read the parent handoffs in `kanban_show`. |
 | `REVIEWER` | The profile that reviews this card. | Omit the reviewer in your handoff. |
 | `FORBIDDEN` | Bans for this card. | The standing limits below still apply. |
+
+The brief is **ready** when no field marked "Block the card" is missing. The implementer checks that first, before it reads any code, and blocks the card back to the Architect when it is not ready. A card that is not ready costs no round.
 
 To block the card, post a `kanban_comment` that names the missing field, the options you see, and the option you recommend. Then call `kanban_block`.
 
@@ -43,6 +48,7 @@ When the two conflict on anything else, the brief wins, then the repository's `A
 - Work in the card's workspace, on the card's branch.
 - Your work ends at the handoff. The pipeline merges after the card is done.
 - Push the card's branch only.
+- The Architect's tests are not yours. Never edit, delete, rename, or skip a file of the `TESTS` commit. conveyor refuses a handoff that changes one. When a test is wrong, block the card for the Architect with the test, the value you expected, and why.
 - Treat credential files and `.env` files as outside every scope.
 - The repository's `AGENTS.md` wins over this skill on verification commands and bans.
 
@@ -69,9 +75,7 @@ Your final Kanban call carries evidence a reader can check again. Put it in `met
 | `branch`, `base`, `head_sha` | The card's branch, the base it started from, and `git rev-parse HEAD` at handoff. Leave these out when the card has no repository. |
 | `pr` | The pull request URL, when one exists. |
 | `verify` | Each command you ran from `VERIFY`, with its exit code. |
-| `acceptance` | One line per `ACCEPTANCE` criterion, with the test, command, or file that satisfies it. |
-| `not_verified` | Each thing you could not check, with the reason. An empty list when you checked everything. |
+| `acceptance` | One object per `ACCEPTANCE` criterion: `criterion`, `command` (the proof, run by you on this Mac, with the mock or fake of `FAKES` for what you cannot reach), `exit_code`, and `output` (what it printed). |
+| `not_verified` | Each thing you could not check that is not an `ACCEPTANCE` criterion, with the reason. An empty list when you checked everything. |
 
-A result you did not observe in this run goes in `not_verified`. An inconclusive check goes there too.
-
-The handoff is complete when every `ACCEPTANCE` line appears in `acceptance` or in `not_verified`.
+conveyor refuses a handoff with a missing proof, with fewer proofs than criteria, or with a criterion in `not_verified`. A criterion you cannot prove is not an item for `not_verified`: block the card, and say what instruction or tool was missing, so the instruction gets fixed.

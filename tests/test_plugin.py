@@ -347,7 +347,7 @@ def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_s
 
 def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
     text = (ROOT / "skills" / "implement" / "SKILL.md").read_text(encoding="utf-8")
-    assert "with the same `metadata.head_sha` and `metadata.pr` as your last handoff" in text
+    assert "with the same `metadata.head_sha`, `metadata.pr`, and `metadata.acceptance` as your last handoff" in text
 
 
 def tick_hook(plugin, monkeypatch, settings):
@@ -406,3 +406,40 @@ def test_a_busy_queue_or_a_failing_pass_never_escapes_the_tick(plugin, tmp_path,
         with caplog.at_level("WARNING", logger="conveyor"):
             assert ctx.hooks["on_kanban_dispatch_tick"](board="shop", dry_run=False) is None
     assert [r.getMessage() for r in caplog.records] == ["conveyor: merge pass failed: OSError"]
+
+
+def skill_text(name):
+    return (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_the_contract_lists_the_fields_of_a_ready_brief_and_the_implementer_blocks_without_them():
+    text = skill_text("worker-contract")
+    for field in ("`GOAL`", "`SCOPE`", "`OUT OF SCOPE`", "`ACCEPTANCE`", "`FAKES`", "`TESTS`"):
+        row = next(line for line in text.splitlines() if line.startswith(f"| {field} |"))
+        assert row.endswith("Block the card. |") or "Block the card." in row
+    assert "before it reads any code, and blocks the card back to the Architect" in text
+    assert "block the card for the Architect" in skill_text("implement")
+
+
+def test_the_contract_asks_for_a_proof_object_per_criterion_and_no_criterion_in_not_verified():
+    text = skill_text("worker-contract")
+    assert "`criterion`, `command`" in text and "`exit_code`" in text and "`output`" in text
+    assert "A criterion you cannot prove is not an item for `not_verified`: block the card" in text
+
+
+def test_the_review_skill_reruns_the_proofs_and_checks_the_architects_files():
+    text = skill_text("review")
+    assert "run the proof of every `ACCEPTANCE` criterion yourself" in text
+    assert "git diff <tests sha> HEAD" in text
+
+
+def test_the_review_skill_blocks_the_card_for_the_architect_on_the_third_real_return():
+    text = skill_text("review")
+    assert "this would be the 3rd real return" in text
+    assert "`kind` `needs_input`" in text and "raise the model" in text
+    assert "three earlier rounds" not in text
+
+
+def test_no_skill_or_doc_names_a_profile_that_does_not_exist():
+    for path in PROSE + sorted((ROOT / "docs").glob("*.md")):
+        assert "developer-opus" not in path.read_text(encoding="utf-8"), path
