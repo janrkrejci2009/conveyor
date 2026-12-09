@@ -192,6 +192,15 @@ def test_the_claim_puts_the_escalation_model_back_on_the_card(folder):
     assert cards.writes == [("t_1", "big", "acme")]
 
 
+def test_a_model_the_update_hook_missed_is_recorded_at_the_implementer_claim(folder):
+    cards = FakeCards(t_1=view("running", "big", "acme"))
+    assert escalation.apply(cards, folder, "shop", "t_1") == "recorded"
+    assert escalation.read_escalation(folder, "shop", "t_1") == ("big", "acme")
+    assert cards.writes == []
+    cards.cards[("shop", "t_1")] = view("review", "big", "acme", "qa")
+    assert escalation.clear(cards, folder, "shop", "t_1") == "cleared"
+
+
 def test_a_card_with_no_escalation_is_never_written(folder):
     cards = FakeCards(t_1=view("running"), t_2=view("running", "pinned", "acme"))
     assert escalation.apply(cards, folder, "shop", "t_1") == "none"

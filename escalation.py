@@ -120,22 +120,31 @@ def record(cards: Cards, directory: Path, board: str, task: str) -> str:
     if read_escalation(directory, board, task) is not None:
         log.warning("conveyor: card %s already has an escalation model; a second change does not replace it", task)
         return "again"
+    return "recorded" if _write(directory, board, task, view) else "ignored"
+
+
+def _write(directory: Path, board: str, task: str, view: View) -> bool:
     path = chain_path(directory, board, task)
     if path is None:
-        return "ignored"
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".tmp")
     partial.write_text(json.dumps({"model": view.model, "provider": view.provider}), encoding="utf-8")
     os.replace(partial, path)
-    return "recorded"
+    return True
 
 
 def apply(cards: Cards, directory: Path, board: str, task: str) -> str:
-    """When the dispatcher claims the card for an implementer: put the escalation model on it."""
+    """When the dispatcher claims the card for an implementer: put the escalation model on it.
+
+    A card that reaches an implementer with a model but no escalation on file is recorded here: the
+    process that ran `set-model` may not have loaded conveyor, and only an escalation puts a model on a card."""
     wanted = read_escalation(directory, board, task)
-    if wanted is None:
-        return "none"
     view = cards.view(board, task)
+    if wanted is None:
+        if view is not None and view.model and _write(directory, board, task, view):
+            return "recorded"
+        return "none"
     if view is None or (view.model, view.provider) == wanted:
         return "kept"
     return "set" if cards.set_override(board, task, *wanted) else "failed"
