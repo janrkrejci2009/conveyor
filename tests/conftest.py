@@ -135,5 +135,6 @@ def settle_board_threads():
     yield
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline and any(
-            thread.name == "conveyor-board" and thread.is_alive() for thread in threading.enumerate()):
+            thread.name in ("conveyor-board", "conveyor-comment") and thread.is_alive()
+            for thread in threading.enumerate()):
         time.sleep(0.02)

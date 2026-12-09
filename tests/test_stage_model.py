@@ -540,27 +540,139 @@ def slow_event(monkeypatch, seconds):
     monkeypatch.setattr(kanban_db, "_append_event", slow)
 
 
-def test_a_write_that_has_begun_when_the_time_is_up_is_waited_for_and_stays_whole(ctx, board, monkeypatch):
+def settle():
+    deadline = time.monotonic() + 10
+    while any(t.name in ("conveyor-board", "conveyor-comment") and t.is_alive() for t in threading.enumerate()) \
+            and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+def slow_commit(monkeypatch, seconds):
+    """`write_txn` that takes `seconds` between the end of the work in the transaction and its COMMIT."""
+    kanban_db = importlib.import_module("hermes_cli.kanban_db")
+    original = kanban_db.write_txn
+
+    @contextlib.contextmanager
+    def txn(conn, **kwargs):
+        with original(conn, **kwargs):
+            yield conn
+            time.sleep(seconds)
+    monkeypatch.setattr(kanban_db, "write_txn", txn)
+    return lambda: monkeypatch.setattr(kanban_db, "write_txn", original)
+
+
+@pytest.mark.parametrize("tool, setup", [("kanban_request_review", "review"), ("kanban_request_changes", "return")])
+def test_a_write_that_has_not_reached_its_commit_when_the_time_is_up_writes_nothing_after_the_tool_call_failed(
+        ctx, board, monkeypatch, tool, setup):
+    if setup == "return":
+        write_state()
+        board.set_override("t_1", *REVIEW)
+    before = board.override()
     monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.2)
-    slow_event(monkeypatch, 0.6)
+    slow_event(monkeypatch, 0.8)  # the UPDATE ran, the event is not written yet: the thread holds the write lock
+    state_before = state_file().read_bytes() if state_file().exists() else None
+    assert pre(ctx, tool) is None
+    assert post(ctx, FAILED, tool) is None  # the tool failed while the write was still in its transaction
+    settle()  # the database answers: the late write meets its gate and is rolled back
+    assert board.override() == before and board.events() == []
+    assert (state_file().read_bytes() if state_file().exists() else None) == state_before
+    assert [p.name for p in stage_model.state_dir().glob("*")] == ([state_file().name] if state_before else [])
+    assert notified() == []
+    want = SWITCH_FAILED if setup == "review" else RESTORE_FAILED
+    assert [body[:len(want)] for body in comments(ctx)] == [want]
+
+
+def test_a_write_that_is_already_committing_when_the_time_is_up_is_waited_for_and_stays_whole(ctx, board, monkeypatch):
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.2)
+    slow_commit(monkeypatch, 0.6)
     assert pre(ctx) is None
     assert board.override() == REVIEW and len(board.events()) == 1
     assert json.loads(state_file().read_text()) == STATE
     assert comments(ctx) == []
 
 
-def test_a_write_that_has_begun_and_outlasts_the_grace_posts_one_comment_and_stays_whole(ctx, board, monkeypatch):
+def test_a_commit_that_outlasts_the_grace_posts_one_comment_and_the_failed_tool_call_puts_the_override_back(
+        ctx, board, monkeypatch):
     monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.1)
     monkeypatch.setattr(stage_model, "BOARD_GRACE_SECONDS", 0.1)
-    slow_event(monkeypatch, 0.8)
+    fast_again = slow_commit(monkeypatch, 0.8)
     assert pre(ctx) is None
     assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
-    deadline = time.monotonic() + 10
-    while any(t.name == "conveyor-board" and t.is_alive() for t in threading.enumerate()) \
-            and time.monotonic() < deadline:
-        time.sleep(0.02)
-    # the write had begun, so it ends whole: the card and its file agree
+    settle()  # the commit went through after the hook gave up: the card carries the review model
+    fast_again()
     assert board.override() == REVIEW and json.loads(state_file().read_text()) == STATE
+    assert post(ctx, FAILED) is None  # the undo is armed with what the card carried before
+    assert board.override() == SONNET
+    assert [kind for kind, _ in board.events()] == ["model_override_set", "model_override_set"]
+    assert len(comments(ctx)) == 1
+
+
+def test_a_commit_that_outlasts_the_grace_and_a_tool_call_that_succeeded_leave_the_card_on_the_review_model(
+        ctx, board, monkeypatch):
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.1)
+    monkeypatch.setattr(stage_model, "BOARD_GRACE_SECONDS", 0.1)
+    slow_commit(monkeypatch, 0.5)
+    pre(ctx)
+    settle()
+    assert post(ctx, OK) is None
+    assert board.override() == REVIEW and len(board.events()) == 1
+
+
+def locking_comment(ctx, board):
+    """A `kanban_comment` that needs the board's write lock, as the real one does."""
+    def dispatch(name, args):
+        assert name == "kanban_comment"
+        conn = sqlite3.connect(board.path, isolation_level=None, timeout=30)
+        try:
+            conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES (?, 'commented', 0)",
+                         (args["task_id"],))
+        finally:
+            conn.close()
+        ctx.dispatched.append((name, args))
+        return "{}"
+    ctx.dispatch_tool = dispatch
+
+
+def posted(board):
+    return [kind for kind, _ in board.events() if kind == "commented"]
+
+
+def test_a_comment_that_waits_for_a_locked_board_does_not_hold_the_hook_and_still_lands_once(
+        ctx, board, monkeypatch, caplog):
+    locking_comment(ctx, board)
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "20000")
+    monkeypatch.setattr(stage_model, "BOARD_SECONDS", 0.2)
+    monkeypatch.setattr(stage_model, "COMMENT_SECONDS", 0.2)
+    release = locked_at_open(board, 2.0)
+    try:
+        started = time.monotonic()
+        with caplog.at_level("WARNING", logger="conveyor"):
+            assert pre(ctx) is None
+        assert time.monotonic() - started < 0.9  # BOARD_SECONDS + COMMENT_SECONDS, not the 2 s of the lock
+        assert comments(ctx) == []
+    finally:
+        release.join()
+    settle()
+    assert board.override() == SONNET and not state_file().exists()
+    assert [body[:len(SWITCH_FAILED)] for body in comments(ctx)] == [SWITCH_FAILED]
+    assert posted(board) == ["commented"]
+    messages = [r.getMessage() for r in caplog.records]
+    assert "conveyor: the comment about the failure is still waiting for the board" in messages
+
+
+def test_a_comment_that_fits_in_the_time_is_posted_before_the_hook_returns(ctx, board):
+    board.set_status("t_1", "archived")
+    pre(ctx)
+    assert len(comments(ctx)) == 1
+
+
+def test_a_comment_that_raises_is_logged_without_its_text_and_does_not_escape(ctx, board, caplog):
+    ctx.comment_fails = True
+    board.set_status("t_1", "archived")
+    with caplog.at_level("WARNING", logger="conveyor"):
+        assert pre(ctx) is None
+    assert "conveyor: the comment about the failure could not be posted" in [r.getMessage() for r in caplog.records]
+    assert "no comment" not in " ".join(r.getMessage() for r in caplog.records)
 
 
 def test_a_kanban_object_that_raises_does_not_escape(ctx, board, monkeypatch):

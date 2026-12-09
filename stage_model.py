@@ -15,8 +15,8 @@ run is still the card's active run, writes the override and the `model_override_
 event, prepares the implementer's file, and only then commits. A run that lost the card
 changes nothing and leaves no file behind, and the file is published only after the
 commit, so a transaction that did not commit leaves none. The board gets a fixed time:
-a call that is still waiting for the database when the time is up changes nothing, even if
-the database answers later. The hook does not use the `terminal` tool: the terminal of a
+a call that has not reached its commit when the time is up is rolled back and changes nothing,
+even if the database answers later. The hook does not use the `terminal` tool: the terminal of a
 worker is fenced, and Hermes refuses every Kanban write that a command run there makes. The
 fence marker is in the environment of the terminal's children only, not in the worker's process.
 """
@@ -42,11 +42,13 @@ from .reviewer import REVIEW_TOOL, WORKER_SESSION
 CHANGES_TOOL = "kanban_request_changes"
 COMMENT_TOOL = "kanban_comment"
 # Hermes cuts a pre_tool_call callback off after 30 seconds and then blocks the tool call. A hook call
-# gives the board BOARD_SECONDS to answer, opening the database included, and BOARD_GRACE_SECONDS more
-# to finish a write that had already begun: 17 seconds at most, so the comment about a failure still
-# fits. After a write transaction has the database's write lock, it ends in milliseconds.
+# gives the board BOARD_SECONDS to answer, opening the database included. A write that is not at its
+# commit when that time is up is rolled back and writes nothing, even if the database answers later.
+# A write that is already committing gets BOARD_GRACE_SECONDS more (it ends in milliseconds once it has
+# the database's write lock), and the comment about a failure gets COMMENT_SECONDS: 20 seconds at most.
 BOARD_SECONDS = 12.0
 BOARD_GRACE_SECONDS = 5.0
+COMMENT_SECONDS = 3.0
 # Per attempt, once connected: Hermes retries the start and the end of a write transaction five times.
 BUSY_TIMEOUT_MS = 1500
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -257,12 +259,33 @@ def _owns(current: Any, run_id: str) -> bool:
     return current is not None and run_id.isdigit() and str(current) == run_id
 
 
+class UnknownOutcome(BoardError):
+    """The write was at its commit when the time ran out, so the card may carry the target.
+
+    `previous` is the override the card carried before, so that the undo can put it back.
+    """
+
+    def __init__(self, message: str, previous: Override):
+        super().__init__(message)
+        self.previous = previous
+
+
+class _Abandoned(BoardError):
+    """The caller's time ran out before the write reached its commit: the transaction is rolled back."""
+
+
 class _Job:
-    """Who decides whether a write may begin: the thread that wants it, or the caller whose time ran out."""
+    """Who decides how far a write may go: the thread that wants it, or the caller whose time ran out.
+
+    waiting -> writing (the thread holds the write lock) -> committing (the thread passed the last gate
+    before the commit). The caller can stop a job that is waiting or writing; one that is committing
+    ends by itself, in milliseconds.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._state = "waiting"
+        self.previous = Override()
 
     def begin(self) -> bool:
         with self._lock:
@@ -271,12 +294,23 @@ class _Job:
             self._state = "writing"
             return True
 
-    def cancel(self) -> bool:
+    def commit(self, previous: Override) -> bool:
+        """The last gate before the commit: once passed, the caller waits for the write instead of stopping it."""
         with self._lock:
-            if self._state != "waiting":
+            if self._state != "writing":
                 return False
-            self._state = "cancelled"
+            self._state = "committing"
+            self.previous = previous
             return True
+
+    def give_up(self) -> bool:
+        """True when the job will write nothing. False when it is committing and has to be waited for."""
+        with self._lock:
+            if self._state == "waiting":
+                self._state = "cancelled"
+            elif self._state == "writing":
+                self._state = "abandoned"
+            return self._state != "committing"
 
 
 class HermesKanban:
@@ -288,7 +322,8 @@ class HermesKanban:
 
     def _bounded(self, job: _Job, work: Callable[[], Any]) -> Any:
         """Run `work` on its own thread and give the board BOARD_SECONDS. Once the time is up, `work` is
-        cancelled unless its write has begun, and a cancelled `work` writes nothing when the database answers."""
+        stopped unless it is committing: a stopped `work` writes nothing, even when the database answers
+        later. One that is committing gets BOARD_GRACE_SECONDS, and past them the outcome is unknown."""
         box: dict[str, Any] = {}
 
         def run() -> None:
@@ -302,11 +337,11 @@ class HermesKanban:
         thread.start()
         thread.join(BOARD_SECONDS)
         if thread.is_alive():
-            if job.cancel():
+            if job.give_up():
                 raise BoardError("the board did not answer in time")
             thread.join(BOARD_GRACE_SECONDS)
             if thread.is_alive():
-                raise BoardError("the board did not finish the write in time")
+                raise UnknownOutcome("the board did not confirm the write in time", job.previous)
         if "error" in box:
             raise box["error"]
         return box["value"]
@@ -372,6 +407,10 @@ class HermesKanban:
 
                 try:
                     switched = self._write(kb, conn, task, run_id, target, record, job)
+                except _Abandoned:
+                    for file in pending:
+                        file.discard()
+                    raise
                 except Exception:
                     # The update ran and the transaction then failed. A failed COMMIT is rolled back, but
                     # one that raised after it went through has written the card: the file goes with it.
@@ -438,7 +477,7 @@ class HermesKanban:
             if previous == Override(model or "", provider or ""):
                 return Switched(Status.UNCHANGED, previous)
             if job is not None and not job.begin():
-                raise BoardError("the board did not answer in time")
+                raise _Abandoned("the board did not answer in time")
             changed = conn.execute(
                 "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ? AND current_run_id = ?",
                 (model, provider, task, int(run_id)))
@@ -447,10 +486,38 @@ class HermesKanban:
             kb._append_event(conn, task, "model_override_set", {"model": model, "provider": provider})
             if record is not None:
                 record(previous)
+            if job is not None and not job.commit(previous):
+                raise _Abandoned("the board did not answer in time")
             return Switched(Status.WRITTEN, previous)
 
 
 Commenter = Callable[[str, str], None]
+
+
+def in_background(post: Commenter) -> Commenter:
+    """A commenter that never holds a hook for more than COMMENT_SECONDS.
+
+    Posting a comment opens the board's database with the wait of Hermes itself (two minutes by default),
+    and Hermes vetoes the tool call of a hook that runs past 30 seconds. The post runs on a thread of its
+    own: the hook waits for it COMMENT_SECONDS at most, and when the board is still busy the post goes on in the
+    background and lands once, when the board answers. The log already has the category of the failure.
+    """
+
+    def send(task: str, body: str) -> None:
+        def run() -> None:
+            try:
+                post(task, body)
+            except Exception:
+                log.warning("conveyor: the comment about the failure could not be posted")
+
+        thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="conveyor-comment",
+                                  daemon=True)
+        thread.start()
+        thread.join(COMMENT_SECONDS)
+        if thread.is_alive():
+            log.warning("conveyor: the comment about the failure is still waiting for the board")
+
+    return send
 
 
 def before_tool_call(tool_name: Any, args: Any, *, settings: Settings, own_task: str, board: str,
@@ -491,6 +558,10 @@ def _before_tool_call(tool_name, args, settings, own_task, board, session_source
         _report(comment, own_task, "save the implementer's model, so it did not switch the card to the review model",
                 str(error))
         return NOTHING
+    except UnknownOutcome as error:
+        # The card may carry the target: the decision, with what it carried before, arms the undo.
+        _report(comment, own_task, _what(decision.action), _category(error))
+        return replace(decision, previous=error.previous)
     except Exception as error:
         _report(comment, own_task, _what(decision.action), _category(error))
         return NOTHING

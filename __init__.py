@@ -47,8 +47,8 @@ def register(ctx: PluginContext) -> None:
     for name, path in skill_files().items():
         ctx.register_skill(name, path)
 
-    def comment(task: str, body: str) -> None:
-        ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body})
+    comment = stage_model.in_background(
+        lambda task, body: ctx.dispatch_tool(stage_model.COMMENT_TOOL, {"task_id": task, "body": body}))
 
     # (card, tool) -> the override the card carried before the hook changed it, for the undo
     changed: dict[tuple[str, str], stage_model.Override] = {}
