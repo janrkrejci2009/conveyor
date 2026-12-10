@@ -260,6 +260,7 @@ def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
                    "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/", "plugin-data/conveyor/plan-reviews/",
                    "pre_api_request and pre_auxiliary_call", "PLAN SERIES or PLAN ROUND",
                    "pre_llm_call hook and the pre_tool_call hook", "kanban_db.block_task", "the code plan-review",
+                   "the hook starts that command itself",
                    "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
