@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review
+from . import chain, checkout, doctor, escalation, gates, kanban, links, merge, plan_review
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -149,10 +149,27 @@ def register(ctx: PluginContext) -> None:
         attempts.append([provider if isinstance(provider, str) else "", model if isinstance(model, str) else ""])
         return None
 
+    def comment_rewrite(args):
+        """A modify directive that swaps each pull request URL in the comment body for `owner/repo#number`.
+
+        It never vetoes. Outside a conveyor role in a Kanban worker session, or on any internal error, the comment is left alone."""
+        try:
+            if ctx.session_source() != WORKER_SESSION or not isinstance(args, dict):
+                return None
+            if not {doctor.Role.IMPLEMENT, doctor.Role.REVIEW} & set(roles(_text(ctx.profile_name))):
+                return None
+            body = links.rewrite(args.get("body"))
+        except Exception as error:
+            log.warning("conveyor: comment rewrite failed: %s", type(error).__name__)
+            return None
+        return {"action": "modify", "args": {"body": body}} if body is not None else None
+
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
         barrier = plan_barrier()
         if barrier:
             return barrier
+        if tool_name == kanban.COMMENT_TOOL:
+            return comment_rewrite(args)
         if tool_name == kanban.CHANGES_TOOL:
             return return_gate(args)
         if tool_name == chain.COMPLETE_TOOL:
