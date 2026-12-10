@@ -303,13 +303,13 @@ PLAN SERIES: t_00000001
 PLAN ROUND: 1
 ```
 
-Round 2 has round 1 among its parents. Its `PLAN SERIES` is round 1's id, it answers the author in an `AUTHOR RESPONSE` field, and it lists the cards it reviewed in a `BRIEFS` field, one task id per line:
+Round 2 has round 1 among its parents. Its `PLAN SERIES` is round 1's id, it answers the author in an `AUTHOR RESPONSE` field, and it lists the cards it reviewed in a `BRIEFS:` field, with one task id per line on the lines below the field name (no text on the same line as the field name):
 
 ```text
 PLAN SERIES: t_00000001
 PLAN ROUND: 2
 AUTHOR RESPONSE: The brief now names the tests commit.
-BRIEFS
+BRIEFS:
 t_00000003
 ```
 
