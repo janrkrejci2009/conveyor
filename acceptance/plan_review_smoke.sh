@@ -13,8 +13,8 @@
 # throwaway home, so no Kanban variable, no key and no real profile reaches it.
 #
 # Hermes installs the committed HEAD of this checkout, so commit before you run it. The reviewer's
-# worker that approved the card in the merge step is not run (it would need a model): the script closes
-# the card with the operator's CLI and writes the claimed and worker_bound events of that run into
+# worker that approved the second card in the merge step is not run (it would need a model): the script
+# closes that card with the operator's CLI and writes the claimed and worker_bound events of that run into
 # the throwaway board's database, which is what a dispatched reviewer's run carries.
 #
 # Usage: bash acceptance/plan_review_smoke.sh      (PLAN_REVIEW_SMOKE_DIR picks the parent folder)
@@ -278,8 +278,13 @@ step "call the handoff hook and the model-turn hook as the card's worker"
 if probe hooks; then echo "ok    both hooks refused the card"; else echo "FAIL  a hook did not refuse the card"; failed=1; fi
 
 # --- 3. the merge queue ----------------------------------------------------------------------------
-step "give the card a handoff and a reviewer's approval, so only the plan review stands in the way"
-kanban unblock "$ID" >/dev/null
+# A card in goal mode sends the handoff of the operator's CLI to a judge, which needs a model, so the merge
+# step uses a second card of the same covered profile, with no PLAN REVIEW line either.
+step "a second card of the same profile gets a handoff and a reviewer's approval, so only the plan review stands in the way"
+ID=$(kanban create "Smoke: implementer card for the merge queue" --assignee impl \
+       --body "GOAL: a fictional card with no PLAN REVIEW line." --json \
+     | "$PYTHON3" -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+case "$ID" in t_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "no card id" >&2; exit 1 ;; esac
 kanban request-review "$ID" --reviewer rev --summary "done" \
   --metadata '{"pr":"'$PR'","head_sha":"'$SHA'","conveyor_required":{"chain":["rev"],"head_sha":"'$SHA'"}}' >/dev/null
 kanban complete "$ID" --summary approved \
