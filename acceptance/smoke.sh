@@ -18,8 +18,11 @@
 # output of every command goes to a log inside the throwaway root, which is deleted and never
 # printed. stderr carries metadata only (the step and its code).
 #
-# Exit codes: 0 ok; 1 a step failed; 2 a pre-check refused (nothing was created or run);
-#             129, 130, 143 the script was stopped by HUP, INT or TERM.
+# Success is published only after the throwaway root is confirmed gone: a cleanup that fails turns
+# the run into SMOKE FAIL at cleanup.
+#
+# Exit codes: 0 ok; 1 a step failed or the cleanup failed; 2 a pre-check refused (nothing was
+#             created or run); 129, 130, 143 the script was stopped by HUP, INT or TERM.
 #
 # Needs bash, git, jq, hermes and a TMPDIR (or /tmp) that the current user owns. The first Hermes
 # call builds the throwaway home's own Python environment with `hermes pm repair`: it needs the
@@ -38,6 +41,8 @@ CHILD=0
 CUR_STEP="setup"
 ROOT=""
 OUT=""
+OUT_SET=0
+CLEAN_TRIED=0
 
 add_line() { SUMMARY="${SUMMARY}$1"$'\n'; }
 say() { printf 'smoke: %s\n' "$*" >&2; }
@@ -55,7 +60,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --out)
       [ $# -ge 2 ] || refuse "--out needs a file"
-      [ -z "$OUT" ] || refuse "--out given twice"
+      [ "$OUT_SET" -eq 0 ] || refuse "--out given twice"
+      OUT_SET=1
       OUT=$2
       shift 2
       ;;
@@ -79,7 +85,8 @@ SHA=$(git_clean rev-parse HEAD 2>/dev/null) || refuse "git rev-parse HEAD failed
 printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$' || refuse "HEAD is not a 40-hex commit"
 
 # ---- 2. --out pre-check ---------------------------------------------------------------------
-if [ -n "$OUT" ]; then
+# An empty value is a value that was given and is not an absolute path, so it is refused here.
+if [ "$OUT_SET" -eq 1 ]; then
   case "$OUT" in
     /*) ;;
     *) refuse "--out must be an absolute path" ;;
@@ -103,56 +110,88 @@ if [ ! -O "$ROOT_C" ] || [ -L "$RAW" ]; then rmdir "$RAW" 2>/dev/null; refuse "t
 ROOT=$ROOT_C
 readonly ROOT TMPC
 
+# Returns 0 only when the root is gone. Deletes only the root this run created: same canonical
+# path, a conveyor-smoke.* directory directly under the canonical TMPDIR, owned by us and not a
+# link. Never HOME, HERMES_HOME or --out.
 cleanup_root() {
   local top
   [ -n "$ROOT" ] || return 0
-  top=$(canon_dir "$ROOT") || return 0
-  # Delete only the root this run created: same canonical path, a conveyor-smoke.* directory
-  # directly under the canonical TMPDIR, owned by us and not a link. Never HOME or --out.
+  { [ -e "$ROOT" ] || [ -L "$ROOT" ]; } || return 0
+  top=$(canon_dir "$ROOT") || return 1
   if [ "$top" = "$ROOT" ] && [ -d "$ROOT" ] && [ ! -L "$ROOT" ] && [ -O "$ROOT" ]; then
     case "$ROOT" in
-      "$TMPC"/conveyor-smoke.*) rm -rf -- "$ROOT" ;;
+      "$TMPC"/conveyor-smoke.*)
+        rm -rf -- "$ROOT" 2>/dev/null
+        if [ -e "$ROOT" ]; then
+          # A read-only file or directory inside the root can block the delete: open it up once.
+          chmod -R u+rwX -- "$ROOT" 2>/dev/null
+          rm -rf -- "$ROOT" 2>/dev/null
+        fi
+        ;;
+      *) return 1 ;;
     esac
+  else
+    return 1
   fi
+  { [ -e "$ROOT" ] || [ -L "$ROOT" ]; } && return 1
+  return 0
+}
+cleanup_at_exit() {
+  [ "$CLEAN_TRIED" -eq 0 ] || return 0
+  CLEAN_TRIED=1
+  cleanup_root || say "cleanup failed: the throwaway root was left in place"
 }
 
 # ---- 7. cancellation: supervised steps, one cleanup point ---------------------------------
-kill_tree() {
-  local pid=$1 sig=$2 kid
-  for kid in $(pgrep -P "$pid" 2>/dev/null); do kill_tree "$kid" "$sig"; done
-  kill -s "$sig" "$pid" 2>/dev/null
-}
-terminate_child() {
-  local pid=$1 i
-  kill_tree "$pid" TERM
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50; do
-    kill -0 "$pid" 2>/dev/null || break
+# Job control gives every background step its own process group (the group id is the step's pid),
+# so a signal reaches the step and everything it started, even a grandchild whose parent is gone.
+set -m
+group_alive() { kill -0 -- "-$1" 2>/dev/null; }
+wait_group_gone() {
+  local pgid=$1 tenths=$2 i=0
+  while group_alive "$pgid"; do
+    [ "$i" -lt "$tenths" ] || return 1
     sleep 0.1
+    i=$((i + 1))
   done
-  if kill -0 "$pid" 2>/dev/null; then kill_tree "$pid" KILL; fi
-  wait "$pid" 2>/dev/null
+  return 0
+}
+# Forward $2 to the group, then escalate in bounded steps: TERM, then KILL.
+stop_group() {
+  local pgid=$1 sig=$2
+  group_alive "$pgid" || return 0
+  kill -s "$sig" -- "-$pgid" 2>/dev/null
+  wait_group_gone "$pgid" 20 && return 0
+  kill -s TERM -- "-$pgid" 2>/dev/null
+  wait_group_gone "$pgid" 20 && return 0
+  kill -s KILL -- "-$pgid" 2>/dev/null
+  wait_group_gone "$pgid" 30
 }
 on_signal() {
+  local code=$1 sig=$2
   trap '' TERM INT HUP
   say "stopped by signal during step $CUR_STEP"
-  if [ "$CHILD" -gt 0 ]; then terminate_child "$CHILD"; fi
-  exit "$1"
+  if [ "$CHILD" -gt 0 ]; then
+    stop_group "$CHILD" "$sig" || say "a process of step $CUR_STEP did not stop"
+    { wait "$CHILD"; } 2>/dev/null
+  fi
+  exit "$code"
 }
-trap cleanup_root EXIT
-trap 'on_signal 143' TERM
-trap 'on_signal 130' INT
-trap 'on_signal 129' HUP
+trap cleanup_at_exit EXIT
+trap 'on_signal 143 TERM' TERM
+trap 'on_signal 130 INT' INT
+trap 'on_signal 129 HUP' HUP
 
 # ---- 4. the clean environment for every hermes and git call after the root ------------------
 HOME_T="$ROOT/home"
-HH="$HOME_T/.hermes"
+HH="$ROOT/hermes"
 TMP_T="$ROOT/tmp"
 LOG="$ROOT/log.txt"
 OUTF="$ROOT/last.out"
-mkdir -p "$HH" "$TMP_T" || { say "cannot prepare the throwaway root"; exit 1; }
+mkdir -p "$HOME_T" "$HH" "$TMP_T" || { say "cannot prepare the throwaway root"; exit 1; }
 : >"$LOG"
 
-if [ -n "$OUT" ]; then
+if [ "$OUT_SET" -eq 1 ]; then
   out_dir=$(canon_dir "$(dirname -- "$OUT")") || refuse "--out: the parent directory does not exist"
   case "$out_dir/" in
     "$ROOT"/*) refuse "--out lies inside the throwaway root" ;;
@@ -165,10 +204,13 @@ CLEAN=(env -i "PATH=$PATH" "LANG=${LANG:-en_US.UTF-8}" "HOME=$HOME_T" "HERMES_HO
 # Run one command under the clean environment, in the background so that a signal reaches the
 # script at once. stdout goes to $OUTF, stderr to the log; neither is ever printed.
 run() {
+  local rc
   "${CLEAN[@]}" "$@" >"$OUTF" 2>>"$LOG" </dev/null &
   CHILD=$!
-  wait "$CHILD"
-  local rc=$?
+  { wait "$CHILD"; } 2>/dev/null
+  rc=$?
+  # Anything the step left running in its group is stopped before the next step starts.
+  stop_group "$CHILD" TERM || say "a process of step $CUR_STEP did not stop"
   CHILD=0
   return "$rc"
 }
@@ -236,23 +278,26 @@ step_install() {
 }
 
 step_revision() {
-  local p head
+  local p got
   for p in $TRIO; do
-    head=$(env -i "PATH=$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$(plugin_dir "$p")" rev-parse HEAD 2>/dev/null) || return 1
-    [ "$head" = "$SHA" ] || return 1
+    grun -C "$(plugin_dir "$p")" rev-parse HEAD || return $?
+    got=$(head -n 1 "$OUTF")
+    [ "$got" = "$SHA" ] || return 1
   done
 }
 
 step_doctor() {
   local p want
   hrun -p developer conveyor doctor developer qa-reviewer security-reviewer --json || return $?
+  jq -e 'type == "array" and length == 3 and all(.[]; type == "object")' "$OUTF" >/dev/null 2>&1 || return 1
+  # Each profile once, its single role, ok true and an explicit empty findings list: a missing or
+  # malformed field is a failure, never a pass.
   for p in $TRIO; do
     want=$(role_of "$p")
     jq -e --arg p "$p" --arg r "$want" \
-      '[.[] | select(.profile == $p)] | length == 1 and .[0].roles == [$r] and .[0].ok == true and (.[0].findings | length) == 0' \
+      '[.[] | select(.profile == $p)] | length == 1 and (.[0].roles == [$r]) and (.[0].ok == true) and (.[0].findings == [])' \
       "$OUTF" >/dev/null 2>&1 || return 1
   done
-  jq -e 'type == "array" and length == 3' "$OUTF" >/dev/null 2>&1 || return 1
   ROLES_LINE="roles:"
   for p in $TRIO; do ROLES_LINE="$ROLES_LINE $p=$(role_of "$p")"; done
 }
@@ -272,20 +317,16 @@ db_inside_root() {
 }
 
 step_board() {
-  local slug path found
+  local slug path
   hrun kanban boards create "$SMOKE_BOARD" || return $?
   hrun kanban boards list --json || return $?
-  found=0
+  jq -e 'type == "array"' "$OUTF" >/dev/null 2>&1 || return 1
+  # Both boards must be listed exactly once, each with a database path inside the root.
   for slug in "$SMOKE_BOARD" default; do
-    path=$(jq -r --arg s "$slug" '[.[] | select(.slug == $s)] | if length == 1 then .[0].db_path else empty end' "$OUTF" 2>/dev/null)
-    if [ -z "$path" ]; then
-      [ "$slug" = "$SMOKE_BOARD" ] && return 1
-      continue
-    fi
+    path=$(jq -r --arg s "$slug" '[.[] | select(type == "object" and .slug == $s)] | if length == 1 and (.[0].db_path | type) == "string" then .[0].db_path else empty end' "$OUTF" 2>/dev/null)
+    [ -n "$path" ] || return 1
     db_inside_root "$path" || return 1
-    found=$((found + 1))
   done
-  [ "$found" -ge 1 ] || return 1
 }
 
 CARD_ID=""
@@ -298,10 +339,10 @@ step_card() {
 step_dispatch() {
   hrun kanban --board "$SMOKE_BOARD" dispatch --dry-run --json || return $?
   jq -e --arg id "$CARD_ID" \
-    '(.spawned | length) == 1 and .spawned[0].task_id == $id and .spawned[0].assignee == "developer"' \
+    '(.spawned | type) == "array" and (.spawned | length) == 1 and .spawned[0].task_id == $id and .spawned[0].assignee == "developer"' \
     "$OUTF" >/dev/null 2>&1 || return 1
   hrun kanban --board "$SMOKE_BOARD" show "$CARD_ID" --json || return $?
-  jq -e '.task.status == "ready" and (.runs | length) == 0 and ([.events[].kind] | any(. == "claimed" or . == "spawned") | not)' \
+  jq -e '.task.status == "ready" and (.runs == []) and ((.events | type) == "array") and ([.events[].kind] | any(. == "claimed" or . == "spawned") | not)' \
     "$OUTF" >/dev/null 2>&1 || return 1
 }
 
@@ -318,19 +359,31 @@ for CUR_STEP in validate profiles install revision doctor board card dispatch; d
 done
 
 # ---- 8. the summary -------------------------------------------------------------------------
-if [ -z "$FAILED" ]; then
-  add_line "$ROLES_LINE"
-  add_line "card: $CARD_ID"
-  add_line "SMOKE OK"
-  CODE=0
-else
+# The verdict is published only after the root is confirmed gone, so a cleanup that fails can
+# never leave a SMOKE OK behind.
+add_roles_and_card() {
   [ -z "$ROLES_LINE" ] || add_line "$ROLES_LINE"
   [ -z "$CARD_ID" ] || add_line "card: $CARD_ID"
-  add_line "SMOKE FAIL at $FAILED"
+}
+CODE=0
+[ -z "$FAILED" ] || CODE=1
+add_roles_and_card
+
+CLEAN_TRIED=1
+if ! cleanup_root; then
+  say "cleanup failed: the throwaway root was left in place"
+  add_line "step cleanup: 1"
+  [ -n "$FAILED" ] || FAILED="cleanup"
   CODE=1
 fi
 
-if [ -n "$OUT" ]; then
+if [ -z "$FAILED" ]; then
+  add_line "SMOKE OK"
+else
+  add_line "SMOKE FAIL at $FAILED"
+fi
+
+if [ "$OUT_SET" -eq 1 ]; then
   if ! ( set -C; umask 077; printf '%s' "$SUMMARY" >"$OUT" ) 2>/dev/null; then
     say "could not write the --out file"
     SUMMARY="${SUMMARY%SMOKE OK$'\n'}"
