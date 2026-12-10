@@ -101,6 +101,57 @@ def test_uv_is_still_required_after_the_identity_and_before_the_root():
     assert uv_check < text.index('ROOT=$(mktemp -d "$BASE/'), "uv is still required before the throwaway root is created"
 
 
+FAKE_GIT = """#!/bin/sh
+# Answers the pinned commit only for the identity query of the tag v1.0.0; every other call is the real git.
+rev_parse=""
+tag_query=""
+for arg in "$@"; do
+\tcase "$arg" in
+\trev-parse) rev_parse=1 ;;
+\t"refs/tags/v1.0.0^{commit}") tag_query=1 ;;
+\tesac
+done
+if [ -n "$rev_parse" ] && [ -n "$tag_query" ]; then
+\techo "$*" >> "__LOG__"
+\techo "__COMMIT__"
+\texit 0
+fi
+exec "__GIT__" "$@"
+"""
+
+
+def test_with_a_valid_identity_and_no_uv_the_probe_refuses_uv_after_checking_the_tag(tmp_path):
+    """Behaviour, not text: the identity passes (a fake git answers the pinned commit for the tag), uv is
+    missing, and the script must stop with exit 2 and "uv is not on PATH" before it creates anything. The
+    fake git logs the identity query, so the identity must have been checked before the uv refusal."""
+    real_git = shutil.which("git")
+    real_bash = shutil.which("bash")
+    assert real_git and real_bash
+    bindir = tmp_path / "bin-fake-git"
+    bindir.mkdir()
+    log = tmp_path / "identity-queries.log"
+    fake = bindir / "git"
+    fake.write_text(FAKE_GIT.replace("__LOG__", str(log)).replace("__COMMIT__", V100).replace("__GIT__", real_git))
+    fake.chmod(0o755)
+    path = os.pathsep.join([str(bindir), "/usr/bin", "/bin"])
+    if shutil.which("uv", path=path) or shutil.which("uvx", path=path):
+        pytest.skip("uv is installed in /usr/bin or /bin; this test needs a PATH without uv")
+    assert shutil.which("realpath", path=path), "the script requires realpath"
+    clone = tmp_path / "any-hermes-dir"
+    clone.mkdir()
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": path, "HOME": str(tmp_path), "TMPDIR": str(tmpdir)}
+    done = subprocess.run([real_bash, str(SCRIPT), "--hermes-repo", str(clone), "v1.0.0"],
+                          capture_output=True, text=True, env=env, timeout=60, cwd=tmp_path)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert log.exists() and "refs/tags/v1.0.0^{commit}" in log.read_text(), \
+        f"the identity of the tag must be checked before uv is required; stderr: {done.stderr!r}"
+    assert "uv is not on PATH" in done.stderr, f"with a valid identity and no uv, uv is refused: {done.stderr!r}"
+    assert "not the pinned commit" not in done.stderr and "has no tag" not in done.stderr, done.stderr
+    assert list(tmpdir.iterdir()) == []
+
+
 def matrix_rows():
     rows = []
     for line in DOC.read_text(encoding="utf-8").splitlines():
