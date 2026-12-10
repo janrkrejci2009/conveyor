@@ -61,6 +61,7 @@ hermes config set kanban.review_dispatch true
 step 11 "turn the merge queue on in the gateway profile and the last reviewer"
 hermes config set plugins.entries.conveyor.settings.merge_enabled true
 hermes config set plugins.entries.conveyor.settings.merge_repos '["acme/shop"]'
+hermes config set plugins.entries.conveyor.settings.merge_required_checks '{"acme/shop": ["test", "validate"]}'
 hermes -p reviewer-opus config set plugins.entries.conveyor.settings.merge_enabled true
 
 step 9 "doctor"
