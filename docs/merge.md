@@ -2,7 +2,7 @@
 
 When a reviewer completes a card, conveyor can queue a merge request. On each Kanban dispatch tick, code with no LLM merges the pull request at the commit the reviewer approved. A `gh` failure stays queued and the next tick tries again, so nothing is scheduled outside Hermes.
 
-conveyor merges only when a human turned `merge_enabled` on and listed the repository in `merge_repos`. The pass runs in the gateway process and needs `gh` already logged in on that machine, and `gitleaks` on the `PATH` unless `merge_secret_scan` is `false`. conveyor never logs in for you.
+conveyor merges only when a human turned `merge_enabled` on, listed the repository in `merge_repos`, and named the CI checks it must wait for in `merge_required_checks`. The pass runs in the gateway process and needs `gh` already logged in on that machine, and `gitleaks` on the `PATH` unless `merge_secret_scan` is `false`. conveyor never logs in for you.
 
 ## Turn it on
 
@@ -16,6 +16,11 @@ plugins:
         merge_enabled: true
         merge_repos:
           - acme/shop
+        merge_required_checks:
+          acme/shop:
+            - test
+            - validate
+        merge_ci_wait_minutes: 60
         merge_method: squash
         merge_max_attempts: 5
         merge_secret_scan: true
@@ -26,6 +31,8 @@ plugins:
 | --- | --- | --- |
 | `merge_enabled` | The completion hook queues a merge request only when this is `true`. | `false` |
 | `merge_repos` | Allow-list of `owner/repo`. A pull request in any other repository is rejected. An empty list rejects everything. | empty |
+| `merge_required_checks` | Map of `owner/repo` to the names of the GitHub Actions checks that must pass on the approved commit. The key is read in lower case, each name is trimmed, and an empty or non-text name is dropped. A value that is not a list, or a list left empty, means the repository has no entry. A repository with no entry never merges (`ci-not-configured`). There is no setting that turns the requirement off. | empty |
+| `merge_ci_wait_minutes` | How long a request may wait for the required checks to finish, counted from the first wait. A whole number of 1 or more; anything else keeps the default. | `60` |
 | `merge_method` | `squash`, `merge`, or `rebase`. Any other value falls back to `squash`. | `squash` |
 | `merge_max_attempts` | Failed `gh` calls before the request moves to `failed/`. | `5` |
 | `merge_secret_scan` | Scan the pull request patch with `gitleaks` before merging. Anything other than a clear true or false keeps the default. | `true` |
@@ -51,6 +58,11 @@ For a pull request that passes every check, the runner runs, in order:
 
 ```sh
 hermes kanban --board <board> show <task_id> --json
+gh pr view https://github.com/acme/shop/pull/7 --json state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository
+gh api repos/acme/shop/branches/main
+gh api repos/acme/shop/rules/branches/main
+gh api --paginate --slurp "repos/acme/shop/commits/<approved_head_sha>/check-runs?per_page=100"
+gh api repos/acme/shop/commits/<approved_head_sha>/status
 gh pr diff https://github.com/acme/shop/pull/7 --patch
 gitleaks stdin --no-banner --redact --exit-code 2
 gh pr merge https://github.com/acme/shop/pull/7 --squash --match-head-commit <approved_head_sha>
@@ -61,9 +73,30 @@ hermes kanban --board <board> comment <task_id> "MERGE: <merge commit> (<head br
 
 The `gh pr diff` and `gitleaks` lines run only when `merge_secret_scan` is `true`. The `gh api` line runs only when `merge_delete_branch` is `true`.
 
+The `gh pr view`, `gh api` and `gh pr diff` reads before the merge are described in [Required checks](#required-checks-ci); `merge dry-run` runs none of them.
+
 `--match-head-commit` makes GitHub refuse the merge if the branch moved after the review. The entry moves to `done/` only when `gh pr view` reports `state` `MERGED`. If the state is anything else, GitHub may have put the pull request on auto-merge or in a merge queue. The runner then runs `gh pr merge <url> --disable-auto`, ignores its result, and moves the entry to `failed/` with the reason `not merged directly`. If `gh pr view` itself fails, the entry moves to `failed/` with `view-failed` and the merge is not retried, because it may already have happened. Check the pull request by hand.
 
-`gh pr merge` also exits 0 for a pull request that is already merged, without running the guarded merge. So the runner compares the `headRefOid` that `gh pr view` reports with the approved commit. When they differ, the pull request merged at another commit, for example after a push and a merge outside conveyor: the entry moves to `failed/` with `head-changed`, and the runner deletes no branch and posts no comment. A pull request already merged at the approved commit is a success.
+`gh pr merge` also exits 0 for a pull request that is already merged, without running the guarded merge. So the runner compares the `headRefOid` that `gh pr view` reports with the approved commit, and the `baseRefName` with `main`. When the head differs, the pull request merged at another commit, for example after a push and a merge outside conveyor: the entry moves to `failed/` with `head-changed`. When the base is not `main`, it moves to `failed/` with `wrong-base`. Either way the runner deletes no branch and posts no comment. A pull request already merged at the approved commit on `main` is a success.
+
+## Required checks (CI)
+
+The runner merges only when the checks you listed for the repository passed on the approved commit, and when the protection of `main` on GitHub makes GitHub itself demand them from everyone. After the card checks pass and before the secret scan, it runs these steps in order, and stops at the first one that ends the request:
+
+1. `gh pr view <url> --json state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository`. A failed or unreadable call is a retry with `ci-query-failed`. A `headRefOid` other than the approved commit is `head-changed`. A `baseRefName` other than `main` is `wrong-base`, also for a pull request that is already merged. State `MERGED` at the approved commit on `main` is a reconciliation: the entry moves to `done/` with `reconciled: true`, after the same branch deletion, comment and checkout update as a merge, and the runner reads no policy and no CI, runs no scan and calls no `gh pr merge`. It reuses this read. State `CLOSED` is `pr-closed`. Any state but `OPEN` after that is a retry with `ci-query-failed`.
+2. A repository with no names in `merge_required_checks` is `ci-not-configured`.
+3. The policy: `gh api repos/<owner>/<repo>/branches/main` and `gh api repos/<owner>/<repo>/rules/branches/main`. The first must say `protected` is `true`, `protection.required_status_checks.enforcement_level` is `everyone` (which covers administrators and the account the gateway uses), and, for each configured name, every `protection.required_status_checks.checks` entry with that `context` has `app_id` 15368 (GitHub Actions), and there is at least one. The second is a list, and no rule in it may have `type` `merge_queue`. Anything missing is `ci-not-enforced`: the runner reads no CI, scans nothing and does not merge. A failed call or a reply of another shape is a retry with `ci-query-failed`.
+4. The checks of the approved commit: `gh api --paginate --slurp "repos/<owner>/<repo>/commits/<sha>/check-runs?per_page=100"` (a list of pages, which the runner joins) and `gh api repos/<owner>/<repo>/commits/<sha>/status` (only its `statuses` list counts, because the combined `state` says `pending` when there is no status at all). A call that fails, or a reply of another shape, is a retry with `ci-query-failed`.
+5. The verdict. Only a check run whose `name` is configured, whose `app.id` is 15368 and whose `head_sha` is the approved commit counts; runs of other names, of other apps and of other commits, including the commit GitHub builds to test a merge, are ignored. The runner groups the runs by name and `check_suite.id` and keeps the run with the highest `id` of each group, so a rerun replaces the run before it, while two suites of one name (a `push` and a `pull_request` run) both have to pass. Per name: a kept run that completed with any `conclusion` but `success` (`skipped`, `neutral`, `cancelled`, `timed_out`, any new value) is red; otherwise a kept run that has not completed, or no kept run at all, is pending; otherwise it passes. A commit status whose `context` is a configured name is red for `failure` or `error`, passes for `success`, and is pending for anything else. Red wins over pending, and pending wins over a pass.
+6. Red: `failed/` with `ci-failed` and the reason `required checks failed: <names in the order of the config, separated by a comma and a space>`. The reason holds configured names only, never text from GitHub. Pending: the entry stays in `pending/` with the same `attempts` and no comment on the card. The first time it waits, the runner writes `ci_waiting_since` (UTC, like `enqueued_at`) and keeps it on every later pass, including a pass that ends in a retry. When `merge_ci_wait_minutes` or more have passed since then, the entry moves to `failed/` with `ci-timeout`. A commit with no check published yet is also pending. Green: the scan and the merge go on.
+
+After the merge, the final `gh pr view` also compares `baseRefName` with `main`. A different base moves the entry to `failed/` with `wrong-base`, and the runner deletes no branch and posts no comment. That is a race the runner detects after the fact and cannot prevent.
+
+The guarantee holds only while the protection of `main` on GitHub stays on. The runner checks the policy on every pass, but GitHub is what refuses a merge whose checks are not green, and what keeps a pull request from being retargeted. Set `merge_enabled: false` before you change the protection, the rules or the required checks of a repository, and turn it back on afterwards. The runner never writes to the protection.
+
+`merge dry-run` stays offline: it runs only `hermes kanban show` and prints the merge command followed by `; ci: not checked (dry-run)`.
+
+To run the same reads by hand, without the queue, call `merge.ci_probe("<owner>/<repo>", "<40-character sha>", ("test", "validate"))` from Python. It runs only the four `gh api` reads above (always all four) and returns `{"policy": "ok" | "ci-not-enforced" | "ci-query-failed", "ci": "pass" | "fail" | "pending" | "ci-query-failed"}`.
 
 ## Secret scan
 
@@ -104,13 +137,13 @@ The runner merges only when every check passes. Each failed check rejects the en
 | --- | --- | --- |
 | `skip` | No run on the card has `metadata.pr`. It is not a pull-request card. | Removed. |
 | `reject` | Any check above fails, or `gh pr merge` says the head branch was modified. | Moved to `failed/` with a code and a reason. Never retried. |
-| `merge` | Every check passes. | `gh` exit code 0 and `state` `MERGED` move it to `done/`. A nonzero `gh` exit adds 1 to `attempts` and keeps it in `pending/`, until `attempts` reaches `merge_max_attempts`. Then it moves to `failed/`. |
+| `merge` | Every check passes. | The required checks (see above) either end it in `failed/`, keep it in `pending/` as `waiting`, or let the merge go on. `gh` exit code 0 and `state` `MERGED` move it to `done/`. A nonzero `gh` exit adds 1 to `attempts` and keeps it in `pending/`, until `attempts` reaches `merge_max_attempts`. Then it moves to `failed/`. |
 
 GitHub signals a moved head with the message `Head branch was modified`. The runner matches that text in the `gh` error, ignoring case, and treats it as a reject at once. This text comes from the GitHub API, not from the `gh` source. A live test against a private repository on the free plan returned `GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)`. If GitHub changes the wording, the entry retries until `merge_max_attempts`, and `--match-head-commit` still stops the merge.
 
 If `hermes kanban show` fails or prints no card, that counts as a failed attempt in the same way.
 
-To retry a request that is in `failed/`, move its file back to `pending/` and set `attempts` to `0`.
+To retry a request that is in `failed/`, move its file back to `pending/` and set `attempts` to `0`. For `ci-failed` or `ci-timeout` after you reran the checks on the same commit, also delete `ci_waiting_since` from the file. A new commit needs a new review: a request for the old commit never merges it.
 
 ## Codes
 
@@ -121,7 +154,14 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `gh-failed` | `gh pr merge` exited nonzero. Retried. |
 | `gh-timeout` | `gh pr merge` timed out (exit code 124). Retried. |
 | `show-failed` | `hermes kanban show` failed or printed no card. Retried. |
-| `head-changed` | GitHub said the head branch was modified, or `gh pr view` reports a merged head other than the approved commit. Rejected, with no branch deletion and no comment. |
+| `head-changed` | GitHub said the head branch was modified, or `gh pr view` reports a head other than the approved commit, before or after the merge. Rejected, with no branch deletion and no comment. |
+| `wrong-base` | `gh pr view` reports a base other than `main`, before the merge, or after it. Rejected, with no branch deletion and no comment. |
+| `pr-closed` | The pull request is closed and not merged. Rejected. |
+| `ci-not-configured` | `merge_required_checks` has no names for the repository. Rejected. |
+| `ci-not-enforced` | The protection of `main` or its rules do not make GitHub require every configured check from everyone, from GitHub Actions, or a merge queue is on. Rejected. |
+| `ci-failed` | A required check completed without `success`, or a commit status with that name is `failure` or `error`. Rejected; the reason is `required checks failed: <names>`. |
+| `ci-timeout` | The required checks were still pending `merge_ci_wait_minutes` after the first wait. Rejected. |
+| `ci-query-failed` | One of the reads before the merge failed, or its reply had an unknown shape or state. Retried, counted like a failed `gh pr merge`, and with the exit code when `gh` gave one. |
 | `secret-found` | `gitleaks` found a secret in the pull request patch. Rejected, never retried, no merge. |
 | `scan-failed` | `gh pr diff` failed, or `gitleaks` is missing or failed without reporting a leak. Retried. |
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
@@ -133,7 +173,7 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 
 ## Limits
 
-The base branch of the pull request is not checked. A pull request retargeted after approval, at the same commit, still merges. The window between the last check and the call to GitHub is not closed: the card can change after the runner reads it. `--match-head-commit` is the only guard that holds at the moment of the merge.
+The window between the last check and the call to GitHub is not closed: the card, the base branch and the checks can change after the runner reads them. `--match-head-commit` is the only guard of the runner that holds at the moment of the merge, and it covers the head, not the base. The protection of `main` on GitHub is what holds the rest. A merge on another base is detected after the fact (`wrong-base`), not prevented.
 
 ## Where the files are
 
@@ -145,4 +185,4 @@ The base branch of the pull request is not checked. A pull request retargeted af
   failed/<board>--<task_id>--<run_id>.json
 ```
 
-`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, `merge_commit` when `gh` reported one, `branch_deleted`, and `commented`.
+`<run_id>` is the run that completed the card, from the hook. When the hook gave none, the part and its dashes are left out. The hook never overwrites a file, and never queues a completion again when a file for it is already in `pending/`, `done/`, or `failed/`. `<hermes root>` is the Hermes home with any `profiles/<name>` part removed, so every profile shares one queue. Each file is a small JSON object: `board`, `task_id`, `run_id`, `profile_name`, `enqueued_at`, and `attempts`. After a failed attempt it also holds `last_error` (a code) and `last_exit_code`. While it waits for the required checks it holds `ci_waiting_since`. A file in `failed/` adds `code`, `reason`, and `failed_at`. A file in `done/` adds `pr`, `merged_head_sha`, `merged_at`, `merge_commit` when `gh` reported one, `reconciled` when the pull request was already merged, `branch_deleted`, and `commented`.

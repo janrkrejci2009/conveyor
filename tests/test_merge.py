@@ -15,7 +15,27 @@ URL = "https://github.com/acme/shop/pull/7"
 REVIEW = ["conveyor:worker-contract", "conveyor:review"]
 IMPLEMENT = ["conveyor:worker-contract", "conveyor:implement"]
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-SETTINGS = merge.MergeSettings(enabled=True, repos=("acme/shop",))
+REQUIRED = {"acme/shop": ("test", "validate")}
+SETTINGS = merge.MergeSettings(enabled=True, repos=("acme/shop",), required_checks=REQUIRED)
+ACTIONS = 15368
+OPEN = json.dumps({"state": "OPEN", "mergeCommit": None, "headRefName": "feature/x", "headRefOid": SHA,
+                   "baseRefName": "main", "isCrossRepository": False})
+PROTECTION = json.dumps({"name": "main", "protected": True, "protection": {"required_status_checks": {
+    "enforcement_level": "everyone", "checks": [{"context": "test", "app_id": ACTIONS},
+                                                {"context": "validate", "app_id": ACTIONS}]}}})
+
+
+def green(sha=SHA):
+    """Both required checks green on `sha`, as `gh api --paginate --slurp` prints them."""
+    return json.dumps([{"total_count": 2, "check_runs": [
+        {"id": index, "name": name, "head_sha": sha, "status": "completed", "conclusion": "success",
+         "app": {"id": ACTIONS}, "check_suite": {"id": 100}} for index, name in ((1, "test"), (2, "validate"))]}])
+
+
+def opened(head=SHA):
+    return json.dumps({**json.loads(OPEN), "headRefOid": head})
+
+
 MERGED = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefName": "feature/x",
                      "headRefOid": SHA, "baseRefName": "main", "isCrossRepository": False})
 REVIEW_RUN = 9
@@ -57,8 +77,14 @@ def card_json(*, pr=URL, head=SHA, approved=SHA, outcome="approved", reviewer="r
 
 class FakeRunner:
     def __init__(self, show, gh=(0, ""), view=(0, MERGED), disable=(0, ""), show_code=0, show_err="", on_call=None,
-                 diff=(0, PATCH, ""), leaks=(0, "", ""), api=(0, ""), comment=(0, "")):
-        self.show, self.gh, self.view, self.disable = show, gh, view, disable
+                 diff=(0, PATCH, ""), leaks=(0, "", ""), api=(0, ""), comment=(0, ""), before=(0, OPEN),
+                 reads=None):
+        """`before` answers the first `gh pr view` (ahead of the merge), `view` every later one.
+        `reads` overrides the four CI reads: keys `branch`, `rules`, `checks`, `status`."""
+        self.show, self.gh, self.view, self.disable, self.before = show, gh, view, disable, before
+        self.reads = {"branch": (0, PROTECTION), "rules": (0, "[]"), "checks": (0, green()),
+                      "status": (0, json.dumps({"state": "pending", "statuses": []})), **(reads or {})}
+        self.views = 0
         self.show_code, self.show_err, self.on_call, self.calls = show_code, show_err, on_call, []
         self.diff, self.leaks, self.api, self.comment, self.stdin = diff, leaks, api, comment, []
 
@@ -72,12 +98,20 @@ class FakeRunner:
             return merge.CommandResult(self.leaks[0], self.leaks[1], self.leaks[2])
         if argv[0] == "gh" and argv[2] == "diff":
             return merge.CommandResult(self.diff[0], self.diff[1], self.diff[2])
+        if argv[0] == "gh" and argv[1] == "api" and "DELETE" not in argv:
+            path = argv[-1]
+            kind = ("rules" if "/rules/" in path else "branch" if path.endswith("/branches/main")
+                    else "checks" if "/check-runs" in path else "status")
+            code, out = self.reads[kind]
+            return merge.CommandResult(code, out, "api read stderr" if code else "")
         if argv[0] == "gh" and argv[1] == "api":
             return merge.CommandResult(self.api[0], "", self.api[1])
         if argv[0] == "hermes" and argv[4] == "comment":
             return merge.CommandResult(self.comment[0], "", self.comment[1])
         if argv[0] == "gh" and argv[2] == "view":
-            return merge.CommandResult(self.view[0], self.view[1], "view stderr" if self.view[0] else "")
+            self.views += 1
+            answer = self.before if self.views == 1 else self.view
+            return merge.CommandResult(answer[0], answer[1], "view stderr" if answer[0] else "")
         if argv[0] == "gh" and "--disable-auto" in argv:
             return merge.CommandResult(self.disable[0], "", self.disable[1])
         if argv[0] == "gh":
@@ -127,12 +161,17 @@ GH_DELETE = ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/featur
 COMMENT = ["hermes", "kanban", "--board", "main", "comment", "t_1", f"MERGE: {COMMIT} (feature/x -> main) {URL}"]
 GH_DISABLE = ["gh", "pr", "merge", URL, "--disable-auto"]
 SHOW = ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"]
+BRANCH = ["gh", "api", "repos/acme/shop/branches/main"]
+RULES = ["gh", "api", "repos/acme/shop/rules/branches/main"]
+CHECKS = ["gh", "api", "--paginate", "--slurp", f"repos/acme/shop/commits/{SHA}/check-runs?per_page=100"]
+STATUS = ["gh", "api", f"repos/acme/shop/commits/{SHA}/status"]
+CI_READS = [GH_VIEW, BRANCH, RULES, CHECKS, STATUS]  # the reads that now come between `show` and the scan
 
 
 def test_merge_runs_the_exact_gh_commands_and_moves_file_to_done(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json())
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
     assert runner.stdin == [PATCH]
     assert (outcome.decision, outcome.action, outcome.detail) == ("merge", "merged", URL)
     assert files(world.root, "pending") == [] and files(world.root, "done") == ["main--t_1--9.json"]
@@ -144,7 +183,7 @@ def test_merge_runs_the_exact_gh_commands_and_moves_file_to_done(world):
 @pytest.mark.parametrize("method", ["merge", "rebase"])
 def test_method_setting_picks_the_gh_flag(world, method):
     queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), method=method)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), method=method, required_checks=REQUIRED)
     _, runner = run(world, card_json(), settings)
     assert GH_MERGE[:4] + [f"--{method}"] + GH_MERGE[5:] in runner.calls
 
@@ -347,7 +386,7 @@ def test_pr_and_head_sha_come_from_the_newest_handoff(world):
          "metadata": {"review_outcome": "approved", "approved_head_sha": OTHER_SHA,
                       "conveyor_chain": {"chain": ["rev"], "head_sha": OTHER_SHA, "approvals": ["rev"]}}},
     ]})
-    _, runner = run(world, card)
+    _, runner = run(world, card, before=(0, opened(OTHER_SHA)), reads={"checks": (0, green(OTHER_SHA))})
     assert ["gh", "pr", "merge", "https://github.com/acme/shop/pull/8", "--squash", "--match-head-commit", OTHER_SHA] in runner.calls
 
 
@@ -438,7 +477,7 @@ def test_fifth_failure_moves_entry_to_failed_with_code_and_exit_code(world):
 
 def test_max_attempts_setting_is_honoured(world):
     queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=2)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=2, required_checks=REQUIRED)
     actions = [run(world, card_json(), settings, gh=(1, "x"))[0][0].action for _ in range(2)]
     assert actions == ["retry", "failed"]
 
@@ -449,14 +488,14 @@ def test_head_changed_at_github_is_a_reject_at_once_not_a_retry(world):
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", "the pull request head changed after approval")
     assert files(world.root, "pending") == [] and saved(world.root, "failed")["code"] == "head-changed"
     assert saved(world.root, "failed")["attempts"] == 0
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE]
 
 
 def test_a_pull_request_merged_at_another_head_is_a_head_changed_failure_with_no_cleanup(world):
     queue(world.root)
     view = json.dumps({**json.loads(MERGED), "headRefOid": OTHER_SHA})
     (outcome,), runner = run(world, card_json(), view=(0, view))
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
     assert (outcome.decision, outcome.action, outcome.detail) == (
         "reject", "rejected", "the pull request head changed after approval")
     assert files(world.root, "done") == [] and files(world.root, "pending") == []
@@ -469,14 +508,14 @@ def test_a_pull_request_already_merged_at_the_approved_head_is_a_success(world):
     (outcome,), runner = run(world, card_json(), gh=(0, "! Pull request acme/shop#7 was already merged"))
     assert (outcome.action, outcome.detail) == ("merged", URL)
     assert saved(world.root, "done")["merged_head_sha"] == SHA
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
 
 
 def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})),
                              disable=(1, "cannot disable"))
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DISABLE]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DISABLE]
     assert (outcome.action, outcome.detail) == ("rejected", "not merged directly")
     assert files(world.root, "done") == [] and files(world.root, "pending") == []
     failed = saved(world.root, "failed")
@@ -486,7 +525,7 @@ def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
 def test_view_failure_after_the_merge_call_fails_the_entry_and_does_not_retry_the_merge(world, capsys):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(1, ""))
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
     assert (outcome.action, outcome.stderr) == ("rejected", "view stderr")
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["reason"]) == ("view-failed", "gh pr view failed after the merge call")
@@ -535,7 +574,7 @@ def test_dry_run_runs_no_gh_and_keeps_the_pending_file(world):
     before = pending(world.root).read_text()
     (outcome,), runner = run(world, card_json(), dry_run=True)
     assert (outcome.decision, outcome.action) == ("merge", "dry-run")
-    assert outcome.detail == f"gh pr merge {URL} --squash --match-head-commit {SHA}"
+    assert outcome.detail == f"gh pr merge {URL} --squash --match-head-commit {SHA}; ci: not checked (dry-run)"
     assert [call[0] for call in runner.calls] == ["hermes"]
     assert pending(world.root).read_text() == before
     assert files(world.root, "done") == []
@@ -763,7 +802,7 @@ def test_handle_dry_run_exits_0_when_nothing_failed(world, capsys):
     queue(world.root)
     code = merge.handle(parse("merge", "dry-run"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
     assert code == 0
-    assert capsys.readouterr().out == f"dry-run  main/t_1 merge: {' '.join(GH_MERGE)}\n"
+    assert capsys.readouterr().out == f"dry-run  main/t_1 merge: {' '.join(GH_MERGE)}; ci: not checked (dry-run)\n"
     assert files(world.root, "pending") == ["main--t_1--9.json"]
 
 
@@ -786,7 +825,8 @@ def test_handle_dry_run_json_output(world, capsys):
     queue(world.root)
     merge.handle(parse("merge", "dry-run", "--json"), SETTINGS, root=world.root, runner=FakeRunner(card_json()), clock=clock)
     assert json.loads(capsys.readouterr().out) == [
-        {"board": "main", "task_id": "t_1", "decision": "merge", "action": "dry-run", "detail": " ".join(GH_MERGE), "attempts": 0}]
+        {"board": "main", "task_id": "t_1", "decision": "merge", "action": "dry-run", "detail": " ".join(GH_MERGE) + "; ci: not checked (dry-run)",
+         "attempts": 0}]
 
 
 def test_status_lists_counts_and_entries(world, capsys):
@@ -821,7 +861,7 @@ def test_a_clean_scan_lets_the_merge_run_with_the_patch_on_stdin_only(world):
     patch = "diff --git a/f b/f\n+value\n"
     (outcome,), runner = run(world, card_json(), diff=(0, patch, ""))
     assert outcome.action == "merged"
-    assert runner.calls[1:3] == [GH_DIFF, GITLEAKS]
+    assert runner.calls[6:8] == [GH_DIFF, GITLEAKS]
     assert runner.stdin == [patch]
     assert patch not in everything_on_disk(world.root)
 
@@ -834,7 +874,7 @@ def test_a_leak_rejects_at_once_runs_no_merge_and_keeps_the_leak_off_disk(world)
     assert (outcome.decision, outcome.action, outcome.detail) == (
         "reject", "rejected", "the secret scan found a secret in the pull request diff")
     assert outcome.stderr == redacted + " [redacted]"
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS]
     assert files(world.root, "pending") == [] and files(world.root, "done") == []
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["attempts"]) == ("secret-found", 0)
@@ -864,12 +904,12 @@ def test_a_failing_gh_pr_diff_is_a_retry_and_gitleaks_never_runs(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), diff=(1, "", "HTTP 502"))
     assert (outcome.action, outcome.detail, outcome.stderr) == ("retry", "scan-failed", "HTTP 502")
-    assert runner.calls == [SHOW, GH_DIFF]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF]
 
 
 def test_scan_failures_end_in_failed_with_the_scan_code_after_max_attempts(world):
     queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=2)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), max_attempts=2, required_checks=REQUIRED)
     actions = [run(world, card_json(), settings, leaks=(1, "", "x"))[0][0].action for _ in range(2)]
     assert actions == ["retry", "failed"]
     failed = saved(world.root, "failed")
@@ -878,10 +918,10 @@ def test_scan_failures_end_in_failed_with_the_scan_code_after_max_attempts(world
 
 def test_scan_off_runs_no_diff_and_no_gitleaks(world):
     queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), secret_scan=False)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), secret_scan=False, required_checks=REQUIRED)
     (outcome,), runner = run(world, card_json(), settings, leaks=(2, "", "leak"))
     assert outcome.action == "merged"
-    assert runner.calls == [SHOW, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
+    assert runner.calls == [SHOW, *CI_READS, GH_MERGE, GH_VIEW, GH_DELETE, COMMENT]
 
 
 def test_dry_run_runs_no_scan(world):
@@ -892,9 +932,9 @@ def test_dry_run_runs_no_scan(world):
 
 def test_branch_delete_off_runs_no_delete_and_records_false(world):
     queue(world.root)
-    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), delete_branch=False)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), delete_branch=False, required_checks=REQUIRED)
     (outcome,), runner = run(world, card_json(), settings)
-    assert runner.calls == [SHOW, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, COMMENT]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, COMMENT]
     assert (outcome.action, saved(world.root, "done")["branch_deleted"]) == ("merged", False)
 
 
@@ -920,7 +960,7 @@ def test_the_branch_is_not_deleted_for_a_fork_an_unknown_origin_or_the_base_bran
     body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": COMMIT}, "headRefOid": SHA, **view})
     (outcome,), runner = run(world, card_json(), view=(0, body))
     assert outcome.action == "merged"
-    assert [call for call in runner.calls if call[:2] == ["gh", "api"]] == []
+    assert [call for call in runner.calls if call[:2] == ["gh", "api"] and "-X" in call] == []
     assert saved(world.root, "done")["branch_deleted"] is False
 
 
@@ -965,7 +1005,7 @@ def test_a_not_merged_pull_request_gets_no_delete_and_no_comment(world):
     queue(world.root)
     _, runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})))
     assert runner.calls[-1] == GH_DISABLE
-    assert [call for call in runner.calls if call[:2] == ["gh", "api"] or "comment" in call] == []
+    assert [call for call in runner.calls if call[:2] == ["gh", "api"] and "-X" in call or "comment" in call] == []
 
 
 def test_run_command_passes_stdin_to_the_process():
@@ -1051,3 +1091,119 @@ def test_a_github_failure_is_retried_by_the_next_pass_and_the_card_merges_in_two
     runner.gh = (0, "")
     second = merge.run_queue(world.root, SETTINGS, runner=runner, clock=clock)
     assert [o.action for o in second] == ["merged"] and files(world.root, "done") == ["main--t_1--9.json"]
+
+
+# --- CI gate: cases the acceptance file leaves out ----------------------------------------------------------------
+
+
+def protection(*checks):
+    return json.dumps({"name": "main", "protected": True, "protection": {"required_status_checks": {
+        "enforcement_level": "everyone", "checks": [{"context": c, "app_id": a} for c, a in checks]}}})
+
+
+def test_a_name_that_is_also_pinned_to_any_source_is_not_enforced(world):
+    queue(world.root)
+    both = protection(("test", ACTIONS), ("test", None), ("validate", ACTIONS))
+    (outcome,), runner = run(world, card_json(), reads={"branch": (0, both)})
+    assert (outcome.action, saved(world.root, "failed")["code"]) == ("rejected", "ci-not-enforced")
+    assert merge_calls(runner) == [] and CHECKS not in runner.calls
+
+
+def test_a_required_run_with_no_usable_id_is_a_ci_query_failed_retry(world):
+    queue(world.root)
+    broken = json.dumps([{"total_count": 1, "check_runs": [
+        {"id": "x", "name": "test", "head_sha": SHA, "status": "completed", "conclusion": "success",
+         "app": {"id": ACTIONS}, "check_suite": {"id": 1}}]}])
+    (outcome,), runner = run(world, card_json(), reads={"checks": (0, broken)})
+    assert (outcome.action, outcome.detail, outcome.attempts) == ("retry", "ci-query-failed", 1)
+    assert merge_calls(runner) == []
+
+
+def test_a_ci_read_that_keeps_failing_ends_in_failed_with_the_fixed_reason_and_no_github_text(world):
+    queue(world.root)
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), required_checks=REQUIRED, max_attempts=2)
+    actions = [run(world, card_json(), settings, reads={"status": (1, "")})[0][0].action for _ in range(2)]
+    assert actions == ["retry", "failed"]
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == (
+        "ci-query-failed", "a GitHub read of the pull request, the protection or the checks failed with exit code 1")
+    assert "api read stderr" not in everything_on_disk(world.root)
+
+
+def waiting(world, since, at, minutes=60):
+    path = pending(world.root)
+    data = json.loads(path.read_text())
+    data["ci_waiting_since"] = since
+    path.write_text(json.dumps(data))
+    settings = merge.MergeSettings(enabled=True, repos=("acme/shop",), required_checks=REQUIRED, ci_wait_minutes=minutes)
+    runner = FakeRunner(card_json(), reads={"checks": (0, json.dumps([{"total_count": 0, "check_runs": []}]))})
+    (outcome,) = merge.run_queue(world.root, settings, runner=runner, clock=lambda: at)
+    return outcome, runner
+
+
+def test_the_wait_ends_exactly_when_the_minutes_have_passed(world):
+    queue(world.root)
+    since = "2026-01-02T03:04:05Z"
+    just_before, _ = waiting(world, since, NOW.replace(minute=4) + merge.timedelta(minutes=59, seconds=59))
+    assert just_before.action == "waiting"
+    exactly, runner = waiting(world, since, NOW + merge.timedelta(minutes=60))
+    assert (exactly.action, saved(world.root, "failed")["code"]) == ("rejected", "ci-timeout")
+    assert merge_calls(runner) == []
+
+
+def test_an_unreadable_waiting_time_starts_the_wait_again_instead_of_failing(world):
+    queue(world.root)
+    outcome, _ = waiting(world, "not a time", NOW)
+    assert outcome.action == "waiting"
+    assert json.loads(pending(world.root).read_text())["ci_waiting_since"] == "2026-01-02T03:04:05Z"
+
+
+@pytest.mark.parametrize("state, expected", [("success", "merged"), ("something-new", "waiting")])
+def test_a_commit_status_only_blocks_the_merge_when_it_is_not_success(world, state, expected):
+    queue(world.root)
+    body = json.dumps({"state": "pending", "statuses": [{"context": "test", "state": state}]})
+    (outcome,), _ = run(world, card_json(), reads={"status": (0, body)})
+    assert outcome.action == expected
+
+
+def test_a_pull_request_found_merged_is_marked_reconciled_and_runs_no_merge(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), before=(0, MERGED))
+    assert (outcome.action, saved(world.root, "done")["reconciled"]) == ("merged", True)
+    assert runner.calls == [SHOW, GH_VIEW, GH_DELETE, COMMENT]
+    queue_again = saved(world.root, "done")
+    assert "reconciled" not in json.loads(MERGED) and queue_again["merged_head_sha"] == SHA
+
+
+def test_a_pull_request_in_an_unknown_state_is_a_ci_query_failed_retry(world):
+    queue(world.root)
+    (outcome,), runner = run(world, card_json(), before=(0, json.dumps({**json.loads(OPEN), "state": "WEIRD"})))
+    assert (outcome.action, outcome.detail) == ("retry", "ci-query-failed")
+    assert merge_calls(runner) == [] and BRANCH not in runner.calls
+
+
+def test_the_repo_is_looked_up_in_lower_case_for_the_checks_but_read_as_the_url_spells_it(world):
+    url = "https://github.com/Acme/Shop/pull/7"
+    queue(world.root)
+    card = json.loads(card_json())
+    card["runs"][0]["metadata"]["pr"] = url
+    (outcome,), runner = run(world, json.dumps(card), merge.MergeSettings(
+        enabled=True, repos=("acme/shop",), required_checks=REQUIRED))
+    assert outcome.action == "merged"
+    assert ["gh", "api", "repos/Acme/Shop/branches/main"] in runner.calls
+
+
+@pytest.mark.parametrize("repo, sha, names", [("../x", SHA, ("test",)), ("acme/shop", "abc", ("test",)),
+                                              ("acme/shop", SHA, ()), ("acme/shop", SHA, ("",))])
+def test_ci_probe_refuses_input_that_is_not_a_repo_a_sha_and_names(repo, sha, names):
+    runner = FakeRunner("")
+    with pytest.raises(ValueError):
+        merge.ci_probe(repo, sha, names, runner=runner)
+    assert runner.calls == []
+
+
+def test_ci_probe_reports_a_failed_read_per_part_and_still_makes_all_four_reads():
+    runner = FakeRunner("", reads={"branch": (1, ""), "checks": (0, "not json")})
+    assert merge.ci_probe("acme/shop", SHA, ("test", "validate"), runner=runner) == {
+        "policy": "ci-query-failed", "ci": "ci-query-failed"}
+    assert runner.calls == [BRANCH, RULES, CHECKS, STATUS]
