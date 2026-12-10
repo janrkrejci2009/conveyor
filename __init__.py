@@ -74,6 +74,41 @@ def register(ctx: PluginContext) -> None:
     attempts: list = []
     reserved: dict = {}
 
+    def plan_covered(name: str):
+        """(True, settings) when `name` is an implementer profile that opted in to plan review, else (False, None)."""
+        facts = doctor.read_profile(doctor.hermes_root(), name)
+        if not facts.config_found or doctor.Role.IMPLEMENT not in doctor.roles_of(facts) or not facts.plan_review_set:
+            return False, None
+        return True, facts.plan_review
+
+    def plan_message(settings, board: str, task: str, read=runner) -> str:
+        """Why the card has no valid plan review, or "". An error in the rule is a refusal."""
+        try:
+            return plan_review.card_refusal(task_id=task, board=board, show=plan_review.reader(read, board),
+                                            directory=plan_review.receipts_dir(), settings=settings)
+        except Exception as error:
+            log.warning("conveyor: plan review check of card %s failed: %s", task, type(error).__name__)
+            return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
+
+    def plan_barrier():
+        """A block for each model turn and tool call of a covered implementer's worker that has no valid plan review.
+
+        Nothing is kept between calls: every turn and every tool call reads the card and the receipts again."""
+        try:
+            if ctx.session_source() != WORKER_SESSION:
+                return None
+            covered, settings = plan_covered(_text(ctx.profile_name))
+        except Exception:
+            return None
+        if not covered:
+            return None
+        message = plan_message(settings, os.environ.get("HERMES_KANBAN_BOARD", ""),
+                               os.environ.get("HERMES_KANBAN_TASK", ""))
+        return {"action": "block", "message": message} if message else None
+
+    def on_pre_llm_call(**kwargs):
+        return plan_barrier()
+
     def plan_scope(tool_name, args) -> bool:
         return plan_review.in_scope(tool_name=tool_name, args=args, session_source=ctx.session_source(),
                                     own_task=os.environ.get("HERMES_KANBAN_TASK", ""), profile=ctx.profile_name,
@@ -115,6 +150,9 @@ def register(ctx: PluginContext) -> None:
         return None
 
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
+        barrier = plan_barrier()
+        if barrier:
+            return barrier
         if tool_name == kanban.CHANGES_TOOL:
             return return_gate(args)
         if tool_name == chain.COMPLETE_TOOL:
@@ -226,12 +264,27 @@ def register(ctx: PluginContext) -> None:
     def on_task_blocked(task_id=None, board=None, **kwargs):
         leave_implementer(_text(board) or os.environ.get("HERMES_KANBAN_BOARD", ""), _text(task_id))
 
+    def refuse_at_claim(name: str, board: str, task: str) -> None:
+        """Block the card of a covered implementer that has no valid plan review, so the Architect sees it.
+
+        Best effort: when the block fails, the worker gate still stops every turn and tool call."""
+        try:
+            covered, settings = plan_covered(name)
+            # The dispatcher has no agent session, so the terminal tool may not run there: ask `hermes` directly then.
+            message = plan_message(settings, board, task, plan_review.with_fallback(runner, plan_review.process_runner)) \
+                if covered else ""
+            if message and not _cards().block(board, task, f"{message} The Architect must add a valid PLAN REVIEW line."):
+                log.warning("conveyor: could not block card %s that has no valid plan review", task)
+        except Exception as error:
+            log.warning("conveyor: blocking card %s without a valid plan review failed: %s", task, type(error).__name__)
+
     def on_task_claimed(task_id=None, board=None, assignee=None, **kwargs):
         """Runs in the dispatcher, after the claim and before the spawn. Only an implementer's card is touched."""
         try:
             name = _text(assignee)
             if not name or doctor.Role.IMPLEMENT not in roles(name):
                 return
+            refuse_at_claim(name, _text(board), _text(task_id))
             if escalation.apply(_cards(), escalation.escalations_dir(), _text(board), _text(task_id)) == "failed":
                 log.warning("conveyor: could not set the escalation model on card %s", task_id)
         except Exception as error:
@@ -297,6 +350,7 @@ def register(ctx: PluginContext) -> None:
             log.warning("conveyor: merge tick failed: %s", type(error).__name__)
         return None
 
+    ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("pre_api_request", on_model_attempt)
