@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, escalation, gates, kanban, merge
+from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -71,11 +71,54 @@ def register(ctx: PluginContext) -> None:
             raise FileNotFoundError("the profile has no config.yaml")
         return doctor.roles_of(facts)
 
+    attempts: list = []
+    reserved: dict = {}
+
+    def plan_scope(tool_name, args) -> bool:
+        return plan_review.in_scope(tool_name=tool_name, args=args, session_source=ctx.session_source(),
+                                    own_task=os.environ.get("HERMES_KANBAN_TASK", ""), profile=ctx.profile_name,
+                                    roles=roles)
+
+    def plan_gate(tool_name, args):
+        """Check the reviewer's round before the completion and reserve its slot. A refusal is a block."""
+        reserved.clear()
+        if not plan_scope(tool_name, args):
+            return None
+        try:
+            directive, found = plan_review.gate(
+                args=args, own=os.environ.get("HERMES_KANBAN_TASK", ""),
+                board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
+                directory=plan_review.receipts_dir(), runner=runner)
+        except Exception as error:
+            log.warning("conveyor: plan review check failed: %s", type(error).__name__)
+            return {"action": "block", "message": "conveyor: plan review: could not check the round, so it did not "
+                    "complete the card. Call kanban_complete again with the same metadata."}
+        if found is not None:
+            reserved["round"] = found
+        return directive
+
+    def write_plan_receipt(tool_name, args, result) -> None:
+        found = reserved.pop("round", None)
+        if found is None or not kanban.tool_succeeded(result) or not plan_scope(tool_name, args):
+            return
+        try:
+            plan_review.write_receipt(
+                plan_review.receipts_dir(), board=os.environ.get("HERMES_KANBAN_BOARD", ""),
+                task=os.environ.get("HERMES_KANBAN_TASK", ""), run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
+                profile=_text(ctx.profile_name), found=found, attempts=list(attempts))
+        except Exception as error:
+            log.warning("conveyor: could not write the plan-review receipt: %s", type(error).__name__)
+
+    def on_model_attempt(provider=None, model=None, **kwargs):
+        attempts.append([provider if isinstance(provider, str) else "", model if isinstance(model, str) else ""])
+        return None
+
     def on_pre_tool_call(tool_name=None, args=None, **kwargs):
         if tool_name == kanban.CHANGES_TOOL:
             return return_gate(args)
         if tool_name == chain.COMPLETE_TOOL:
-            return chain.on_completion(
+            directive = chain.on_completion(
                 tool_name, args,
                 profile=ctx.profile_name,
                 session_source=ctx.session_source(),
@@ -86,6 +129,9 @@ def register(ctx: PluginContext) -> None:
                 runner=runner,
                 dispatch=ctx.dispatch_tool,
             )
+            if directive and directive.get("action") == "block":
+                return directive
+            return plan_gate(tool_name, args) or directive
         if tool_name != REVIEW_TOOL:
             return None
         refusal = chain.reviewer_handoff(args, roles=roles, **chain_scope())
@@ -155,6 +201,8 @@ def register(ctx: PluginContext) -> None:
         }
 
     def on_post_tool_call(tool_name=None, args=None, result=None, **kwargs):
+        if tool_name == chain.COMPLETE_TOOL:
+            write_plan_receipt(tool_name, args, result)
         if tool_name == REVIEW_TOOL:
             try:
                 chain.after_handoff(args, result, review_chain=chain.read_setting(ctx.get_config), **chain_scope())
@@ -251,6 +299,8 @@ def register(ctx: PluginContext) -> None:
 
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("post_tool_call", on_post_tool_call)
+    ctx.register_hook("pre_api_request", on_model_attempt)
+    ctx.register_hook("pre_auxiliary_call", on_model_attempt)
     ctx.register_hook("kanban_task_completed", on_task_completed)
     ctx.register_hook("on_kanban_dispatch_tick", on_dispatch_tick)
     ctx.register_hook("kanban_task_claimed", on_task_claimed)

@@ -1,0 +1,320 @@
+"""Check a plan-review round when the reviewer completes it, and write a write-once receipt.
+
+A round is a reviewer's card whose body carries `PLAN SERIES:` and `PLAN ROUND:`. Round 1 opens
+a series (the series is the card's own id). Round 2 names the series in its parents, answers the
+author in `AUTHOR RESPONSE:` and lists the briefs it reviewed in `BRIEFS:`, one task id per line.
+
+Before the completion, `gate` checks the round and reserves the series slot. After a successful
+completion, `write_receipt` writes `<board>--<task>.json`, which pins the round, the reviewed
+briefs and every model attempt the worker made. The slot is never released: when the completion
+fails, that round of the series is spent and the Architect opens a new series.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from .doctor import Role, hermes_root
+from .gates import FIELD
+from .kanban import SAFE_NAME, TIMEOUT_SECONDS, show_argv
+from .reviewer import WORKER_SESSION
+
+log = logging.getLogger("conveyor")
+
+COMPLETE_TOOL = "kanban_complete"
+VERDICTS = ("approved", "blocked")
+TASK_ID = re.compile(r"t_[0-9a-f]{8}")
+ITEM_ID = re.compile(r"(?:-\s+)?(\S+)")
+SERIES_FIELD, ROUND_FIELD, RESPONSE_FIELD, BRIEFS_FIELD = "PLAN SERIES", "PLAN ROUND", "AUTHOR RESPONSE", "BRIEFS"
+
+Runner = Callable[[list[str], int], Any]
+Roles = Callable[[str], Any]
+
+
+class Refused(Exception):
+    """A round that cannot be completed. The message names a field and an id, never the card's text."""
+
+
+@dataclass(frozen=True)
+class Round:
+    series: str
+    number: int
+    verdict: str
+    body_sha256: str
+    briefs: dict
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _refuse(message: str) -> Refused:
+    return Refused(f"conveyor: plan review: {message}")
+
+
+def _block(message: str) -> dict:
+    return {"action": "block", "message": message}
+
+
+def sha256(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def receipts_dir(root: Optional[Path] = None) -> Path:
+    return (hermes_root() if root is None else root) / "plugin-data" / "conveyor" / "plan-reviews"
+
+
+def receipt_path(directory: Path, board: str, task: str) -> Optional[Path]:
+    if not (SAFE_NAME.fullmatch(board) and SAFE_NAME.fullmatch(task)):
+        return None
+    return directory / f"{board}--{task}.json"
+
+
+def read_receipt(directory: Path, board: str, task: str) -> Optional[dict]:
+    """The stored receipt of `task`, or None when it is missing, unreadable, not JSON, or of another card."""
+    path = receipt_path(directory, board, task)
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("board") != board or data.get("task_id") != task:
+        return None
+    return data
+
+
+def _fields(body: str, name: str) -> list[tuple[int, str]]:
+    found = []
+    for index, line in enumerate(body.splitlines()):
+        match = FIELD.match(line)
+        if match and match.group(1).strip() == name:
+            found.append((index, match.group(2).strip()))
+    return found
+
+
+def _one_field(body: str, name: str, own: str) -> tuple[int, str]:
+    found = _fields(body, name)
+    if len(found) != 1:
+        raise _refuse(f"card {own} must have exactly one {name} field and has {len(found)}.")
+    return found[0]
+
+
+def _brief_ids(body: str, own: str) -> list[str]:
+    index, inline = _one_field(body, BRIEFS_FIELD, own)
+    if inline:
+        raise _refuse(f"card {own}: the {BRIEFS_FIELD} field must list one task id per line below it, not text on the same line.")
+    ids: list[str] = []
+    for line in body.splitlines()[index + 1:]:
+        if not line.strip():
+            break
+        item = ITEM_ID.fullmatch(line.strip())
+        if not item or not TASK_ID.fullmatch(item.group(1)):
+            raise _refuse(f"card {own}: a line of {BRIEFS_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
+        ids.append(item.group(1))
+    if not ids:
+        raise _refuse(f"card {own}: {BRIEFS_FIELD} lists no task id.")
+    if len(set(ids)) != len(ids):
+        raise _refuse(f"card {own}: {BRIEFS_FIELD} lists a task id more than once.")
+    return ids
+
+
+def has_plan_fields(body: str) -> bool:
+    return bool(_fields(body, SERIES_FIELD) or _fields(body, ROUND_FIELD))
+
+
+def parse_header(body: str, own: str, parents: list[str]) -> tuple[str, int, list[str]]:
+    """(series, round, brief ids) of a round, or raises Refused. Brief ids are empty for round 1."""
+    _, series = _one_field(body, SERIES_FIELD, own)
+    _, number = _one_field(body, ROUND_FIELD, own)
+    if number not in ("1", "2"):
+        raise _refuse(f"card {own}: {ROUND_FIELD} must be 1 or 2.")
+    if not TASK_ID.fullmatch(series):
+        raise _refuse(f"card {own}: {SERIES_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
+    if number == "1":
+        if series != own:
+            raise _refuse(f"card {own}: in round 1 {SERIES_FIELD} must be the card's own id.")
+        return series, 1, []
+    if series == own:
+        raise _refuse(f"card {own}: in round 2 {SERIES_FIELD} must be the id of round 1, not the card's own id.")
+    if series not in parents:
+        raise _refuse(f"card {own}: round 1 ({series}) is not a parent of this card.")
+    index, response = _one_field(body, RESPONSE_FIELD, own)
+    following = body.splitlines()[index + 1:index + 2]
+    if not response and not (following and following[0].strip() and not FIELD.match(following[0])):
+        raise _refuse(f"card {own}: {RESPONSE_FIELD} is empty.")
+    return series, 2, _brief_ids(body, own)
+
+
+def _first_object(text: str) -> Any:
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(text):
+        if char == "{":
+            try:
+                return decoder.raw_decode(text[start:])[0]
+            except ValueError:
+                continue
+    return None
+
+
+def _read(runner: Runner, board: str, task: str, what: str) -> dict:
+    shown = runner(show_argv(board, task), TIMEOUT_SECONDS)
+    data = _first_object(shown.stdout) if shown.returncode == 0 else None
+    card = data.get("task") if isinstance(data, dict) else None
+    if not isinstance(card, dict) or _text(card.get("id")) != task or not isinstance(card.get("body"), str) \
+            or not isinstance(data.get("events", []), list):
+        raise _refuse(f"could not read {what} {task}.")
+    return data
+
+
+def _time(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _events(data: dict) -> list[dict]:
+    return [event for event in data.get("events") or [] if isinstance(event, dict)]
+
+
+def _claimed_at(data: dict, run_id: str, own: str) -> float:
+    times = [_time(event.get("created_at")) for event in _events(data)
+             if event.get("kind") == "claimed" and str(event.get("run_id")) == run_id]
+    if not run_id or not times or None in times:
+        raise _refuse(f"card {own}: the claim of run {run_id or 'unknown'} is not in the card's events.")
+    return max(times)  # type: ignore[type-var]
+
+
+def _edited_after(data: dict, moment: float) -> bool:
+    for event in _events(data):
+        if event.get("kind") == "edited":
+            when = _time(event.get("created_at"))
+            if when is None or when > moment:
+                return True
+    return False
+
+
+def _parents(data: dict) -> list[str]:
+    found = []
+    for item in data.get("parents") or []:
+        found.append(_text(item.get("id")) if isinstance(item, dict) else _text(item))
+    return found
+
+
+def _metadata(args: Any) -> dict:
+    value = args.get("metadata") if isinstance(args, dict) else None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def reserve(directory: Path, board: str, series: str, number: int) -> None:
+    """Take the slot of this round of the series. Raises FileExistsError when it is taken."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    os.close(os.open(directory / f"{board}--{series}--r{number}.slot", flags, 0o600))
+
+
+def check(args: Any, *, own: str, board: str, run_id: str, directory: Path, runner: Runner) -> Optional[Round]:
+    """The checked round of the own card, or None when the card has no plan fields. Raises Refused."""
+    if not SAFE_NAME.fullmatch(board) or not TASK_ID.fullmatch(own):
+        return None
+    data = _read(runner, board, own, "the card")
+    body = data["task"]["body"]
+    if not has_plan_fields(body):
+        return None
+    series, number, brief_ids = parse_header(body, own, _parents(data))
+    verdict = _metadata(args).get("plan_verdict")
+    if not isinstance(verdict, str) or verdict not in VERDICTS:
+        raise _refuse(f"metadata.plan_verdict of card {own} must be exactly approved or blocked.")
+    claimed = _claimed_at(data, run_id, own)
+    if _edited_after(data, claimed):
+        raise _refuse(f"card {own} was edited after run {run_id} claimed it.")
+    path = receipt_path(directory, board, own)
+    if path is not None and path.exists():
+        raise _refuse(f"card {own} already has a receipt.")
+    if number == 2:
+        first = read_receipt(directory, board, series)
+        if first is None or first.get("series") != series or first.get("round") != 1:
+            raise _refuse(f"card {own}: round 1 ({series}) has no receipt.")
+    briefs = {}
+    for brief in brief_ids:
+        card = _read(runner, board, brief, "the brief")
+        if _edited_after(card, claimed):
+            raise _refuse(f"card {own}: brief {brief} was edited during the review.")
+        text = _text(card["task"]["body"])
+        if not text:
+            raise _refuse(f"card {own}: brief {brief} has no body.")
+        briefs[brief] = sha256(text)
+    try:
+        reserve(directory, board, series, number)
+    except FileExistsError:
+        raise _refuse(f"round {number} of series {series} is already taken.") from None
+    except OSError as error:
+        raise _refuse(f"could not reserve round {number} of series {series} ({type(error).__name__}).") from None
+    return Round(series, number, verdict, sha256(body), briefs)
+
+
+def in_scope(*, tool_name: Any, args: Any, session_source: Any, own_task: str, profile: Any, roles: Roles) -> bool:
+    """Whether this `kanban_complete` is the reviewer's worker completing its own card."""
+    if tool_name != COMPLETE_TOOL or session_source != WORKER_SESSION or not own_task:
+        return False
+    target = _text(args.get("task_id")) if isinstance(args, dict) else ""
+    if target and target != own_task:
+        return False
+    try:
+        return Role.REVIEW in roles(_text(profile))
+    except Exception:
+        return False
+
+
+def gate(*, args: Any, own: str, board: str, run_id: str, directory: Path, runner: Runner) -> tuple[Optional[dict], Optional[Round]]:
+    """(block directive, None) for a refused round, (None, round) for a reserved one, (None, None) for any other card."""
+    try:
+        found = check(args, own=own, board=board, run_id=run_id, directory=directory, runner=runner)
+    except Refused as refusal:
+        return _block(f"{refusal} Call kanban_complete again after you fix it, or call kanban_block."), None
+    except Exception as error:
+        return _block(f"conveyor: plan review: could not check the round ({type(error).__name__}), so it did not "
+                      "complete the card. Call kanban_complete again with the same metadata."), None
+    return None, found
+
+
+def write_receipt(directory: Path, *, board: str, task: str, run_id: str, profile: str, found: Round,
+                  attempts: list) -> None:
+    """Write the receipt with an exclusive create. Raises OSError, ValueError or FileExistsError."""
+    final = receipt_path(directory, board, task)
+    if final is None:
+        raise ValueError("unsafe receipt name")
+    data = {
+        "board": board, "task_id": task, "run_id": int(run_id), "profile": profile,
+        "series": found.series, "round": found.number, "verdict": found.verdict,
+        "body_sha256": found.body_sha256, "briefs": dict(found.briefs),
+        "attempts": [list(item) for item in attempts],
+    }
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    partial = directory / f".{final.name}.{os.getpid()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(partial, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(data, stream)
+        os.link(partial, final)
+    finally:
+        _discard(partial)
+
+
+def _discard(partial: Path) -> None:
+    """Remove the temporary file. A failure here never undoes or hides a receipt that was published."""
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as error:
+        log.warning("conveyor: plan review: could not remove a temporary file: %s", type(error).__name__)

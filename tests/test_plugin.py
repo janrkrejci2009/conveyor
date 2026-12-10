@@ -59,7 +59,8 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert all(path.is_file() for path in ctx.skills.values())
     assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
         "kanban_task_blocked", "kanban_task_claimed", "kanban_task_completed", "on_kanban_dispatch_tick",
-        "on_kanban_task_updated", "on_kanban_worker_spawned", "post_tool_call", "pre_tool_call"]
+        "on_kanban_task_updated", "on_kanban_worker_spawned", "post_tool_call", "pre_api_request",
+        "pre_auxiliary_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
@@ -251,7 +252,8 @@ def test_every_setting_the_code_reads_is_in_the_manifest():
 def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     text = MANIFEST["description"]
     for phrase in ("hermes kanban show --json", "kanban_request_changes tool through ctx.dispatch_tool",
-                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/",
+                   "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/", "plugin-data/conveyor/plan-reviews/",
+                   "pre_api_request and pre_auxiliary_call", "PLAN SERIES or PLAN ROUND",
                    "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
