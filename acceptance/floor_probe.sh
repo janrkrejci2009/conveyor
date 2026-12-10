@@ -52,10 +52,8 @@ case "$BASE/" in
 esac
 
 command -v git >/dev/null 2>&1 || refuse "git is not on PATH"
-command -v uv >/dev/null 2>&1 || refuse "uv is not on PATH"
 command -v realpath >/dev/null 2>&1 || refuse "realpath is not on PATH"
 GIT=$(command -v git)
-UV=$(command -v uv)
 
 # A path inside the real Hermes home, as written or once its links are resolved.
 in_hermes() {
@@ -66,8 +64,6 @@ in_hermes() {
 	return 1
 }
 in_hermes "$GIT" && refuse "git $GIT resolves inside $REAL_HERMES"
-in_hermes "$UV" && refuse "uv $UV resolves inside $REAL_HERMES"
-TOOLS_PATH="$(dirname "$GIT"):$(dirname "$UV"):/usr/bin:/bin"
 
 # Read-only git on local repositories: no system or global git config.
 lgit() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$GIT" "$@"; }
@@ -76,6 +72,12 @@ lgit() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$GIT" "$@"; }
 FOUND=$(lgit -C "$REPO" rev-parse --verify --quiet "refs/tags/$TAG^{commit}" 2>/dev/null) ||
 	refuse "the clone $REPO has no tag $TAG; expected the commit $COMMIT"
 [ "$FOUND" = "$COMMIT" ] || refuse "the tag $TAG in $REPO is the commit $FOUND, not the pinned commit $COMMIT"
+
+# uv comes after the identity, so a wrong tag or a missing clone is refused by name on a machine with no uv.
+command -v uv >/dev/null 2>&1 || refuse "uv is not on PATH"
+UV=$(command -v uv)
+in_hermes "$UV" && refuse "uv $UV resolves inside $REAL_HERMES"
+TOOLS_PATH="$(dirname "$GIT"):$(dirname "$UV"):/usr/bin:/bin"
 
 CHECKOUT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 CONVEYOR_COMMIT=$(lgit -C "$CHECKOUT" rev-parse --verify --quiet HEAD 2>/dev/null) ||
