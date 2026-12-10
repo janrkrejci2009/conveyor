@@ -527,8 +527,10 @@ def test_the_queue_refuses_a_card_whose_round_ran_on_claude(plugin, profiles, re
 def test_the_queue_merges_a_card_with_valid_receipts(plugin, profiles, receipts_dir):
     write_receipts(receipts_dir, good_receipts())
     (outcome,), runner = merge_pass(profiles.root, DEV_BODY)
+    # The fake `gh pr view` already answers MERGED, so since the required-CI gate the queue
+    # reconciles instead of calling `gh pr merge`; what matters here is that plan-review let it pass.
     assert (outcome.decision, outcome.action) == ("merge", "merged")
-    assert merged_by_gh(runner)
+    assert failed_codes(profiles.root) == []
 
 
 def test_the_queue_ignores_plan_review_when_the_implementer_has_no_setting(home, monkeypatch):
