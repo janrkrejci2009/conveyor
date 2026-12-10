@@ -86,6 +86,13 @@ def test_the_rule_never_runs_a_command_for_a_missing_receipt(plugin, receipts_di
     assert answer and show.calls == []
 
 
+def test_a_card_missing_from_the_briefs_is_refused_for_that_reason(plugin, receipts_dir):
+    receipts = world.good_receipts()
+    receipts[R2]["briefs"] = {}
+    answer = refusal(plugin, receipts_dir, receipts)
+    assert "briefs of round" in answer and DEV in answer and "changed after" not in answer
+
+
 def test_the_rule_names_ids_and_never_card_text_in_its_answer(plugin, receipts_dir):
     receipts, cards = world.broken("round-body-changed")
     world.write_receipts(receipts_dir, receipts)

@@ -45,7 +45,7 @@ PROVIDER_PID=""
 cleanup() {
   status=$?
   trap - EXIT
-  [ -n "$PROVIDER_PID" ] && kill "$PROVIDER_PID" 2>/dev/null || true
+  if [ -n "$PROVIDER_PID" ]; then { kill "$PROVIDER_PID" && wait "$PROVIDER_PID"; } 2>/dev/null || true; fi
   # Hermes starts background installs inside the home; stop them before the folder goes away.
   pkill -f "$SCRATCH" 2>/dev/null || true
   # Only a folder this script made, directly under BASE, is ever deleted.
