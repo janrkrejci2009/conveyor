@@ -135,13 +135,17 @@ step "profiles and plugin (conveyor at $(git -C "$CHECKOUT" rev-parse --short HE
 for profile in impl rev; do hermes profile create "$profile" --clone >/dev/null; done
 hermes plugins install "file://$CHECKOUT" --enable >/dev/null
 for profile in impl rev; do hermes -p "$profile" plugins install "file://$CHECKOUT" --enable >/dev/null; done
-for profile in "" impl rev; do
-  scope=(); [ -n "$profile" ] && scope=(-p "$profile")
-  hermes "${scope[@]}" config set model.provider custom >/dev/null
-  hermes "${scope[@]}" config set model.base_url "http://127.0.0.1:$PORT/v1" >/dev/null
-  hermes "${scope[@]}" config set model.default fake-model >/dev/null
-  hermes "${scope[@]}" config set model.api_key local-test >/dev/null
-done
+point_at_fake_provider() { # point_at_fake_provider [profile]
+  local scope=()
+  [ -n "${1:-}" ] && scope=(-p "$1")
+  hermes ${scope[@]+"${scope[@]}"} config set model.provider custom >/dev/null
+  hermes ${scope[@]+"${scope[@]}"} config set model.base_url "http://127.0.0.1:$PORT/v1" >/dev/null
+  hermes ${scope[@]+"${scope[@]}"} config set model.default fake-model >/dev/null
+  hermes ${scope[@]+"${scope[@]}"} config set model.api_key local-test >/dev/null
+}
+point_at_fake_provider
+point_at_fake_provider impl
+point_at_fake_provider rev
 hermes -p impl config set skills.auto_load '["conveyor:worker-contract", "conveyor:implement"]' >/dev/null
 hermes -p impl config set plugins.entries.conveyor.settings.review_chain '["rev"]' >/dev/null
 hermes -p impl config set plugins.entries.conveyor.settings.plan_review '{"reviewer": "rev", "author_family": "anthropic"}' >/dev/null
