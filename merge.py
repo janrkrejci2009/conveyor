@@ -14,8 +14,8 @@ import subprocess
 import tempfile
 import urllib.parse
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
@@ -31,6 +31,9 @@ STATES = (PENDING, DONE, FAILED)
 LOCK_NAME = ".lock"
 HEAD_CHANGED = "head branch was modified"
 LEAK_EXIT_CODE = 2
+BASE_BRANCH = "main"
+ACTIONS_APP_ID = 15368  # the GitHub App that runs GitHub Actions
+DEFAULT_CI_WAIT_MINUTES = 60
 VIEW_FIELDS = "state,mergeCommit,headRefName,headRefOid,baseRefName,isCrossRepository"
 CHAIN_PROOF = "conveyor_chain"
 REQUIRED = "conveyor_required"
@@ -49,6 +52,13 @@ REASONS = {
     "secret-found": "the secret scan found a secret in the pull request diff",
     "scan-failed": "the secret scan could not run",
     "unreadable-entry": "unreadable queue file",
+    "ci-not-configured": "no required checks are listed for this repository in merge_required_checks",
+    "ci-not-enforced": "the protection of main on GitHub does not require the listed checks from everyone",
+    "ci-failed": "required checks failed",
+    "ci-timeout": "the required checks did not finish within merge_ci_wait_minutes",
+    "ci-query-failed": "a GitHub read of the pull request, the protection or the checks failed",
+    "wrong-base": "the pull request does not target main",
+    "pr-closed": "the pull request was closed without a merge",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -72,6 +82,8 @@ class MergeSettings:
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     secret_scan: bool = True
     delete_branch: bool = True
+    required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    ci_wait_minutes: int = DEFAULT_CI_WAIT_MINUTES
 
 
 @dataclass(frozen=True)
@@ -142,6 +154,7 @@ class Entry:
     attempts: int = 0
     last_error: str = ""
     last_exit_code: Optional[int] = None
+    ci_waiting_since: str = ""
 
 
 @dataclass(frozen=True)
@@ -167,7 +180,7 @@ class Runner(Protocol):
 
 @dataclass(frozen=True)
 class View:
-    """What `gh pr view` said after the merge call. `status` is `merged`, `not-merged`, or `view-failed`."""
+    """What `gh pr view` said. `status` is `merged`, `not-merged`, or `view-failed`; `state` is GitHub's own word."""
     status: str
     commit: str = ""
     stderr: str = ""
@@ -175,6 +188,8 @@ class View:
     base: str = ""
     same_repo: bool = False
     head_sha: str = ""
+    state: str = ""
+    returncode: Optional[int] = None
 
 
 Clock = Callable[[], datetime]
@@ -208,6 +223,20 @@ def _flag(value: Any, default: bool) -> bool:
     return default
 
 
+def _required_checks(value: Any) -> dict[str, tuple[str, ...]]:
+    """`owner/repo` (lower case) to its required check names. A repo with no usable name has no entry."""
+    result: dict[str, tuple[str, ...]] = {}
+    if not isinstance(value, dict):
+        return result
+    for repo, names in value.items():
+        if not isinstance(repo, str) or not repo.strip() or not isinstance(names, (list, tuple)):
+            continue
+        kept = tuple(dict.fromkeys(name.strip() for name in names if isinstance(name, str) and name.strip()))
+        if kept:
+            result[repo.strip().lower()] = kept
+    return result
+
+
 def settings_from(get: Callable[..., Any]) -> MergeSettings:
     """`get(key, default=...)` is `ctx.get_config` or any lookalike."""
     repos = get("merge_repos", default=[])
@@ -220,6 +249,9 @@ def settings_from(get: Callable[..., Any]) -> MergeSettings:
     attempts = get("merge_max_attempts", default=DEFAULT_MAX_ATTEMPTS)
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
         attempts = DEFAULT_MAX_ATTEMPTS
+    wait = get("merge_ci_wait_minutes", default=DEFAULT_CI_WAIT_MINUTES)
+    if isinstance(wait, bool) or not isinstance(wait, int) or wait < 1:
+        wait = DEFAULT_CI_WAIT_MINUTES
     return MergeSettings(
         enabled=_bool(get("merge_enabled", default=False)),
         repos=tuple(item.strip() for item in repos if isinstance(item, str) and item.strip()),
@@ -227,6 +259,8 @@ def settings_from(get: Callable[..., Any]) -> MergeSettings:
         max_attempts=attempts,
         secret_scan=_flag(get("merge_secret_scan", default=True), True),
         delete_branch=_flag(get("merge_delete_branch", default=True), True),
+        required_checks=_required_checks(get("merge_required_checks", default={})),
+        ci_wait_minutes=wait,
     )
 
 
@@ -505,6 +539,7 @@ def read_entry(path: Path) -> Entry:
         attempts=attempts if attempts is not None else 0,
         last_error=error if error in REASONS else "",
         last_exit_code=_int(data.get("last_exit_code")),
+        ci_waiting_since=_text(data.get("ci_waiting_since")),
     )
 
 
@@ -517,6 +552,8 @@ def _entry_data(entry: Entry) -> dict[str, Any]:
         data["last_error"] = entry.last_error
     if entry.last_exit_code is not None:
         data["last_exit_code"] = entry.last_exit_code
+    if entry.ci_waiting_since:
+        data["ci_waiting_since"] = entry.ci_waiting_since
     return data
 
 
@@ -556,20 +593,20 @@ class _ShowFailed(Exception):
 def _view(runner: Runner, url: str) -> View:
     result = runner(["gh", "pr", "view", url, "--json", VIEW_FIELDS])
     if result.returncode != 0:
-        return View("view-failed", stderr=result.stderr)
+        return View("view-failed", stderr=result.stderr, returncode=result.returncode)
     try:
         data = json.loads(result.stdout)
     except ValueError:
         return View("view-failed")
     if not isinstance(data, dict):
         return View("view-failed")
-    if data.get("state") != "MERGED":
-        return View("not-merged")
     commit = data.get("mergeCommit")
     oid = _text(commit.get("oid")) if isinstance(commit, dict) else ""
-    return View("merged", oid if _SHA.match(oid) else "", head=_text(data.get("headRefName")),
-                base=_text(data.get("baseRefName")), same_repo=data.get("isCrossRepository") is False,
-                head_sha=_text(data.get("headRefOid")))
+    merged = data.get("state") == "MERGED"
+    return View("merged" if merged else "not-merged", oid if merged and _SHA.match(oid) else "",
+                head=_text(data.get("headRefName")), base=_text(data.get("baseRefName")),
+                same_repo=data.get("isCrossRepository") is False, head_sha=_text(data.get("headRefOid")),
+                state=_text(data.get("state")))
 
 
 def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
@@ -587,6 +624,147 @@ def _scan(runner: Runner, url: str) -> tuple[str, Optional[int], str]:
     if scan.returncode == LEAK_EXIT_CODE:
         return "leak", scan.returncode, text
     return "scan-failed", scan.returncode, text
+
+
+class _ReadFailed(Exception):
+    """A GitHub read failed or came back in a shape conveyor does not know. Carries the exit code only."""
+
+    def __init__(self, exit_code: Optional[int] = None) -> None:
+        super().__init__("ci-query-failed")
+        self.exit_code = exit_code
+
+
+_REPO = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}$)[A-Za-z0-9_.-]+$")
+
+
+def _is_actions(app_id: Any) -> bool:
+    return isinstance(app_id, int) and not isinstance(app_id, bool) and app_id == ACTIONS_APP_ID
+
+
+def _gh_json(result: CommandResult) -> Any:
+    if result.returncode != 0:
+        raise _ReadFailed(result.returncode)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise _ReadFailed() from None
+
+
+def _enforced(branch: Any, rules: Any, names: Sequence[str]) -> bool:
+    """True when GitHub would hold every listed check on the base branch for everyone, administrators included."""
+    if not isinstance(branch, dict) or branch.get("protected") is not True:
+        return False
+    protection = branch.get("protection")
+    required = protection.get("required_status_checks") if isinstance(protection, dict) else None
+    if not isinstance(required, dict) or required.get("enforcement_level") != "everyone":
+        return False
+    checks = required.get("checks")
+    if not isinstance(checks, list):
+        return False
+    for name in names:
+        pinned = [item for item in checks if isinstance(item, dict) and item.get("context") == name]
+        if not pinned or not all(_is_actions(item.get("app_id")) for item in pinned):
+            return False
+    return not any(rule.get("type") == "merge_queue" for rule in rules)
+
+
+def _read_policy(runner: Runner, repo: str, names: Sequence[str]) -> str:
+    """`ok` or `ci-not-enforced`. Always runs both reads. Raises _ReadFailed."""
+    branch = runner(["gh", "api", f"repos/{repo}/branches/{BASE_BRANCH}"])
+    rules = runner(["gh", "api", f"repos/{repo}/rules/branches/{BASE_BRANCH}"])
+    branch_data, rules_data = _gh_json(branch), _gh_json(rules)
+    if not isinstance(branch_data, dict) or not isinstance(rules_data, list) \
+            or not all(isinstance(rule, dict) for rule in rules_data):
+        raise _ReadFailed()
+    return "ok" if _enforced(branch_data, rules_data, names) else "ci-not-enforced"
+
+
+def _read_ci(runner: Runner, repo: str, sha: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The check runs and the commit statuses of `sha`. Always runs both reads. Raises _ReadFailed."""
+    runs_result = runner(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
+    status_result = runner(["gh", "api", f"repos/{repo}/commits/{sha}/status"])
+    pages, combined = _gh_json(runs_result), _gh_json(status_result)
+    if not isinstance(pages, list) or not isinstance(combined, dict):
+        raise _ReadFailed()
+    runs: list[dict[str, Any]] = []
+    for page in pages:
+        found = page.get("check_runs") if isinstance(page, dict) else None
+        if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+            raise _ReadFailed()
+        runs.extend(found)
+    statuses = combined.get("statuses")
+    if not isinstance(statuses, list) or not all(isinstance(item, dict) for item in statuses):
+        raise _ReadFailed()
+    return runs, statuses
+
+
+def ci_verdict(runs: Sequence[Mapping[str, Any]], statuses: Sequence[Mapping[str, Any]], sha: str,
+               names: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """`pass`, `pending` or `fail`, and the failed names in the order of `names`. Raises _ReadFailed on a malformed run.
+
+    Only a check run of GitHub Actions on exactly `sha` counts. Within one check suite the run with the
+    highest id replaces the earlier ones (a rerun), and every suite of a name has to pass.
+    """
+    latest: dict[tuple[str, Any], Mapping[str, Any]] = {}
+    for run in runs:
+        name = run.get("name")
+        app = run.get("app")
+        head = run.get("head_sha")
+        if not isinstance(name, str) or name not in names or not _is_actions(app.get("id") if isinstance(app, dict) else None):
+            continue
+        if not isinstance(head, str) or head.lower() != sha.lower():
+            continue
+        run_id = _int(run.get("id"))
+        suite = run.get("check_suite")
+        suite_id = _int(suite.get("id")) if isinstance(suite, dict) else None
+        if run_id is None:
+            raise _ReadFailed()
+        key = (name, suite_id)
+        if key not in latest or run_id > latest[key]["id"]:
+            latest[key] = run
+    red: set[str] = set()
+    waiting: set[str] = set()
+    for name in names:
+        current = [run for (run_name, _), run in latest.items() if run_name == name]
+        if not current:
+            waiting.add(name)
+        for run in current:
+            if run.get("status") != "completed":
+                waiting.add(name)
+            elif run.get("conclusion") != "success":
+                red.add(name)
+    for item in statuses:
+        context, state = item.get("context"), item.get("state")
+        if not isinstance(context, str) or context not in names or state == "success":
+            continue
+        (red if state in ("failure", "error") else waiting).add(context)
+    failed = tuple(name for name in names if name in red)
+    if failed:
+        return "fail", failed
+    return ("pending" if waiting else "pass"), ()
+
+
+def ci_probe(repo: str, sha: str, names: Sequence[str], runner: Runner = run_command) -> dict[str, str]:
+    """Read-only: the four `gh api` GET reads of the real pass, and what conveyor would conclude from them."""
+    if not _REPO.match(repo) or not _SHA.match(sha) or not names or not all(isinstance(n, str) and n for n in names):
+        raise ValueError("ci_probe needs owner/repo, a 40-character sha and at least one check name")
+    try:
+        policy = _read_policy(runner, repo, names)
+    except _ReadFailed:
+        policy = "ci-query-failed"
+    try:
+        runs, statuses = _read_ci(runner, repo, sha)
+        verdict = ci_verdict(runs, statuses, sha, names)[0]
+    except _ReadFailed:
+        verdict = "ci-query-failed"
+    return {"policy": policy, "ci": verdict}
+
+
+def _parse_stamp(text: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _delete_branch(runner: Runner, url: str, view: View) -> bool:
@@ -669,12 +847,67 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return fail_now(decision.code, decision.reason, "reject")
     if dry_run:
         return Outcome(entry.board, entry.task_id, "merge", "dry-run",
-                       " ".join(gh_command(decision, settings.method)), entry.attempts)
+                       " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)", entry.attempts)
+
+    def record_merge(view: View, *, reconciled: bool) -> Outcome:
+        done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
+        if reconciled:
+            done["reconciled"] = True
+        if view.commit:
+            done["merge_commit"] = view.commit
+        done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
+        done["commented"] = _comment(runner, entry, decision.url, view)
+        if card.workspace and view.base:
+            done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base)
+        finish(entry, DONE, done)
+        return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
+
+    def head_or_base_wrong(view: View) -> Optional[Outcome]:
+        if view.head_sha.lower() != decision.sha.lower():
+            return fail_now("head-changed", REASONS["head-changed"], "reject")
+        if view.base != BASE_BRANCH:
+            return fail_now("wrong-base", REASONS["wrong-base"], "reject")
+        return None
+
+    found = _PR_URL.match(decision.url)
+    repo = f"{found.group(1)}/{found.group(2)}" if found else ""
+    before = _view(runner, decision.url)
+    if before.status == "view-failed" or not (before.state and before.head_sha and before.base):
+        return retry("ci-query-failed", before.returncode, "")
+    wrong = head_or_base_wrong(before)
+    if wrong:
+        return wrong
+    if before.state == "MERGED":
+        # Merged at the approved commit on main by someone else, or by an earlier pass that died before it recorded it.
+        return record_merge(before, reconciled=True)
+    if before.state == "CLOSED":
+        return fail_now("pr-closed", REASONS["pr-closed"], "reject")
+    if before.state != "OPEN":
+        return retry("ci-query-failed", None, "")
+    names = settings.required_checks.get(repo.lower(), ())
+    if not names:
+        return fail_now("ci-not-configured", REASONS["ci-not-configured"], "reject")
+    try:
+        if _read_policy(runner, repo, names) != "ok":
+            return fail_now("ci-not-enforced", REASONS["ci-not-enforced"], "reject")
+        runs, statuses = _read_ci(runner, repo, decision.sha)
+        verdict, red = ci_verdict(runs, statuses, decision.sha, names)
+    except _ReadFailed as error:
+        return retry("ci-query-failed", error.exit_code, "")
+    if verdict == "fail":
+        return fail_now("ci-failed", "required checks failed: " + ", ".join(red), "reject")
+    if verdict == "pending":
+        since = _parse_stamp(entry.ci_waiting_since)
+        if since is None:
+            _write_atomic(path, _entry_data(replace(entry, ci_waiting_since=_stamp(clock))))
+        elif clock().astimezone(timezone.utc) - since >= timedelta(minutes=settings.ci_wait_minutes):
+            return fail_now("ci-timeout", REASONS["ci-timeout"], "reject")
+        return Outcome(entry.board, entry.task_id, "merge", "waiting", "ci-pending", entry.attempts)
     if settings.secret_scan:
-        verdict, scan_code, scan_text = _scan(runner, decision.url)
-        if verdict == "leak":
+        scan_verdict, scan_code, scan_text = _scan(runner, decision.url)
+        if scan_verdict == "leak":
             return fail_now("secret-found", REASONS["secret-found"], "reject", scan_text)
-        if verdict == "scan-failed":
+        if scan_verdict == "scan-failed":
             return retry("scan-failed", scan_code, scan_text)
     result = runner(gh_command(decision, settings.method))
     if result.returncode != 0:
@@ -689,17 +922,11 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         runner(["gh", "pr", "merge", decision.url, "--disable-auto"])
         return fail_now("not-merged", REASONS["not-merged"], "merge")
     # gh reports success for a pull request that is already merged, at whatever head it merged.
-    if view.head_sha.lower() != decision.sha.lower():
-        return fail_now("head-changed", REASONS["head-changed"], "reject")
-    done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
-    if view.commit:
-        done["merge_commit"] = view.commit
-    done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
-    done["commented"] = _comment(runner, entry, decision.url, view)
-    if card.workspace and view.base:
-        done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base)
-    finish(entry, DONE, done)
-    return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
+    # The base is detected after the fact: the protection of main on GitHub is what holds it before.
+    wrong = head_or_base_wrong(view)
+    if wrong:
+        return wrong
+    return record_merge(view, reconciled=False)
 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,
