@@ -5,12 +5,14 @@
 #   acceptance/floor_probe.sh --hermes-repo <Hermes git clone> <tag>
 #
 # 1. Refuse (exit 2) before anything is created: a tag outside the pinned list, a clone that is
-#    missing, a tag whose commit is not the pinned one, or a TMPDIR inside ~/.hermes.
-# 2. Prepare, the only step that uses the network: ROOT=$(mktemp -d) under TMPDIR, a clone of the tag
-#    at its pinned commit (it keeps .git and the tag, so Hermes reads its own version from git), a
-#    Python 3.14 virtual environment managed by uv outside ~/.hermes, and Hermes installed in it as an
-#    editable package. A copy of conveyor's HEAD commit is the plugin under test.
-# 3. Prove, offline: acceptance/floor_probe.py runs in that Python under `env -i`, with HOME,
+#    missing, a tag whose commit is not the pinned one, a TMPDIR, git, uv or uv directory inside
+#    ~/.hermes, or a local change to either half of the probe.
+# 2. Prepare, the only step that uses the network, under `env -i` with no credential and no git or uv
+#    config of the user's: ROOT=$(mktemp -d) under TMPDIR, a uv-managed Python 3.14 checked by its path
+#    before the virtual environment links to it, a clone of the tag at its pinned commit (it keeps .git
+#    and the tag, so Hermes reads its own version from git), and Hermes installed in the environment as
+#    an editable package. A copy of conveyor's HEAD commit is the plugin under test and holds the probe.
+# 3. Prove, offline: the copy's acceptance/floor_probe.py runs in that Python under `env -i`, with HOME,
 #    HERMES_HOME, the XDG homes and TMPDIR inside ROOT, a fake gh first on PATH, and no HERMES_KANBAN_*
 #    variable. It prints one JSON summary, which this script prints on stdout.
 #
@@ -50,16 +52,48 @@ case "$BASE/" in
 esac
 
 command -v git >/dev/null 2>&1 || refuse "git is not on PATH"
+command -v uv >/dev/null 2>&1 || refuse "uv is not on PATH"
+command -v realpath >/dev/null 2>&1 || refuse "realpath is not on PATH"
+GIT=$(command -v git)
+UV=$(command -v uv)
+
+# A path inside the real Hermes home, as written or once its links are resolved.
+in_hermes() {
+	local resolved
+	case "$1/" in "$REAL_HERMES"/* | "$HOME/.hermes"/*) return 0 ;; esac
+	resolved=$(realpath "$1" 2>/dev/null) || return 1
+	case "$resolved/" in "$REAL_HERMES"/*) return 0 ;; esac
+	return 1
+}
+in_hermes "$GIT" && refuse "git $GIT resolves inside $REAL_HERMES"
+in_hermes "$UV" && refuse "uv $UV resolves inside $REAL_HERMES"
+TOOLS_PATH="$(dirname "$GIT"):$(dirname "$UV"):/usr/bin:/bin"
+
+# Read-only git on local repositories: no system or global git config.
+lgit() { GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$GIT" "$@"; }
+
 [ -d "$REPO" ] || refuse "the Hermes clone $REPO does not exist; the tag $TAG must be the commit $COMMIT"
-FOUND=$(git -C "$REPO" rev-parse --verify --quiet "refs/tags/$TAG^{commit}" 2>/dev/null) ||
+FOUND=$(lgit -C "$REPO" rev-parse --verify --quiet "refs/tags/$TAG^{commit}" 2>/dev/null) ||
 	refuse "the clone $REPO has no tag $TAG; expected the commit $COMMIT"
 [ "$FOUND" = "$COMMIT" ] || refuse "the tag $TAG in $REPO is the commit $FOUND, not the pinned commit $COMMIT"
-command -v uv >/dev/null 2>&1 || refuse "uv is not on PATH"
 
 CHECKOUT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-PROBE="$CHECKOUT/acceptance/floor_probe.py"
-[ -f "$PROBE" ] || refuse "acceptance/floor_probe.py is missing"
-CONVEYOR_COMMIT=$(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null) || refuse "the conveyor checkout has no HEAD commit"
+CONVEYOR_COMMIT=$(lgit -C "$CHECKOUT" rev-parse --verify --quiet HEAD 2>/dev/null) ||
+	refuse "the conveyor checkout has no HEAD commit"
+# The summary names CONVEYOR_COMMIT, so the probe that runs is the one of that commit: a local change to
+# either half of the probe is refused, and the in-process half runs from the copy of the commit.
+DIRTY=$(lgit -C "$CHECKOUT" status --porcelain --untracked-files=all -- acceptance/floor_probe.sh \
+	acceptance/floor_probe.py 2>/dev/null) || refuse "could not read the git status of the conveyor checkout"
+[ -z "$DIRTY" ] || refuse "acceptance/floor_probe.sh or acceptance/floor_probe.py differs from the commit" \
+	"$CONVEYOR_COMMIT; commit or discard the change, so the summary names the code that ran"
+
+# Where uv keeps its managed Pythons and its download cache, read with no config of the user's: both
+# stay outside the real Hermes home.
+uv_location() { env -i PATH="$TOOLS_PATH" HOME="$HOME" UV_NO_CONFIG=1 "$UV" "$@" 2>/dev/null; }
+UV_PY_DIR=$(uv_location python dir) && [ -n "$UV_PY_DIR" ] || refuse "uv did not report its managed Python directory"
+UV_CACHE=$(uv_location cache dir) && [ -n "$UV_CACHE" ] || refuse "uv did not report its cache directory"
+in_hermes "$UV_PY_DIR" && refuse "uv keeps its managed Pythons inside $REAL_HERMES"
+in_hermes "$UV_CACHE" && refuse "uv keeps its cache inside $REAL_HERMES"
 
 ROOT=$(mktemp -d "$BASE/floor-probe.XXXXXX") || refuse "could not create the throwaway root under $BASE"
 cleanup() {
@@ -86,44 +120,71 @@ stop() {
 }
 
 # --- prepare (network) ---
-# uv and git leave lock and temporary files in TMPDIR: keep them inside ROOT, which the trap removes.
-mkdir "$ROOT/tmp" || stop "could not create the temporary directory of the root"
-export TMPDIR="$ROOT/tmp"
-echo "floor_probe.sh: cloning $TAG at $COMMIT" >&2
-git clone --no-hardlinks --quiet "$REPO" "$ROOT/hermes" >&2 || stop "git clone of the Hermes clone failed"
-git -C "$ROOT/hermes" -c advice.detachedHead=false checkout --quiet --detach "$COMMIT" >&2 ||
-	stop "git checkout of the pinned commit failed"
-mkdir "$ROOT/conveyor" && git -C "$CHECKOUT" archive HEAD | tar -x -C "$ROOT/conveyor" ||
-	stop "copying the conveyor HEAD commit failed"
+# git and uv run under `env -i` with only these variables: HOME and TMPDIR inside ROOT, no git or uv config
+# of the user's, no credential, no index or proxy setting. uv may use only its managed Pythons.
+prep() {
+	env -i \
+		PATH="$TOOLS_PATH" \
+		HOME="$ROOT/user" \
+		TMPDIR="$ROOT/tmp" \
+		LANG=en_US.UTF-8 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL=/dev/null \
+		GIT_TERMINAL_PROMPT=0 \
+		UV_NO_CONFIG=1 \
+		UV_MANAGED_PYTHON=1 \
+		UV_PYTHON_INSTALL_DIR="$UV_PY_DIR" \
+		UV_CACHE_DIR="$UV_CACHE" \
+		"$@"
+}
+mkdir "$ROOT/tmp" "$ROOT/user" || stop "could not create the directories of the root"
 
-echo "floor_probe.sh: preparing Python 3.14 and the Hermes dependencies" >&2
-uv venv --quiet --python 3.14 --python-preference only-managed "$ROOT/venv" >&2 ||
-	stop "uv could not create a Python 3.14 environment managed by uv"
-PYTHON="$ROOT/venv/bin/python"
-REAL_PYTHON=$("$PYTHON" -I -c 'import os, sys; print(os.path.realpath(sys.executable))') ||
-	stop "the Python 3.14 environment does not start"
-case "$REAL_PYTHON/" in
-"$REAL_HERMES"/*) stop "the Python 3.14 interpreter resolves inside the Hermes home" ;;
+echo "floor_probe.sh: preparing a uv-managed Python 3.14" >&2
+prep "$UV" python install --quiet --no-bin 3.14 >&2 || stop "uv could not install a managed Python 3.14"
+INTERPRETER=$(prep "$UV" python find --no-python-downloads 3.14 2>/dev/null) && [ -n "$INTERPRETER" ] ||
+	stop "uv found no managed Python 3.14"
+# Checked by its path, before anything links to it or runs it.
+REAL_INTERPRETER=$(realpath "$INTERPRETER" 2>/dev/null) || stop "the Python 3.14 that uv found does not resolve"
+REAL_PY_DIR=$(realpath "$UV_PY_DIR" 2>/dev/null) || stop "the managed Python directory of uv does not resolve"
+case "$REAL_INTERPRETER" in
+"$REAL_PY_DIR"/*) ;;
+*) stop "the Python 3.14 that uv found is not one of its managed Pythons" ;;
 esac
-echo "floor_probe.sh: the environment's Python resolves to $REAL_PYTHON" >&2
+in_hermes "$REAL_INTERPRETER" && stop "the Python 3.14 interpreter resolves inside the Hermes home"
+prep "$UV" venv --quiet --python "$REAL_INTERPRETER" "$ROOT/venv" >&2 ||
+	stop "uv could not create a Python 3.14 environment"
+PYTHON="$ROOT/venv/bin/python"
+[ "$(realpath "$PYTHON" 2>/dev/null)" = "$REAL_INTERPRETER" ] ||
+	stop "the environment's Python does not resolve to the validated interpreter"
+echo "floor_probe.sh: the environment's Python resolves to the uv-managed $(basename "$REAL_INTERPRETER")" >&2
+
+echo "floor_probe.sh: cloning $TAG at $COMMIT" >&2
+prep "$GIT" clone --no-hardlinks --quiet "$REPO" "$ROOT/hermes" >&2 || stop "git clone of the Hermes clone failed"
+prep "$GIT" -C "$ROOT/hermes" -c advice.detachedHead=false checkout --quiet --detach "$COMMIT" >&2 ||
+	stop "git checkout of the pinned commit failed"
+mkdir "$ROOT/conveyor" && lgit -C "$CHECKOUT" archive "$CONVEYOR_COMMIT" | tar -x -C "$ROOT/conveyor" ||
+	stop "copying the conveyor commit failed"
+PROBE="$ROOT/conveyor/acceptance/floor_probe.py"
+[ -f "$PROBE" ] || stop "the conveyor commit has no acceptance/floor_probe.py"
+
+echo "floor_probe.sh: installing the Hermes checkout" >&2
 # From inside the checkout, so uv applies the overrides of the tag's [tool.uv] (pyproject.toml).
-(cd "$ROOT/hermes" && uv pip install --quiet --python "$PYTHON" -e .) >&2 ||
+(cd "$ROOT/hermes" && prep "$UV" pip install --quiet --python "$PYTHON" -e .) >&2 ||
 	stop "installing the Hermes checkout into the environment failed"
 
 # --- prove (offline) ---
-mkdir -p "$ROOT/bin" "$ROOT/user" "$ROOT/home" "$ROOT/xdg/config" "$ROOT/xdg/cache" "$ROOT/xdg/data" "$ROOT/run"
+mkdir -p "$ROOT/bin" "$ROOT/home" "$ROOT/xdg/config" "$ROOT/xdg/cache" "$ROOT/xdg/data" "$ROOT/run"
 cat >"$ROOT/bin/gh" <<EOF
 #!/bin/sh
 echo "gh called with \$# arguments" >>"$ROOT/gh-calls"
 exit 1
 EOF
 chmod 700 "$ROOT/bin/gh"
-GIT_DIR_ON_PATH=$(dirname "$(command -v git)")
 
 echo "floor_probe.sh: running the checks offline" >&2
 code=0
 (cd "$ROOT/run" && env -i \
-	PATH="$ROOT/bin:$GIT_DIR_ON_PATH:/usr/bin:/bin" \
+	PATH="$ROOT/bin:$(dirname "$GIT"):/usr/bin:/bin" \
 	HOME="$ROOT/user" \
 	HERMES_HOME="$ROOT/home" \
 	XDG_CONFIG_HOME="$ROOT/xdg/config" \

@@ -215,6 +215,8 @@ class Fakes:
     def __init__(self):
         self.calls: dict[str, list] = {name: [] for name in self.TOOLS}
         self.originals: dict = {}
+        self.on_entry: dict = {}  # tool name -> callable(args), run when the final handler is entered
+        self.refusals: dict[str, str] = {}  # tool name -> the error the final handler answers instead of ok
 
     def install(self) -> None:
         import tools.kanban_tools  # noqa: F401  registers the kanban tools
@@ -229,8 +231,12 @@ class Fakes:
     def _handler(self, name: str):
         def handle(args, **kwargs):
             self.calls[name].append(json.loads(json.dumps(args, default=str)))
+            if name in self.on_entry:
+                self.on_entry[name](args)
             if name == "terminal":
                 return terminal_answer(args)
+            if name in self.refusals:  # the shape of the tag's tool_error
+                return json.dumps({"error": self.refusals[name]})
             return json.dumps({"ok": True, "task_id": args.get("task_id"), "fake": name})
         return handle
 
@@ -287,6 +293,7 @@ class Probe:
         self.fakes = Fakes()
         self.state: dict = {}
         self.runtime = {"base_version": "unknown", "commit": "unknown", "module_origin": "unknown"}
+        self.origin: Path | None = None
 
     def record(self, name: str, work) -> None:
         try:
@@ -327,8 +334,13 @@ class Probe:
         import hermes_cli
         from hermes_cli.version_info import get_version_info
         info = get_version_info()
-        self.runtime = {"base_version": info.base_version, "commit": info.commit,
-                        "module_origin": str(Path(hermes_cli.__file__).resolve().parent.parent)}
+        self.origin = Path(hermes_cli.__file__).resolve().parent.parent
+        # Checked with the resolved path; published relative to the throwaway root, so the summary carries
+        # no path of the machine it ran on.
+        published = "outside the throwaway root"
+        if inside(self.origin, self.root):
+            published = "<root>/" + self.origin.relative_to(self.root.resolve()).as_posix()
+        self.runtime = {"base_version": info.base_version, "commit": info.commit, "module_origin": published}
 
     def identity_refusal(self) -> str:
         want = self.tag.removeprefix("v")
@@ -336,7 +348,7 @@ class Probe:
             return f"the runtime reports base_version {self.runtime['base_version']}, not {want}"
         if self.runtime["commit"] != self.tag_commit:
             return f"the runtime reports commit {self.runtime['commit']}, not {self.tag_commit}"
-        if not inside(Path(self.runtime["module_origin"]), self.root / "hermes"):
+        if self.origin is None or not inside(self.origin, self.root / "hermes"):
             return "the Hermes modules do not come from the throwaway checkout"
         return ""
 
@@ -424,6 +436,7 @@ class Probe:
 
     # handoff ---------------------------------------------------------------------------------
     def check_handoff(self) -> str:
+        """One real dispatch refused by the handler, then the same one accepted: the chain file follows the answer."""
         self.needs("claim")
         from gateway.session_policy import policy_scope
         from tools.calls import handle_function_call
@@ -433,36 +446,63 @@ class Probe:
         profile = self.home / "profiles" / IMPLEMENTER
         metadata = {"head_sha": self.fixture["head"],
                     "acceptance": [{"criterion": CRITERION, "command": "true", "exit_code": 0, "output": "ok"}]}
+        args = {"task_id": task.id, "summary": "synthetic handoff", "metadata": metadata}
         chain_file = self.home / "plugin-data" / "conveyor" / "chains" / f"{BOARD}--{task.id}.json"
-        with hermes_home(profile):
-            load_manager(self.spy)
-            policy, authority = kanban_policy(task, profile)
-            before = self.fakes.count("kanban_request_review")
-            shows = self.fakes.count("terminal")
-            with worker_env(task.id, task.current_run_id), policy_scope(policy, authority=authority):
-                result = handle_function_call("kanban_request_review",
-                                              {"task_id": task.id, "summary": "synthetic handoff", "metadata": metadata})
-        expect(self.fakes.count("kanban_request_review") == before + 1,
-               f"the review handler ran {self.fakes.count('kanban_request_review') - before} times; result category "
-               f"{'error' if 'error' in json.loads(result) else 'ok'}")
-        received = self.fakes.calls["kanban_request_review"][-1]
-        expect(received.get("reviewer") == CHAIN[0], "the handler did not receive the first reviewer of the chain")
-        pinned = (received.get("metadata") or {}).get("conveyor_required")
-        expect(pinned == {"chain": list(CHAIN), "head_sha": self.fixture["head"]},
-               "the handler did not receive metadata.conveyor_required with the chain and the commit")
+        at_entry: list[bool] = []
+
+        def override() -> str:
+            with hermes_home(self.home), closing(kbc.connect(board=BOARD)) as conn:
+                return kb.get_task(conn, task.id).model_override
+
+        def handoff() -> dict:
+            with hermes_home(profile):
+                load_manager(self.spy)
+                policy, authority = kanban_policy(task, profile)
+                with worker_env(task.id, task.current_run_id), policy_scope(policy, authority=authority):
+                    return json.loads(handle_function_call("kanban_request_review", json.loads(json.dumps(args))))
+
+        expect(not chain_file.exists(), "a chain file for the card exists before the handoff")
+        before = self.fakes.count("kanban_request_review")
+        shows = self.fakes.count("terminal")
+        self.fakes.on_entry["kanban_request_review"] = lambda _args: at_entry.append(chain_file.exists())
+        self.fakes.refusals["kanban_request_review"] = "synthetic refusal of the floor probe"
+        try:
+            refused = handoff()
+            after_refusal = chain_file.exists()
+            kept = override()
+            del self.fakes.refusals["kanban_request_review"]
+            accepted = handoff()
+        finally:
+            self.fakes.on_entry.pop("kanban_request_review", None)
+            self.fakes.refusals.pop("kanban_request_review", None)
+        ran = self.fakes.count("kanban_request_review") - before
+        expect(ran == 2, f"the review handler ran {ran} times for one refused and one accepted handoff; result "
+                         f"categories {'error' if 'error' in refused else 'ok'}, {'error' if 'error' in accepted else 'ok'}")
+        expect(at_entry == [False, False], f"the chain file existed when the handler was entered: {at_entry}")
+        expect("error" in refused and refused.get("ok") is not True, "the refused handoff did not reach the caller as an error")
+        expect(not after_refusal, "conveyor wrote the chain file after a refused handoff")
+        expect(kept == ESCALATED, "conveyor cleared the escalation model after a refused handoff")
+        expect(accepted.get("ok") is True, "the accepted handoff did not reach the caller as ok")
+        for received in self.fakes.calls["kanban_request_review"][-2:]:
+            expect(received.get("reviewer") == CHAIN[0], "the handler did not receive the first reviewer of the chain")
+            pinned = (received.get("metadata") or {}).get("conveyor_required")
+            expect(pinned == {"chain": list(CHAIN), "head_sha": self.fixture["head"]},
+                   "the handler did not receive metadata.conveyor_required with the chain and the commit")
         expect(self.fakes.count("terminal") > shows, "the handoff gate did not read the card through the terminal tool")
         stored = read_json(chain_file)
         expect(isinstance(stored, dict) and stored.get("chain") == list(CHAIN) and stored.get("head_sha") == self.fixture["head"],
                "no chain file for the card under plugin-data/conveyor/chains after the accepted handoff")
+        received = self.fakes.calls["kanban_request_review"][-1]
+        cleared = override()
         with hermes_home(self.home), closing(kbc.connect(board=BOARD)) as conn:
-            cleared = kb.get_task(conn, task.id).model_override
             # The fake accepted the handoff; the board takes the same transition the real handler makes.
             moved = kb.request_review(conn, task.id, summary="synthetic handoff", metadata=received.get("metadata"),
                                       reviewer=received.get("reviewer"), expected_run_id=task.current_run_id)
         expect(moved, "the board refused the review transition with the modified arguments")
         expect(not cleared, "the escalation model was not cleared after the accepted handoff")
-        return ("the handler received reviewer=first of review_chain and metadata.conveyor_required; the chain file "
-                "was written after the accepted result; the escalation model was cleared")
+        return ("the handler received reviewer=first of review_chain and metadata.conveyor_required; it was entered "
+                "with no chain file both times; the refused result left no chain file and kept the escalation model; "
+                "the accepted result wrote the chain file and cleared the escalation model")
 
     # veto and session_source -----------------------------------------------------------------
     def check_veto(self) -> str:
