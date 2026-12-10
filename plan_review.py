@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from .doctor import Role, hermes_root
 from .gates import FIELD
 from .kanban import SAFE_NAME, TIMEOUT_SECONDS, show_argv
 from .reviewer import WORKER_SESSION
+
+log = logging.getLogger("conveyor")
 
 COMPLETE_TOOL = "kanban_complete"
 VERDICTS = ("approved", "blocked")
@@ -229,9 +232,9 @@ def check(args: Any, *, own: str, board: str, run_id: str, directory: Path, runn
     if not has_plan_fields(body):
         return None
     series, number, brief_ids = parse_header(body, own, _parents(data))
-    verdict = _text(_metadata(args).get("plan_verdict"))
-    if verdict not in VERDICTS:
-        raise _refuse("metadata.plan_verdict must be approved or blocked.")
+    verdict = _metadata(args).get("plan_verdict")
+    if not isinstance(verdict, str) or verdict not in VERDICTS:
+        raise _refuse(f"metadata.plan_verdict of card {own} must be exactly approved or blocked.")
     claimed = _claimed_at(data, run_id)
     if _edited_after(data, claimed):
         raise _refuse(f"card {own} was edited after run {run_id} claimed it.")
@@ -306,4 +309,12 @@ def write_receipt(directory: Path, *, board: str, task: str, run_id: str, profil
             json.dump(data, stream)
         os.link(partial, final)
     finally:
+        _discard(partial)
+
+
+def _discard(partial: Path) -> None:
+    """Remove the temporary file. A failure here never undoes or hides a receipt that was published."""
+    try:
         partial.unlink(missing_ok=True)
+    except OSError as error:
+        log.warning("conveyor: plan review: could not remove a temporary file: %s", type(error).__name__)
