@@ -48,3 +48,11 @@ config_schema:
     type: bool
     default: true
     description: "Delete the head branch of a merged same-repository pull request. Set it in the profile that launched the gateway. Anything other than a clear true or false keeps true."
+  merge_required_checks:
+    type: dict
+    default: {}
+    description: "Map of owner/repo to the names of the GitHub Actions checks that must pass on the approved commit before the merge. Set it in the profile that launched the gateway. A repository with no names here is never merged."
+  merge_ci_wait_minutes:
+    type: int
+    default: 60
+    description: "Minutes a merge request waits for the required checks to finish before it moves to failed. Set it in the profile that launched the gateway. Anything below 1 or not a whole number keeps 60."

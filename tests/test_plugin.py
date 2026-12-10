@@ -227,7 +227,8 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
 
 SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
-                 "merge_secret_scan": "bool", "merge_delete_branch": "bool"}
+                 "merge_secret_scan": "bool", "merge_delete_branch": "bool",
+                 "merge_required_checks": "dict", "merge_ci_wait_minutes": "int"}
 
 
 def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
@@ -239,6 +240,8 @@ def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
     assert schema["merge_max_attempts"]["default"] == 5
     assert schema["merge_secret_scan"]["default"] is True
     assert schema["merge_delete_branch"]["default"] is True
+    assert schema["merge_required_checks"]["default"] == {}
+    assert schema["merge_ci_wait_minutes"]["default"] == 60
     assert all(schema[key]["description"].strip() for key in schema)
 
 
