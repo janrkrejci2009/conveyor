@@ -36,6 +36,18 @@ Each prints one line per fact (`ok` or `FAIL`) and stops at the first fact that 
 
 `acceptance/publish_ready.sh` runs every release check and exits 0 only when all pass: the test suite, `hermes plugins validate .`, `gitleaks git`, no tracked file with an absolute home path or an e-mail address, and a README whose first paragraph mentions pstack. The home path and e-mail checks scan tracked files only, so commit first.
 
+## Hermes floor probe
+
+`acceptance/floor_probe.sh --hermes-repo <Hermes git clone> v1.0.0` proves that conveyor's `HEAD` commit loads and acts in the pinned Hermes release, with no model, no gateway and no credential. It clones the tag at its pinned commit into a throwaway root under `TMPDIR`, installs it in a Python 3.14 environment that uv manages (the only step that uses the network), runs `acceptance/floor_probe.py` offline under `env -i` with every home inside that root, prints one JSON summary, and removes the root. Point `TMPDIR` outside `~/.hermes`: the script refuses a `TMPDIR` inside it. `docs/hermes-floor.md` lists each Hermes interface conveyor uses and the check that proves it.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every check is `ok`. |
+| 1 | A check failed, or a step stopped the probe; the summary says which. |
+| 2 | Refused before anything was created: a tag that is not pinned, a missing clone, a tag at another commit, or a `TMPDIR` inside `~/.hermes`. |
+
+`tests/test_hermes_floor_live.py` runs the probe when `CONVEYOR_HERMES_REPO` names a Hermes clone with the tag.
+
 ## Tests
 
 `tests/test_acceptance.py` tests the decisions of `check_live.py` on cards shaped like real `hermes kanban show --json` output. The two-reviewer fixture follows `docs/review-chain.md`. A live card went through two reviewers on three different models, with a return by the second reviewer, a relay at the same commit, and a merge at the approved commit, and `chain` and `merge` pass on it.
