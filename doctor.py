@@ -50,6 +50,8 @@ class ProfileFacts:
     model: str = ""
     provider: str = ""
     merge_enabled: bool = False
+    plan_review_set: bool = False
+    plan_review: Any = None
 
 
 def qualified(skill: str) -> str:
@@ -202,6 +204,9 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
     def text(value: Any) -> str:
         return value.strip() if isinstance(value, str) else ""
 
+    settings = _section(config, "plugins", "entries", PLUGIN, "settings")
+    plan_review_set = isinstance(settings, dict) and "plan_review" in settings
+
     return ProfileFacts(
         name=name,
         config_found=True,
@@ -216,6 +221,8 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         model=text(_section(model, "default")),
         provider=text(_section(model, "provider")),
         merge_enabled=_section(config, "plugins", "entries", PLUGIN, "settings", "merge_enabled") is True,
+        plan_review_set=plan_review_set,
+        plan_review=settings["plan_review"] if plan_review_set else None,
     )
 
 

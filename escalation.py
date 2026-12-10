@@ -68,6 +68,8 @@ class Cards(Protocol):
 
     def set_override(self, board: str, task: str, model: str, provider: str) -> bool: ...
 
+    def block(self, board: str, task: str, reason: str) -> bool: ...
+
 
 def kanban_cards() -> Cards:
     """The board that this process's Hermes reads and writes. Imported late: tests and doctor need no Hermes."""
@@ -86,6 +88,10 @@ def kanban_cards() -> Cards:
         def set_override(self, board: str, task: str, model: str, provider: str) -> bool:
             with closing(kbc.connect(board=board or None)) as conn:
                 return bool(kb.set_model_override(conn, task, model or None, provider or None))
+
+        def block(self, board: str, task: str, reason: str) -> bool:
+            with closing(kbc.connect(board=board or None)) as conn:
+                return bool(kb.block_task(conn, task, reason=reason, kind="needs_input"))
 
     return Board()
 
