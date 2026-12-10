@@ -1,4 +1,4 @@
-"""Check a plan-review round when the reviewer completes it, and write a write-once receipt.
+"""Check a plan-review round when the reviewer completes it, write a write-once receipt, and bar a card without one.
 
 A round is a reviewer's card whose body carries `PLAN SERIES:` and `PLAN ROUND:`. Round 1 opens
 a series (the series is the card's own id). Round 2 names the series in its parents, answers the
@@ -8,6 +8,11 @@ Before the completion, `gate` checks the round and reserves the series slot. Aft
 completion, `write_receipt` writes `<board>--<task>.json`, which pins the round, the reviewed
 briefs and every model attempt the worker made. The slot is never released: when the completion
 fails, that round of the series is spent and the Architect opens a new series.
+
+An implementer profile opts in with `plugins.entries.conveyor.settings.plan_review`. Its card then
+needs one `PLAN REVIEW: <round 1 id> <round 2 id>` line, and `refusal` checks the two receipts and the
+two round cards that line names against the card's exact body. The worker gate, the claim and the
+merge queue all ask `refusal`; a card that does not pass gets no model turn, no tool, no handoff and no merge.
 """
 
 from __future__ import annotations
@@ -318,3 +323,156 @@ def _discard(partial: Path) -> None:
         partial.unlink(missing_ok=True)
     except OSError as error:
         log.warning("conveyor: plan review: could not remove a temporary file: %s", type(error).__name__)
+
+
+# --- The rule for an implementer card: two receipts that approve its exact body ---------------------
+
+PLAN_FIELD = "PLAN REVIEW"
+FAMILIES = ("anthropic", "openai", "google")
+_FAMILY_WORDS = (("anthropic", ("claude", "anthropic")),
+                 ("openai", ("gpt", "openai", "codex", "chatgpt")),
+                 ("google", ("gemini", "google")))
+
+Show = Callable[[str], Optional[str]]
+
+
+def _families(text: Any) -> set[str]:
+    low = text.lower() if isinstance(text, str) else ""
+    return {name for name, words in _FAMILY_WORDS if any(word in low for word in words)}
+
+
+def family(provider: Any, model: Any) -> str:
+    """The model family of an attempt: anthropic, openai or google, or "" when it is unknown or the two disagree."""
+    found = _families(provider) | _families(model)
+    return next(iter(found)) if len(found) == 1 else ""
+
+
+def _is_int(value: Any, expected: int) -> bool:
+    return type(value) is int and value == expected
+
+
+def _check_settings(settings: Any) -> tuple[str, str]:
+    """(reviewer, author family) of a valid `plan_review` setting. Raises Refused."""
+    if not isinstance(settings, dict):
+        raise _refuse("the plan_review setting of the profile is not a mapping.")
+    reviewer = _text(settings.get("reviewer"))
+    author = _text(settings.get("author_family"))
+    if not reviewer:
+        raise _refuse("the plan_review setting has no reviewer.")
+    if author not in FAMILIES:
+        raise _refuse(f"the plan_review setting has no known author_family ({', '.join(FAMILIES)}).")
+    return reviewer, author
+
+
+def _plan_ids(body: str, own: str) -> tuple[str, str]:
+    found = _fields(body, PLAN_FIELD)
+    if len(found) != 1:
+        raise _refuse(f"card {own} must have exactly one {PLAN_FIELD} line and has {len(found)}.")
+    ids = found[0][1].split()
+    if len(ids) != 2 or not all(TASK_ID.fullmatch(item) for item in ids) or ids[0] == ids[1]:
+        raise _refuse(f"the {PLAN_FIELD} line of card {own} must hold two different task ids "
+                      "(t_ and 8 lowercase hex digits).")
+    return ids[0], ids[1]
+
+
+def _load_receipt(directory: Path, board: str, task: str) -> dict:
+    data = read_receipt(directory, board, task)
+    if data is None:
+        raise _refuse(f"round {task} has no readable receipt.")
+    return data
+
+
+def _check_attempts(receipt: dict, task: str, author: str) -> None:
+    attempts = receipt.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        raise _refuse(f"the receipt of round {task} records no model attempt.")
+    for item in attempts:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise _refuse(f"the receipt of round {task} has a malformed model attempt.")
+        kind = family(item[0], item[1])
+        if kind not in FAMILIES:
+            raise _refuse(f"the receipt of round {task} has a model attempt of an unknown family.")
+        if kind == author:
+            raise _refuse(f"the receipt of round {task} has a model attempt on the author's family.")
+
+
+def _round_card(show: Show, task: str) -> dict:
+    text = show(task)
+    data = _first_object(text) if isinstance(text, str) else None
+    card = data.get("task") if isinstance(data, dict) else None
+    if not isinstance(card, dict) or _text(card.get("id")) != task or not isinstance(card.get("body"), str):
+        raise _refuse(f"could not read round card {task}.")
+    if _text(card.get("status")) != "done":
+        raise _refuse(f"round card {task} is not done.")
+    return data
+
+
+def _check_round_card(data: dict, receipt: dict, task: str, reviewer: str) -> None:
+    run_id = receipt.get("run_id")
+    runs = [item for item in data.get("runs") or [] if isinstance(item, dict)]
+    run = next((item for item in runs if type(run_id) is int and item.get("id") == run_id), None)
+    if run is None or _text(run.get("outcome")) != "completed" or _text(run.get("profile")) != reviewer:
+        raise _refuse(f"round card {task} has no completed run of the reviewer that matches its receipt.")
+    kinds = {event.get("kind") for event in _events(data) if event.get("run_id") == run_id}
+    if not {"claimed", "worker_bound"} <= kinds:
+        raise _refuse(f"the run of round {task} was not executed by a dispatched worker.")
+    if sha256(data["task"]["body"]) != receipt.get("body_sha256"):
+        raise _refuse(f"round card {task} changed after its receipt.")
+
+
+def refusal(body: Any, *, task_id: str, board: str, show: Show, directory: Path, settings: Any) -> str:
+    """Why the card `task_id`, whose body is `body`, has no valid plan review; "" when it has one.
+
+    Any error counts as a refusal. A message names a field and task ids, never text of a card.
+    """
+    try:
+        reviewer, author = _check_settings(settings)
+        text = body if isinstance(body, str) else ""
+        first, second = _plan_ids(text, task_id)
+        r1, r2 = _load_receipt(directory, board, first), _load_receipt(directory, board, second)
+        if not (_is_int(r1.get("round"), 1) and r1.get("series") == first):
+            raise _refuse(f"{first} is not round 1 of its own series.")
+        if not (_is_int(r2.get("round"), 2) and r2.get("series") == first and r2.get("verdict") == "approved"):
+            raise _refuse(f"{second} is not an approved round 2 of series {first}.")
+        for task, receipt in ((first, r1), (second, r2)):
+            if _text(receipt.get("profile")) != reviewer:
+                raise _refuse(f"round {task} was not reviewed by the reviewer of the plan_review setting.")
+            _check_attempts(receipt, task, author)
+        cards = {first: _round_card(show, first), second: _round_card(show, second)}
+        if first not in _parents(cards[second]):
+            raise _refuse(f"round {second} does not have round {first} as a parent.")
+        for task, receipt in ((first, r1), (second, r2)):
+            _check_round_card(cards[task], receipt, task, reviewer)
+        briefs = r2.get("briefs")
+        if not isinstance(briefs, dict) or task_id not in briefs:
+            raise _refuse(f"card {task_id} is not in the briefs of round {second}.")
+        if briefs[task_id] != sha256(text):
+            raise _refuse(f"card {task_id} changed after round {second} approved it.")
+        return ""
+    except Refused as refused:
+        return str(refused)
+    except Exception as error:
+        return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
+
+
+def card_refusal(*, task_id: str, board: str, show: Show, directory: Path, settings: Any) -> str:
+    """`refusal` for a card that is read through `show`. An unreadable card or an error is a refusal."""
+    try:
+        if not SAFE_NAME.fullmatch(board or "") or not TASK_ID.fullmatch(task_id or ""):
+            return "conveyor: plan review: the board or the card id of this worker is not valid."
+        text = show(task_id)
+        data = _first_object(text) if isinstance(text, str) else None
+        card = data.get("task") if isinstance(data, dict) else None
+        if not isinstance(card, dict) or _text(card.get("id")) != task_id or not isinstance(card.get("body"), str):
+            return f"conveyor: plan review: could not read card {task_id}."
+        return refusal(card["body"], task_id=task_id, board=board, show=show, directory=directory, settings=settings)
+    except Exception as error:
+        return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
+
+
+def reader(runner: Runner, board: str) -> Show:
+    """`show` for `refusal`: the text of `hermes kanban show --json`, or None when the command failed."""
+    def show(task: str) -> Optional[str]:
+        shown = runner(show_argv(board, task), TIMEOUT_SECONDS)
+        return shown.stdout if shown.returncode == 0 else None
+    return show

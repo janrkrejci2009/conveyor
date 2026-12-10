@@ -392,8 +392,10 @@ def _chain_complete(proof: Any, required: Required, profile: str) -> bool:
 
 
 def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[doctor.Role]], *,
-           task_id: str = "", run_id: Any = None) -> Decision:
+           task_id: str = "", run_id: Any = None,
+           plan_review: Optional[Callable[[Card], str]] = None) -> Decision:
     """Pure decision. `roles(profile)` returns the roles a profile loads.
+    `plan_review(card)` returns why the card has no valid plan review, or "" when it has one.
 
     The pull request, the head and the chain come from the implementer's handoff run, never
     from the completion. Reasons name a field and never carry the rejected value, except a
@@ -447,6 +449,13 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
     repo = f"{found.group(1)}/{found.group(2)}"
     if repo.lower() not in {item.lower() for item in settings.repos}:
         return reject("repo-not-allowed", f"{repo} is not in merge_repos")
+    if plan_review is not None:
+        try:
+            why = plan_review(card)
+        except Exception as error:
+            why = f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
+        if why:
+            return reject("plan-review", why)
     return Decision("merge", f"approved at {approved}", url=url, sha=approved)
 
 
@@ -582,6 +591,34 @@ def _kanban_show(runner: Runner, entry: Entry) -> Card:
         return parse_card(result.stdout)
     except ValueError:
         raise _ShowFailed("") from None
+
+
+def _plan_review_for(card: Card, root: Path, runner: Runner, entry: Entry) -> Optional[Callable[[Card], str]]:
+    """The plan-review check of a card whose implementer opted in, or None when it did not.
+
+    The implementer is the profile of the handoff run. A profile whose config cannot be read is
+    treated as opted in, because the card cannot show that it is not.
+    """
+    from . import plan_review  # imported here: plan_review needs kanban, which needs this module
+
+    required = required_handoff(card.runs)
+    if required is None:
+        return None
+    profile = card.runs[required.index].profile
+    try:
+        facts = doctor.read_profile(root, profile)
+    except Exception as error:
+        message = f"conveyor: plan review: could not read the config of profile {profile} ({type(error).__name__})."
+        return lambda found: message
+    if not facts.config_found or not facts.plan_review_set:
+        return None
+
+    def show(task: str) -> Optional[str]:
+        shown = runner(["hermes", "kanban", "--board", entry.board, "show", task, "--json"])
+        return shown.stdout if shown.returncode == 0 else None
+
+    return lambda found: plan_review.refusal(found.body, task_id=entry.task_id, board=entry.board, show=show,
+                                             directory=plan_review.receipts_dir(root), settings=facts.plan_review)
 
 
 class _ShowFailed(Exception):
@@ -838,7 +875,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return retry("show-failed", None, error.stderr)
 
     decision = decide(card, settings, lambda profile: profile_roles(root, profile),
-                      task_id=entry.task_id, run_id=entry.run_id)
+                      task_id=entry.task_id, run_id=entry.run_id,
+                      plan_review=_plan_review_for(card, root, runner, entry))
     if decision.outcome == "skip":
         if not dry_run:
             path.unlink(missing_ok=True)
