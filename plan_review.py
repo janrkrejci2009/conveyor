@@ -100,29 +100,29 @@ def _fields(body: str, name: str) -> list[tuple[int, str]]:
     return found
 
 
-def _one_field(body: str, name: str) -> tuple[int, str]:
+def _one_field(body: str, name: str, own: str) -> tuple[int, str]:
     found = _fields(body, name)
     if len(found) != 1:
-        raise _refuse(f"the round must have exactly one {name} field and has {len(found)}.")
+        raise _refuse(f"card {own} must have exactly one {name} field and has {len(found)}.")
     return found[0]
 
 
-def _brief_ids(body: str) -> list[str]:
-    index, inline = _one_field(body, BRIEFS_FIELD)
+def _brief_ids(body: str, own: str) -> list[str]:
+    index, inline = _one_field(body, BRIEFS_FIELD, own)
     if inline:
-        raise _refuse(f"the {BRIEFS_FIELD} field must list one task id per line below it, not text on the same line.")
+        raise _refuse(f"card {own}: the {BRIEFS_FIELD} field must list one task id per line below it, not text on the same line.")
     ids: list[str] = []
     for line in body.splitlines()[index + 1:]:
         if not line.strip():
             break
         item = ITEM_ID.fullmatch(line.strip())
         if not item or not TASK_ID.fullmatch(item.group(1)):
-            raise _refuse(f"a line of {BRIEFS_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
+            raise _refuse(f"card {own}: a line of {BRIEFS_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
         ids.append(item.group(1))
     if not ids:
-        raise _refuse(f"{BRIEFS_FIELD} lists no task id.")
+        raise _refuse(f"card {own}: {BRIEFS_FIELD} lists no task id.")
     if len(set(ids)) != len(ids):
-        raise _refuse(f"{BRIEFS_FIELD} lists a task id more than once.")
+        raise _refuse(f"card {own}: {BRIEFS_FIELD} lists a task id more than once.")
     return ids
 
 
@@ -132,25 +132,25 @@ def has_plan_fields(body: str) -> bool:
 
 def parse_header(body: str, own: str, parents: list[str]) -> tuple[str, int, list[str]]:
     """(series, round, brief ids) of a round, or raises Refused. Brief ids are empty for round 1."""
-    _, series = _one_field(body, SERIES_FIELD)
-    _, number = _one_field(body, ROUND_FIELD)
+    _, series = _one_field(body, SERIES_FIELD, own)
+    _, number = _one_field(body, ROUND_FIELD, own)
     if number not in ("1", "2"):
-        raise _refuse(f"{ROUND_FIELD} must be 1 or 2.")
+        raise _refuse(f"card {own}: {ROUND_FIELD} must be 1 or 2.")
     if not TASK_ID.fullmatch(series):
-        raise _refuse(f"{SERIES_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
+        raise _refuse(f"card {own}: {SERIES_FIELD} is not a task id (t_ and 8 lowercase hex digits).")
     if number == "1":
         if series != own:
-            raise _refuse(f"in round 1 {SERIES_FIELD} must be the card's own id {own}.")
+            raise _refuse(f"card {own}: in round 1 {SERIES_FIELD} must be the card's own id.")
         return series, 1, []
     if series == own:
-        raise _refuse(f"in round 2 {SERIES_FIELD} must be the id of round 1, not the card's own id.")
+        raise _refuse(f"card {own}: in round 2 {SERIES_FIELD} must be the id of round 1, not the card's own id.")
     if series not in parents:
-        raise _refuse(f"round 1 ({series}) is not a parent of this card.")
-    index, response = _one_field(body, RESPONSE_FIELD)
+        raise _refuse(f"card {own}: round 1 ({series}) is not a parent of this card.")
+    index, response = _one_field(body, RESPONSE_FIELD, own)
     following = body.splitlines()[index + 1:index + 2]
     if not response and not (following and following[0].strip() and not FIELD.match(following[0])):
-        raise _refuse(f"{RESPONSE_FIELD} is empty.")
-    return series, 2, _brief_ids(body)
+        raise _refuse(f"card {own}: {RESPONSE_FIELD} is empty.")
+    return series, 2, _brief_ids(body, own)
 
 
 def _first_object(text: str) -> Any:
@@ -182,11 +182,11 @@ def _events(data: dict) -> list[dict]:
     return [event for event in data.get("events") or [] if isinstance(event, dict)]
 
 
-def _claimed_at(data: dict, run_id: str) -> float:
+def _claimed_at(data: dict, run_id: str, own: str) -> float:
     times = [_time(event.get("created_at")) for event in _events(data)
              if event.get("kind") == "claimed" and str(event.get("run_id")) == run_id]
     if not run_id or not times or None in times:
-        raise _refuse(f"the claim of run {run_id or 'unknown'} is not in the card's events.")
+        raise _refuse(f"card {own}: the claim of run {run_id or 'unknown'} is not in the card's events.")
     return max(times)  # type: ignore[type-var]
 
 
@@ -235,7 +235,7 @@ def check(args: Any, *, own: str, board: str, run_id: str, directory: Path, runn
     verdict = _metadata(args).get("plan_verdict")
     if not isinstance(verdict, str) or verdict not in VERDICTS:
         raise _refuse(f"metadata.plan_verdict of card {own} must be exactly approved or blocked.")
-    claimed = _claimed_at(data, run_id)
+    claimed = _claimed_at(data, run_id, own)
     if _edited_after(data, claimed):
         raise _refuse(f"card {own} was edited after run {run_id} claimed it.")
     path = receipt_path(directory, board, own)
@@ -244,15 +244,15 @@ def check(args: Any, *, own: str, board: str, run_id: str, directory: Path, runn
     if number == 2:
         first = read_receipt(directory, board, series)
         if first is None or first.get("series") != series or first.get("round") != 1:
-            raise _refuse(f"round 1 ({series}) has no receipt.")
+            raise _refuse(f"card {own}: round 1 ({series}) has no receipt.")
     briefs = {}
     for brief in brief_ids:
         card = _read(runner, board, brief, "the brief")
         if _edited_after(card, claimed):
-            raise _refuse(f"brief {brief} was edited during the review.")
+            raise _refuse(f"card {own}: brief {brief} was edited during the review.")
         text = _text(card["task"]["body"])
         if not text:
-            raise _refuse(f"brief {brief} has no body.")
+            raise _refuse(f"card {own}: brief {brief} has no body.")
         briefs[brief] = sha256(text)
     try:
         reserve(directory, board, series, number)
