@@ -68,6 +68,22 @@ def test_every_check_ran_and_passed_and_none_was_skipped(summary):
     assert summary["result"] == "ok"
 
 
+def test_the_veto_check_proves_the_comment_rewrite_against_the_tags_guard(summary):
+    """Card "Link de PR sem trava 1/1": inside the reviewer's policy a kanban_comment with a pull request URL
+    reaches the final handler rewritten, the tag's respawn-guard regex does not match the body it got, and that
+    regex has the same pattern and flags as conveyor's links.PR_URL_RE."""
+    detail = summary["checks"]["veto"]["detail"]
+    for phrase in ("kanban_comment", "rewritten", "respawn guard", "same pattern and flags"):
+        assert phrase in detail, phrase
+
+
+def test_the_handoff_check_proves_the_comment_rewrite_for_the_implementer(summary):
+    """Same card: inside the implementer's policy, before its handoff, a kanban_comment is rewritten too."""
+    detail = summary["checks"]["handoff"]["detail"]
+    for phrase in ("kanban_comment", "rewritten"):
+        assert phrase in detail, phrase
+
+
 def test_the_throwaway_root_is_removed(probe):
     _, tmpdir = probe
     assert list(tmpdir.iterdir()) == []
