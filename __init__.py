@@ -81,10 +81,10 @@ def register(ctx: PluginContext) -> None:
             return False, None
         return True, facts.plan_review
 
-    def plan_message(settings, board: str, task: str) -> str:
+    def plan_message(settings, board: str, task: str, read=runner) -> str:
         """Why the card has no valid plan review, or "". An error in the rule is a refusal."""
         try:
-            return plan_review.card_refusal(task_id=task, board=board, show=plan_review.reader(runner, board),
+            return plan_review.card_refusal(task_id=task, board=board, show=plan_review.reader(read, board),
                                             directory=plan_review.receipts_dir(), settings=settings)
         except Exception as error:
             log.warning("conveyor: plan review check of card %s failed: %s", task, type(error).__name__)
@@ -270,7 +270,9 @@ def register(ctx: PluginContext) -> None:
         Best effort: when the block fails, the worker gate still stops every turn and tool call."""
         try:
             covered, settings = plan_covered(name)
-            message = plan_message(settings, board, task) if covered else ""
+            # The dispatcher has no agent session, so the terminal tool may not run there: ask `hermes` directly then.
+            message = plan_message(settings, board, task, plan_review.with_fallback(runner, plan_review.process_runner)) \
+                if covered else ""
             if message and not _cards().block(board, task, f"{message} The Architect must add a valid PLAN REVIEW line."):
                 log.warning("conveyor: could not block card %s that has no valid plan review", task)
         except Exception as error:

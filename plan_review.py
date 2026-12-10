@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -29,6 +30,7 @@ from typing import Any, Callable, Optional
 from .doctor import Role, hermes_root
 from .gates import FIELD
 from .kanban import SAFE_NAME, TIMEOUT_SECONDS, show_argv
+from .merge import CommandResult
 from .reviewer import WORKER_SESSION
 
 log = logging.getLogger("conveyor")
@@ -476,3 +478,22 @@ def reader(runner: Runner, board: str) -> Show:
         shown = runner(show_argv(board, task), TIMEOUT_SECONDS)
         return shown.stdout if shown.returncode == 0 else None
     return show
+
+
+def process_runner(argv: list[str], timeout: int) -> CommandResult:
+    """Run a command in a subprocess of this process. For a hook that runs where `ctx.dispatch_tool` has no session."""
+    try:
+        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return CommandResult(124, "", f"timed out: {argv[0]}")
+    except OSError as error:
+        return CommandResult(127, "", f"could not run {argv[0]}: {type(error).__name__}")
+    return CommandResult(done.returncode, done.stdout, done.stderr)
+
+
+def with_fallback(first: Runner, second: Runner) -> Runner:
+    """A runner that asks `second` when `first` fails."""
+    def run(argv: list[str], timeout: int) -> Any:
+        found = first(argv, timeout)
+        return found if found.returncode == 0 else second(argv, timeout)
+    return run
