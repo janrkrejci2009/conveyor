@@ -38,13 +38,13 @@ Each prints one line per fact (`ok` or `FAIL`) and stops at the first fact that 
 
 ## Hermes floor probe
 
-`acceptance/floor_probe.sh --hermes-repo <Hermes git clone> v1.0.0` proves that conveyor's `HEAD` commit loads and acts in the pinned Hermes release, with no model, no gateway and no credential. It clones the tag at its pinned commit into a throwaway root under `TMPDIR`, installs it in a Python 3.14 environment that uv manages (the only step that uses the network, run under `env -i` with no credential and no git or uv config of the user's), runs the `HEAD` copy of `acceptance/floor_probe.py` offline under `env -i` with every home inside that root, prints one JSON summary, and removes the root. Point `TMPDIR` outside `~/.hermes`: the script refuses a `TMPDIR` inside it. `docs/hermes-floor.md` lists each Hermes interface conveyor uses and the check that proves it.
+`acceptance/floor_probe.sh --hermes-repo <Hermes git clone> v1.0.0` proves that conveyor's `HEAD` commit loads and acts in the pinned Hermes release, with no model, no gateway and no credential. It clones the tag at its pinned commit into a throwaway root under `TMPDIR`, installs it in a Python 3.14 environment that uv manages (the only step that uses the network, run under `env -i` with no credential and no git or uv config of the user's; the install reads only the tag's `[tool.uv]`), runs the `HEAD` copy of `acceptance/floor_probe.py` offline under `env -i` with every home inside that root, prints one JSON summary, and removes the root. Point `TMPDIR` outside `~/.hermes`: the script refuses a `TMPDIR` inside it. `docs/hermes-floor.md` lists each Hermes interface conveyor uses and the check that proves it.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Every check is `ok`. |
 | 1 | A check failed, or a step stopped the probe; the summary says which. |
-| 2 | Refused before anything was created: a tag that is not pinned, a missing clone, a tag at another commit, a `TMPDIR`, `git`, `uv` or uv directory inside `~/.hermes`, or a local change to either half of the probe. |
+| 2 | Refused before anything was created: a tag that is not pinned, a missing clone, a tag at another commit, a `TMPDIR`, `git`, `uv` or uv directory inside `~/.hermes`, a system uv config, or a local change to either half of the probe. |
 
 `tests/test_hermes_floor_live.py` runs the probe when `CONVEYOR_HERMES_REPO` names a Hermes clone with the tag.
 

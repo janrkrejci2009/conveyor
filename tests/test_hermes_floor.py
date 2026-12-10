@@ -131,7 +131,7 @@ for arg in "$@"; do
 \t'refs/tags/v1.0.0^{{commit}}') echo {v100}; exit 0 ;;
 \tclone | checkout)
 \t\tenv >"{log}/git-$arg.$$.env"
-\t\tif [ "$arg" = clone ]; then for last in "$@"; do :; done; mkdir -p "$last"; fi
+\t\tif [ "$arg" = clone ]; then for last in "$@"; do :; done; mkdir -p "$last"; printf '[tool.uv]\\n' >"$last/pyproject.toml"; fi
 \t\texit 0 ;;
 \tesac
 done
@@ -141,6 +141,7 @@ exec {git} "$@"
 FAKE_UV = """#!/bin/sh
 name="$1-$2"
 env >"{log}/uv-$name.$$.env"
+pwd >"{log}/uv-$name.$$.pwd"
 case "$1 $2" in
 'python dir') echo "{pydir}" ;;
 'cache dir') echo "{cache}" ;;
@@ -234,7 +235,13 @@ def test_the_preparation_and_the_proof_see_no_credential_and_no_config_of_the_us
         assert Path(seen["HOME"]).parent.name.startswith("floor-probe.")
     for path in fakes.calls("uv-"):
         seen = Fakes.variables(path)
-        assert seen.get("UV_NO_CONFIG") == "1", f"{path.name} may read the user's uv config"
+        if path.name.startswith("uv-pip-install"):
+            # The install reads the tag's [tool.uv] from the checkout, and no user config: HOME is in the root.
+            assert "XDG_CONFIG_HOME" not in seen and "XDG_CONFIG_DIRS" not in seen and "UV_CONFIG_FILE" not in seen
+            where = Path(path.with_suffix(".pwd").read_text().strip())
+            assert where.name == "hermes" and where.parent.name.startswith("floor-probe."), where
+        else:
+            assert seen.get("UV_NO_CONFIG") == "1", f"{path.name} may read the user's uv config"
     for path in fakes.calls("uv-python-install") + fakes.calls("uv-python-find") + fakes.calls("uv-venv"):
         assert Fakes.variables(path).get("UV_MANAGED_PYTHON") == "1"
     for path in fakes.calls("git-"):

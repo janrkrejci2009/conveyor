@@ -94,6 +94,11 @@ UV_PY_DIR=$(uv_location python dir) && [ -n "$UV_PY_DIR" ] || refuse "uv did not
 UV_CACHE=$(uv_location cache dir) && [ -n "$UV_CACHE" ] || refuse "uv did not report its cache directory"
 in_hermes "$UV_PY_DIR" && refuse "uv keeps its managed Pythons inside $REAL_HERMES"
 in_hermes "$UV_CACHE" && refuse "uv keeps its cache inside $REAL_HERMES"
+# The install reads the tag's [tool.uv] (its dependency overrides), so it cannot turn off config discovery:
+# a system-wide uv config would reach it too.
+for system_config in /etc/uv/uv.toml /etc/xdg/uv/uv.toml; do
+	[ ! -e "$system_config" ] || refuse "a system uv config $system_config exists; the install must read only the tag's [tool.uv]"
+done
 
 ROOT=$(mktemp -d "$BASE/floor-probe.XXXXXX") || refuse "could not create the throwaway root under $BASE"
 cleanup() {
@@ -120,9 +125,9 @@ stop() {
 }
 
 # --- prepare (network) ---
-# git and uv run under `env -i` with only these variables: HOME and TMPDIR inside ROOT, no git or uv config
-# of the user's, no credential, no index or proxy setting. uv may use only its managed Pythons.
-prep() {
+# git and uv run under `env -i` with only these variables: HOME and TMPDIR inside ROOT (so no user config
+# of git or uv is found), no credential, no index or proxy setting. uv may use only its managed Pythons.
+prep_install() {
 	env -i \
 		PATH="$TOOLS_PATH" \
 		HOME="$ROOT/user" \
@@ -131,12 +136,13 @@ prep() {
 		GIT_CONFIG_NOSYSTEM=1 \
 		GIT_CONFIG_GLOBAL=/dev/null \
 		GIT_TERMINAL_PROMPT=0 \
-		UV_NO_CONFIG=1 \
 		UV_MANAGED_PYTHON=1 \
 		UV_PYTHON_INSTALL_DIR="$UV_PY_DIR" \
 		UV_CACHE_DIR="$UV_CACHE" \
 		"$@"
 }
+# Every other step discovers no config file at all.
+prep() { prep_install env UV_NO_CONFIG=1 "$@"; }
 mkdir "$ROOT/tmp" "$ROOT/user" || stop "could not create the directories of the root"
 
 echo "floor_probe.sh: preparing a uv-managed Python 3.14" >&2
@@ -168,8 +174,11 @@ PROBE="$ROOT/conveyor/acceptance/floor_probe.py"
 [ -f "$PROBE" ] || stop "the conveyor commit has no acceptance/floor_probe.py"
 
 echo "floor_probe.sh: installing the Hermes checkout" >&2
-# From inside the checkout, so uv applies the overrides of the tag's [tool.uv] (pyproject.toml).
-(cd "$ROOT/hermes" && prep "$UV" pip install --quiet --python "$PYTHON" -e .) >&2 ||
+# From inside the checkout, so uv applies the overrides of the tag's [tool.uv] (pyproject.toml). uv stops
+# looking for config at the first [tool.uv] it finds, so the checkout's own is the only project config.
+grep -q '^\[tool\.uv\]' "$ROOT/hermes/pyproject.toml" 2>/dev/null ||
+	stop "the Hermes checkout has no [tool.uv] in pyproject.toml"
+(cd "$ROOT/hermes" && prep_install "$UV" pip install --quiet --python "$PYTHON" -e .) >&2 ||
 	stop "installing the Hermes checkout into the environment failed"
 
 # --- prove (offline) ---
