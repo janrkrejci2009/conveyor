@@ -292,11 +292,58 @@ When a reviewer completes a card, conveyor queues a merge request. On each Kanba
 
 The merge goes out only when the checks listed in `merge_required_checks` for the repository passed on the approved commit, and the protection of `main` on GitHub requires them. For example, with `acme/shop` listed as `test` and `validate`, a merge waits for both checks to pass on the approved commit. Checks still pending wait up to `merge_ci_wait_minutes` without using an attempt. The gate ends a request with these codes: `ci-not-configured`, when no checks are listed for the repository; `ci-not-enforced`, when the protection of `main` does not require them from everyone, or a merge queue is on; `ci-failed`, when one of them is red; `ci-timeout`, when they are still pending after the wait; `ci-query-failed`, when a GitHub read fails and the next tick retries; `wrong-base`, when the pull request targets a branch other than `main`; and `pr-closed`, when it was closed without a merge. The details are in [docs/merge.md](docs/merge.md#required-checks-ci).
 
+## Plan review
+
+Plan review has a reviewer check the briefs of an implementer's cards before the implementer builds them, and the reviewer must run on a model family other than the one that wrote the plan. It is off until you set the key below in an implementer profile.
+
+**How it works.** A round is a card of the reviewer profile. Its body has two fields: `PLAN SERIES` names the series, and `PLAN ROUND` names the round, 1 or 2. In round 1 the series is the round's own id:
+
+```text
+PLAN SERIES: t_00000001
+PLAN ROUND: 1
+```
+
+Round 2 has round 1 among its parents. Its `PLAN SERIES` is round 1's id, it answers the author in an `AUTHOR RESPONSE` field, and it lists the cards it reviewed in a `BRIEFS` field, one task id per line:
+
+```text
+PLAN SERIES: t_00000001
+PLAN ROUND: 2
+AUTHOR RESPONSE: The brief now names the tests commit.
+BRIEFS
+t_00000003
+```
+
+When the reviewer completes a round, conveyor writes one receipt for it in `<hermes root>/plugin-data/conveyor/plan-reviews/`. A receipt is write-once: conveyor never overwrites it. It holds the round, the verdict, the hash of each brief's body, and the provider and model of each model attempt, which conveyor reads as a model family. The implementer's card carries one line with the two round ids:
+
+```text
+PLAN REVIEW: t_00000001 t_00000002
+```
+
+**Turn it on.** Set the key in the implementer profile. The command below writes the default profile, so for the implementer put `-p implementer` after `hermes`, as step 5 of the quick start does:
+
+```bash
+hermes config set plugins.entries.conveyor.settings.plan_review '{"reviewer": "plan-reviewer", "author_family": "anthropic"}'
+```
+
+- `reviewer` is the profile that runs both rounds.
+- `author_family` is the family of the model that writes the plan: `anthropic`, `openai` or `google`. The rounds must run on a model of another family.
+- An absent key changes nothing. An invalid value refuses every card of the profile.
+
+Turn it on only after the cards already in flight for that profile finish. From then on, a card without the `PLAN REVIEW` line and without receipts is barred.
+
+**The promise.** With conveyor loaded, an implementer card of a profile that sets the key, which lacks two receipts that approve its exact body (the hashes match) on a model family other than `author_family`, gets no model turn and no tool in its worker. The claim blocks it back to the Architect, it cannot call `kanban_request_review`, and the merge queue refuses it with the code `plan-review`.
+
+**The Architect's routine.**
+
+- Create round 2 blocked, and release it only after the bodies of the implementer's cards are final.
+- `BRIEFS` lists only task ids, one per line, because conveyor stores the hash of each body when the round completes.
+- Do not edit the body of an implementer's card after round 2 completes: any edit changes the hash, the card is blocked, and a changed card needs a new series.
+
 ## What conveyor does on your machine
 
 - In a Kanban worker session, on the worker's own card, conveyor's hooks run `hermes kanban show --json` before `kanban_request_review`, `kanban_request_changes`, and every `kanban_complete`, to read the card: its brief, its runs, and whether the run is still the active one. When `show` fails, the worker's call is blocked and the worker is asked to call again. The hooks run each `hermes kanban` command through Hermes's `terminal` tool with `ctx.dispatch_tool`, with a 12 second timeout. On a handoff they also run `git` in the card's workspace, read-only, to compare the Architect's tests commit with the commit handed over.
 - When a reviewer that is not the last in a `review_chain` approves, conveyor calls the native `kanban_request_changes` tool through the plugin API to return the card to the implementer, and blocks that approval.
-- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one escalation model per card that got one (`escalations/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
+- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one escalation model per card that got one (`escalations/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on, and `plan-reviews/` (one receipt per completed plan-review round and one slot file per round of a series), which is never deleted. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
 - The hooks `kanban_task_claimed`, `kanban_task_blocked`, `on_kanban_task_updated` and `on_kanban_worker_spawned` read and write a card's model override through the Hermes Kanban Python API, in the process that fires them, and only for a card that has an escalation model. A failed write is logged, and the next claim or exit repeats it.
 - `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
 - Each merge pass runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr view`, four `gh api` calls that only read the protection of `main` and the checks of the approved commit (`repos/<owner>/<repo>/branches/main`, `rules/branches/main`, `commits/<sha>/check-runs`, `commits/<sha>/status`), `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch, then `git` in the card's checkout (`fetch`, and a fast-forward only when it is safe). The pass is started by the dispatch tick hook, on a thread of the gateway. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls and `git fetch` are the only network access conveyor makes.
@@ -332,6 +379,7 @@ The skills are instructions, and a worker acts on them with the tools and permis
 - The merge queue was tested live against one private repository on the free GitHub plan: one approved pull request merged, and one whose head moved after approval was refused.
 - An implementer profile whose `approvals.deny` blocks `git push` cannot open pull requests. The worker blocks the card, as the contract says. Allow pushing the card's branch; Hermes itself refuses an unattended push to `main` or `master`.
 - Doctor checks the conveyor skills only. A method skill whose name is wrong is skipped without an error.
+- Plan review does not stop a `hermes kanban` command that an operator runs in the CLI (such as `request-review` or `complete`), a direct merge on GitHub, a Hermes where conveyor is not loaded, a hook that Hermes cuts off at `plugins.hook_callback_timeout`, or a direct write to `kanban.db`, to `plugin-data` or to `config.yaml`.
 
 ## Run the tests
 
