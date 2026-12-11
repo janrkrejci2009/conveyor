@@ -122,19 +122,24 @@ def test_the_worker_with_an_invalid_board_in_its_environment_is_blocked(plugin, 
     assert world.vetoed(world.turn(ctx))
 
 
-def test_a_worker_whose_terminal_tool_raises_is_blocked(plugin, monkeypatch, profiles, receipts_dir):
+def test_a_worker_whose_card_cannot_be_read_is_blocked_with_the_reason(plugin, monkeypatch, profiles, receipts_dir):
     world.write_receipts(receipts_dir, world.good_receipts())
     monkeypatch.setenv("HERMES_KANBAN_TASK", DEV)
     monkeypatch.setenv("HERMES_KANBAN_BOARD", BOARD)
     ctx = world.FakeContext(world.good_cards())
-
-    def broken(name, args):
-        raise RuntimeError("terminal is gone")
-
-    ctx.dispatch_tool = broken
     plugin.register(ctx)
-    assert world.vetoed(world.turn(ctx))
-    assert world.vetoed(world.tool(ctx, "terminal"))
+
+    def unresolved(board, deadline, **options):
+        def runner(argv, timeout=0):
+            runner.failure = "unresolved"
+            return merge.CommandResult(1, "", "conveyor reader: unresolved")
+        runner.failure = ""
+        return runner
+
+    monkeypatch.setattr(plugin.reader, "db_runner", unresolved)
+    block = {"action": "block", "message": "conveyor: could not read the card (unresolved)"}
+    assert world.turn(ctx) == block
+    assert world.tool(ctx, "terminal") == block
 
 
 @pytest.mark.parametrize("value", [None, "", [], "rev", 7, {}, {"reviewer": "rev"}, {"reviewer": "rev", "author_family": "x"}])
