@@ -420,6 +420,10 @@ def register(ctx: PluginContext) -> None:
             raise FileNotFoundError("the profile has no config.yaml")
         if "skills.auto_load" in facts.not_lists:
             raise ValueError("skills.auto_load is not a list")
+        from ruamel.yaml import YAML
+
+        config_path = doctor.profile_dir(doctor.hermes_root(), profile) / "config.yaml"
+        prompt_section.check_config_shape(YAML(typ="safe").load(config_path.read_text(encoding="utf-8")))
         return doctor.roles_of(facts)
 
     register_contract = getattr(ctx, "register_system_prompt_section", None)

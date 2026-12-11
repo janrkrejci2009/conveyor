@@ -65,6 +65,25 @@ def core_of(skill: str, skills_dir: Path) -> str:
     return core
 
 
+def check_config_shape(config: Any) -> None:
+    """Raise ValueError when the parsed config.yaml hides `skills.auto_load` behind a shape Hermes cannot use.
+
+    An absent key is a profile with no role. An explicit null, a `skills` that is not a mapping and a
+    root that is not a mapping are a profile that cannot be read: the reader reports them as "no role".
+    """
+    if config is None:  # an empty file or one with comments only
+        return
+    if not isinstance(config, dict):
+        raise ValueError("the config root is not a mapping")
+    if "skills" not in config:
+        return
+    skills = config["skills"]
+    if not isinstance(skills, dict):
+        raise ValueError("skills is not a mapping")
+    if "auto_load" in skills and not isinstance(skills["auto_load"], list):
+        raise ValueError("skills.auto_load is not a list")
+
+
 def contract_for(role_names: list[str], skills_dir: Path) -> str:
     """The common core plus the core of each role. Anything out of the limit is the fail-closed text."""
     try:
