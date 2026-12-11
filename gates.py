@@ -105,19 +105,15 @@ class BytesResult(NamedTuple):
 
 
 def run_bytes(argv: Sequence[str], stdin: bytes = b"") -> BytesResult:
-    """Run one of the three read-only git commands the gate sends through `raw`, with no shell and bytes in and out.
+    """Run one of the two read-only git commands the gate sends through `raw`, with no shell and bytes in and out.
 
-    Allowed: `merge-file --object-id -p <T> <B> <M>`, `hash-object --stdin` (no `-w`) and `cat-file blob <oid>`.
-    `cat-file` reads at most FIRST_FEW_BYTES bytes by streaming and stops the process, so a big blob is never
-    held whole. Any other command is refused without running (exit -1, "could not compute" for the gate), and
-    so is a command that cannot start.
+    Allowed: `merge-file --object-id -p <T> <B> <M>` and `hash-object --stdin` (no `-w`). Any other command is
+    refused without running (exit -1, "could not compute" for the gate), and so is a command that cannot start.
+    A binary file is left to `git merge-file`, which exits non-zero on it.
     """
-    kind = _allowed(argv)
-    if kind is None:
+    if _allowed(argv) is None:
         return BytesResult(-1, b"")
     try:
-        if kind == "cat-file":
-            return _read_prefix(argv)
         done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False)
     except (OSError, subprocess.SubprocessError):
         return BytesResult(-1, b"")
@@ -128,9 +124,8 @@ OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 ALLOWED = {
     "merge-file": ("merge-file", "--object-id", "-p"),
     "hash-object": ("hash-object", "--stdin"),
-    "cat-file": ("cat-file", "blob"),
 }
-ARGS = {"merge-file": 3, "hash-object": 0, "cat-file": 1}
+ARGS = {"merge-file": 3, "hash-object": 0}
 
 
 def _allowed(argv: Sequence[str]) -> Optional[str]:
@@ -149,26 +144,10 @@ def _allowed(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
-def _read_prefix(argv: Sequence[str]) -> BytesResult:
-    """`cat-file blob` through a pipe: at most FIRST_FEW_BYTES bytes are read, then the process is stopped."""
-    with subprocess.Popen(list(argv), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        assert proc.stdout is not None
-        data = proc.stdout.read(FIRST_FEW_BYTES)
-        if len(data) < FIRST_FEW_BYTES:
-            return BytesResult(proc.wait(timeout=600), data)
-        proc.kill()
-        proc.wait()
-        return BytesResult(0, data)
-
-
 MAIN_REF = "refs/remotes/origin/main^{commit}"
 REGULAR = ("100644", "100755")
 FULL_SHA = re.compile(r"[0-9a-f]{7,40}")
 KINDS = ("restore", "merge", "unproven", "error")
-# `git merge-file` refuses a side as binary when it has a NUL byte in its first FIRST_FEW_BYTES bytes or
-# is bigger than MAX_XDIFF_SIZE (git's xdiff-interface.h). The gate applies the same test to the blobs.
-FIRST_FEW_BYTES = 8000
-MAX_XDIFF_SIZE = 1024 * 1024 * 1023
 
 
 class _Unreadable(Exception):
@@ -375,24 +354,6 @@ def _regular(entry: Optional[tuple]) -> bool:
     return entry is not None and entry[1] == "blob" and entry[0] in REGULAR
 
 
-def _binary(git: Git, raw: Raw, workspace: str, base: list, oid: str) -> bool:
-    """True when `git merge-file` refuses the blob `oid` as binary, judged by the blob's own bytes.
-
-    Attributes and diff settings (`-diff`, `binary`, `core.bigFileThreshold`) change what `git diff`
-    calls binary but not what `merge-file` merges, so they play no part here.
-    """
-    size = git([*base, "cat-file", "-s", oid])
-    if size.returncode != 0 or not re.fullmatch(r"[0-9]+", size.stdout.strip()):
-        raise _Unreadable()
-    length = int(size.stdout.strip())
-    if length > MAX_XDIFF_SIZE:
-        return True
-    blob = raw(["git", "-C", workspace, "cat-file", "blob", oid])
-    if blob.returncode != 0 or not isinstance(blob.stdout, bytes) or len(blob.stdout) < min(length, FIRST_FEW_BYTES):
-        raise _Unreadable()
-    return b"\0" in blob.stdout[:FIRST_FEW_BYTES]
-
-
 def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: str, sha: str, held: str,
            head: str) -> str:
     """ok, restore, merge, unproven or error, for one file of the tests commit."""
@@ -404,11 +365,6 @@ def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: st
         return "ok" if h == t else "restore"
     if not all(_regular(entry) for entry in (b, t, m, h)) or b[0] != m[0] or h[0] != t[0]:
         return "unproven"
-    try:
-        if any(_binary(git, raw, workspace, base, oid) for oid in dict.fromkeys((t[2], b[2], m[2]))):
-            return "unproven"
-    except _Unreadable:
-        return "error"
     merged = raw(["git", "-C", workspace, "merge-file", "--object-id", "-p", t[2], b[2], m[2]])
     if not 0 <= merged.returncode <= 127:
         return "error"

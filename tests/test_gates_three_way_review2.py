@@ -1,7 +1,6 @@
 """Regressions from the second QA round of the three-way TESTS gate.
 
-Binary is judged by the blobs' own bytes, as `git merge-file` judges them, never by how `git diff`
-shows the file; and a refusal for a failed read names every commit the gate had already read, also
+A clean text merge passes whatever `git diff` thinks of the file; and a refusal for a failed read names every commit the gate had already read, also
 when the runner raises. Every scenario runs the real git in a throwaway repository under `tmp_path`,
 with made-up files.
 """
@@ -99,51 +98,6 @@ def test_a_clean_text_merge_passes_when_the_path_is_marked_binary_for_diff(world
     (world.path / ".gitattributes").write_text(f"{F} -diff\n")
     assert git(world.path, "diff", "--numstat", "--no-renames", world.base, world.tests, "--", F).startswith("-\t-\t")
     assert world.check(head) == ""
-
-
-def test_a_real_binary_marked_binary_in_gitattributes_is_unproven_not_an_error(tmp_path):
-    t, m, head = three_sides(tmp_path, b"\x00base\n", b"\x00architect\n", b"\x00main\n", b"\x00architect\n")
-    (tmp_path / ".gitattributes").write_text("*.bin binary\n")
-    assert merge_file(tmp_path, t, git(tmp_path, "rev-parse", f"{t}^"), m, DATA)[0] == 255
-    calls = []
-    message = gates.tests_refusal(runner, str(tmp_path), t, head, main=m, raw=spy(calls))
-    assert "cannot prove" in message and DATA in message
-    assert "could not compute" not in message
-    assert not merged_file(calls)
-
-
-@pytest.mark.parametrize("before", [0, 7999])
-def test_a_nul_byte_in_the_first_8000_bytes_is_binary(tmp_path, before):
-    pad = b"x" * before + b"\x00\n"
-    t, m, head = three_sides(tmp_path, pad + lines().encode(), pad + lines({1: "line 01 architect"}).encode(),
-                             pad + main_bottom().encode(),
-                             pad + lines({1: "line 01 architect", 12: "line 12 main"}).encode())
-    assert merge_file(tmp_path, t, git(tmp_path, "rev-parse", f"{t}^"), m, DATA)[0] == 255
-    calls = []
-    message = gates.tests_refusal(runner, str(tmp_path), t, head, main=m, raw=spy(calls))
-    assert "cannot prove" in message and not merged_file(calls)
-
-
-def test_a_nul_byte_after_the_first_8000_bytes_is_text_and_merges(tmp_path):
-    pad = b"x" * 8000 + b"\x00\n"
-    t, m, head = three_sides(tmp_path, pad + lines().encode(), pad + lines({1: "line 01 architect"}).encode(),
-                             pad + main_bottom().encode(),
-                             pad + lines({1: "line 01 architect", 12: "line 12 main"}).encode())
-    assert merge_file(tmp_path, t, git(tmp_path, "rev-parse", f"{t}^"), m, DATA) == (
-        0, git(tmp_path, "rev-parse", f"{head}:{DATA}"))
-    calls = []
-    assert gates.tests_refusal(runner, str(tmp_path), t, head, main=m, raw=spy(calls)) == ""
-    assert merged_file(calls)
-
-
-@pytest.mark.parametrize("fail", [("cat-file", 128), ("cat-file", -9), ("cat-file", OSError("boom")),
-                                  ("cat-file", 0, b"short")])
-def test_a_blob_that_cannot_be_read_is_an_error(world, fail):
-    _, head = merged_world(world)
-    calls = []
-    message = world.check(head, raw=spy(calls, fail))
-    assert "could not compute" in message and F in message and "cannot prove" not in message
-    assert not merged_file(calls)
 
 
 # Blocker 2: a failed read names the commits already read, and a read failure is not "no such commit".

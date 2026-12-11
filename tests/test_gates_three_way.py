@@ -44,7 +44,7 @@ def test_run_bytes_keeps_raw_bytes_in_and_out(tmp_path):
 
 
 def test_run_bytes_reports_a_command_that_cannot_start(tmp_path):
-    done = gates.run_bytes(["git", "-C", str(tmp_path / "missing"), "cat-file", "blob", "0" * 40])
+    done = gates.run_bytes(["git", "-C", str(tmp_path / "missing"), "hash-object", "--stdin"], b"x")
     assert done.returncode != 0 and done.stdout == b""
     done = gates.run_bytes(["/nonexistent/conveyor-no-such-command"])
     assert done.returncode == -1 and done.stdout == b""
@@ -119,7 +119,7 @@ def test_a_failing_ls_tree_is_an_error_for_that_file_only(world):
     assert G in message and f"git checkout {world.tests} -- <path>" in message
 
 
-def test_a_binary_file_main_changed_cannot_be_proven(tmp_path):
+def test_a_binary_file_main_changed_is_refused_by_merge_file_as_could_not_compute(tmp_path):
     data = "tests/data.bin"
     git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / "tests").mkdir()
@@ -143,8 +143,8 @@ def test_a_binary_file_main_changed_cannot_be_proven(tmp_path):
     git(tmp_path, "commit", "-q", "--no-edit")
     head = git(tmp_path, "rev-parse", "HEAD")
     message = gates.tests_refusal(runner, str(tmp_path), tests, head, local_main=True)
-    assert "cannot prove" in message and data in message
-    assert "could not compute" not in message
+    assert "could not compute" in message and data in message
+    assert "cannot prove" not in message
 
 
 def test_a_conflict_code_from_merge_file_is_unproven_and_a_code_above_127_is_an_error(world):

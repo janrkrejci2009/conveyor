@@ -96,53 +96,6 @@ def test_a_failed_merge_process_of_a_text_file_is_an_error(world, code):
     assert "could not compute" in message and "cannot prove" not in message
 
 
-def test_a_binary_file_is_unproven_without_running_merge_file(tmp_path):
-    data = "tests/data.bin"
-    git(tmp_path, "init", "-q", "-b", "main")
-    (tmp_path / "tests").mkdir()
-    (tmp_path / data).write_bytes(b"\x00\x01base\n")
-    git(tmp_path, "add", "-A")
-    git(tmp_path, "commit", "-q", "-m", "base")
-    git(tmp_path, "checkout", "-q", "-b", "card")
-    (tmp_path / data).write_bytes(b"\x00\x01architect\n")
-    git(tmp_path, "commit", "-q", "-am", "tests")
-    tests = git(tmp_path, "rev-parse", "HEAD")
-    git(tmp_path, "checkout", "-q", "main")
-    (tmp_path / data).write_bytes(b"\x00\x01main\n")
-    git(tmp_path, "commit", "-q", "-am", "main")
-    m = git(tmp_path, "rev-parse", "HEAD")
-    git(tmp_path, "checkout", "-q", "card")
-    subprocess.run(["git", "merge", "-q", "--no-edit", m], cwd=tmp_path, capture_output=True, env=GIT_ENV,
-                   check=False)
-    (tmp_path / data).write_bytes(b"\x00\x01architect\n")
-    git(tmp_path, "add", "-A")
-    git(tmp_path, "commit", "-q", "--no-edit")
-    head = git(tmp_path, "rev-parse", "HEAD")
-    calls = []
-
-    def raw(argv, stdin=b""):
-        calls.append(list(argv))
-        if "merge-file" in argv:
-            return types.SimpleNamespace(returncode=-9, stdout=b"")
-        return gates.run_bytes(argv, stdin)
-
-    message = gates.tests_refusal(runner, str(tmp_path), tests, head, main=m, raw=raw)
-    assert "cannot prove" in message and data in message and "could not compute" not in message
-    assert not any("merge-file" in argv for argv in calls)
-
-
-def test_an_unreadable_blob_size_is_an_error(world):
-    _, head = merged_world(world)
-
-    def run(argv, stdin=None):
-        if "cat-file" in argv:
-            return merge.CommandResult(128, "", "")
-        return merge.run_command(argv)
-
-    message = gates.tests_refusal(run, str(world.path), world.tests, head, local_main=True)
-    assert "could not compute" in message and F in message
-
-
 # Blocker 3: a failed read is an error, and the refusal keeps the commits already read.
 
 def failing_on(word, code=128):
