@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review
+from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review, triage_guard
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -153,6 +153,9 @@ def register(ctx: PluginContext) -> None:
         barrier = plan_barrier()
         if barrier:
             return barrier
+        if tool_name == triage_guard.TOOL:
+            return triage_guard.on_block(tool_name, args, session_source=ctx.session_source(),
+                                         profile=_text(ctx.profile_name), roles=roles)
         if tool_name == kanban.CHANGES_TOOL:
             return return_gate(args)
         if tool_name == chain.COMPLETE_TOOL:
