@@ -85,8 +85,8 @@ def home(tmp_path):
 def isolated_hermes_home(tmp_path, monkeypatch):
     """No test reads or writes the real Hermes home or acts as a Kanban worker."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "isolated-hermes"))
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+    for name in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _card_reads_of(ctx):
