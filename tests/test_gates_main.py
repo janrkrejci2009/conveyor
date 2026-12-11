@@ -613,5 +613,5 @@ def test_16_the_handoff_keeps_the_old_rule(world):
     body = f"GOAL: x\nACCEPTANCE:\n- one\nTESTS: {world.tests}\nVERIFY: x\n"
     card = merge.Card(runs=(), task_id="t_1", status="running", workspace=str(world.path), body=body)
     proof = {"criterion": "one", "command": "true", "exit_code": 0, "output": "ok"}
-    args = {"metadata": {"head_sha": head, "acceptance": [proof]}}
+    args = {"metadata": {"head_sha": head, "pr": "https://github.com/acme/shop/pull/7", "acceptance": [proof]}}
     assert gates.handoff_refusal(args, show=lambda: card, git=runner) == old_message(world, head, F)

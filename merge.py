@@ -69,7 +69,7 @@ def relay_reason(reviewer: str, sha: str, following: str) -> str:
     return f"{RELAY_PREFIX} {reviewer} at {sha}; the implementer hands the card to {following}"
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-_PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
+PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SECRET = re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 
@@ -455,7 +455,7 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
     if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile) \
             or not _relayed(card, required, approval_index):
         return reject("chain-incomplete", CHAIN_INCOMPLETE)
-    found = _PR_URL.match(url)
+    found = PR_URL.match(url)
     if not found:
         return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")
     repo = f"{found.group(1)}/{found.group(2)}"
@@ -835,7 +835,7 @@ def _parse_stamp(text: str) -> Optional[datetime]:
 
 def _delete_branch(runner: Runner, url: str, view: View) -> bool:
     """Never raises and never changes the merge outcome."""
-    found = _PR_URL.match(url)
+    found = PR_URL.match(url)
     segments = view.head.split("/")
     if not found or not view.head or not view.same_repo or view.head == view.base:
         return False
@@ -856,7 +856,7 @@ def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
 def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str) -> str:
     """Move the local checkout to the merged base. Returns the status it records; never raises."""
     try:
-        found = _PR_URL.match(url)
+        found = PR_URL.match(url)
         result = checkout.sync(lambda argv: runner(argv), workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base)
         if result.detail and not result.ok:
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, result.detail])
@@ -938,7 +938,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("wrong-base", REASONS["wrong-base"], "reject")
         return None
 
-    found = _PR_URL.match(decision.url)
+    found = PR_URL.match(decision.url)
     repo = f"{found.group(1)}/{found.group(2)}" if found else ""
     before = _view(runner, decision.url)
     if before.status == "view-failed" or not (before.state and before.head_sha and before.base):
