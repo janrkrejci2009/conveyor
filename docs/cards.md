@@ -75,6 +75,14 @@ conveyor does not check method skills, and `hermes conveyor doctor` looks at the
 
 A skill missing from `skills.auto_load` is a separate case: the worker starts without it and Hermes logs a warning.
 
+### The contract in the system prompt
+
+conveyor registers one system prompt section with Hermes, named `conveyor-contract`. Hermes adds it to the prompt of a session, after the memory section. The section holds the core of the role contract: the text between the `prompt-core` markers of the `worker-contract` skill and of the role skill, `conveyor:implement` or `conveyor:review`. The worker gets this core even when its skills do not load.
+
+The section has content only in a Kanban worker session of a profile whose `skills.auto_load` lists `conveyor:implement` or `conveyor:review`. The role comes from that list. Every other session gets an empty section: a chat, a delegated child, a fork, and a profile with no conveyor role.
+
+When conveyor cannot tell the role or cannot read the core, the section does not stay empty. It tells the worker to change nothing and to call `kanban_block` with the kind `needs_input`. The same happens when the core is over conveyor's own limit, 1500 characters (`LIMIT`); Hermes accepts up to 2000 characters (`MAX_CHARS`) and drops a longer section with a warning. The text tells the worker to find its role with `skill_view`, and to block the card when that skill does not load. The worker never uses the kind `capability`: a goal_mode card cannot block under that kind and stays running. A Hermes without the API gets no section, and its workers get the contract from the skills only.
+
 ## What a handoff carries
 
 Both role skills end with a Kanban call whose `metadata` a reader can check again.
