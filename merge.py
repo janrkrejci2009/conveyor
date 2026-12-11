@@ -242,7 +242,7 @@ def _unprotected_repos(value: Any) -> tuple[str, ...]:
     """The owner/repo names, trimmed and in lower case. Anything but a string or a list grants nothing."""
     if isinstance(value, str):
         value = [value]
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(value, list):
         return ()
     names = (item.strip().lower() for item in value if isinstance(item, str))
     return tuple(name for name in names if _REPO.match(name))
