@@ -1,7 +1,9 @@
-"""Acceptance tests for "Portão sem proteção 2/2: documentar o merge de repo listado sem proteção".
+"""Acceptance tests for "Portão sem proteção 2/2: documentar o merge de repo listado sem proteção"
+and "Dado real em teste 1/1: registrar a regra de teste de dado ausente no worker-contract".
 
 Owned by the Architect; the developer must not change this file. Text checks only: the docs name the
 setting, the three paths, the ci_policy record and its limit, and the exception never reads `rules`.
+A check that real data is absent asserts the allowed shape (`acme/`) and never writes the real data.
 """
 
 import re
@@ -38,4 +40,26 @@ def test_the_merge_doc_keeps_an_unlisted_unprotected_main_refused():
 def test_the_merge_doc_gives_the_config_example_with_fictitious_repos_only():
     doc = text("docs/merge.md")
     assert "merge_unprotected_repos '[\"acme/shop\"]'" in doc
-    assert "luna-cloud" not in doc and "Nov-Commerce" not in doc
+    owners = example_repo_owners(doc)
+    assert owners, "no example repository found in docs/merge.md"
+    assert owners <= {"acme", "<owner>"}, sorted(owners - {"acme", "<owner>"})
+
+
+def example_repo_owners(doc):
+    """Owners of every `owner/repo` the doc gives as an example: URLs, API paths, config lists."""
+    name = r"[A-Za-z0-9_.<>-]+"
+    owners = set(re.findall(rf"github\.com/({name})/{name}", doc))
+    owners |= set(re.findall(rf"\brepos/({name})/{name}", doc))
+    for listed in re.findall(r"'\[([^\]]*)\]'", doc):
+        owners |= set(re.findall(rf"\"({name})/{name}\"", listed))
+    owners |= set(re.findall(rf"^\s*-\s+({name})/{name}\s*$", doc, re.M))
+    owners |= set(re.findall(rf"^\s+({name})/{name}:\s*$", doc, re.M))
+    return owners
+
+
+def test_the_worker_contract_says_a_test_of_absent_real_data_never_writes_it():
+    contract = text("skills/worker-contract/SKILL.md")
+    section = contract.split("## Standing limits", 1)[1].split("\n## ", 1)[0]
+    items = [line for line in section.splitlines() if line.startswith("- ")]
+    rule = [line for line in items if "real data" in line and "absent" in line and "acme/" in line]
+    assert len(rule) == 1, items
