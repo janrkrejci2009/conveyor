@@ -386,7 +386,8 @@ def test_a_listed_repo_outside_merge_repos_is_not_allowed(world):
     outcome = tick(world, fake, listed(repos=("acme/other",)))
     assert outcome.action == "rejected"
     assert saved(world.root, "failed")["code"] == "repo-not-allowed"
-    assert fake.calls == [SHOW]
+    assert fake.calls == [SHOW, ["hermes", "kanban", "--board", "main", "comment", "t_1",
+                                 f"merge queue stopped: repo-not-allowed \u2014 {merge.REASONS['repo-not-allowed']}"]]
 
 
 # --- (i) reconciliation and later passes -----------------------------------------------------------------------
