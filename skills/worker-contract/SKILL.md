@@ -75,9 +75,21 @@ Your final Kanban call carries evidence a reader can check again. Put it in `met
 | Key | Content |
 |---|---|
 | `branch`, `base`, `head_sha` | The card's branch, the base it started from, and `git rev-parse HEAD` at handoff. Leave these out when the card has no repository. |
-| `pr` | The pull request URL, when one exists. |
+| `pr` | The pull request URL, in the form `https://github.com/<owner>/<repo>/pull/<number>`. Required in every handoff with `head_sha`. |
 | `verify` | Each command you ran from `VERIFY`, with its exit code. |
 | `acceptance` | One object per `ACCEPTANCE` criterion: `criterion`, `command` (the proof, run by you on this Mac, with the mock or fake of `FAKES` for what you cannot reach), `exit_code`, and `output` (what it printed). |
 | `not_verified` | Each thing you could not check that is not an `ACCEPTANCE` criterion, with the reason. An empty list when you checked everything. |
 
 conveyor refuses a handoff with a missing proof, with fewer proofs than criteria, or with a criterion in `not_verified`. A criterion you cannot prove is not an item for `not_verified`: block the card, and say what instruction or tool was missing, so the instruction gets fixed.
+
+## Prompt core
+
+The block below is also added to your system prompt by the conveyor plugin, so you have it even when this skill does not load. The text between the markers is the only source of that section.
+
+<!-- prompt-core:start -->
+conveyor worker contract. You work one Kanban card with no human in the session.
+- Work only in the card's workspace, on the card's branch. Push that branch only. Never merge.
+- Never edit, delete, rename, or skip a file of the `TESTS` commit. When a test is wrong, call `kanban_block`.
+- The brief (the card body) holds every answer. When it does not, call `kanban_comment` and then `kanban_block`.
+- Load the full skill now: `skill_view("conveyor:worker-contract")`.
+<!-- prompt-core:end -->

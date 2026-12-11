@@ -32,7 +32,7 @@ Each prints one line per fact (`ok` or `FAIL`) and stops at the first fact that 
 
 ## Install and release checks
 
-`acceptance/fresh_install.sh` follows the README quick start in a temporary home. It sets `HOME` and `HERMES_HOME` to one temporary directory, so the README's `~/.hermes/...` paths land there and your real Hermes home is untouched. It removes the directory when it ends. It exits with the code of `hermes conveyor doctor`. When a README step cannot be followed as written, it prints that step and exits 1. The first Hermes call in a new home may install Hermes's own dependencies, which takes a minute and needs the network.
+`acceptance/fresh_install.sh` follows the steps of `docs/install.md` in a temporary home. It sets `HOME` and `HERMES_HOME` to one temporary directory, so the `~/.hermes/...` paths of `docs/install.md` land there and your real Hermes home is untouched. It removes the directory when it ends. It exits with the code of `hermes conveyor doctor`. When a step of `docs/install.md` cannot be followed as written, it prints that step and exits 1. The first Hermes call in a new home may install Hermes's own dependencies, which takes a minute and needs the network.
 
 `acceptance/publish_ready.sh` runs every release check and exits 0 only when all pass: the test suite, `hermes plugins validate .`, `gitleaks git`, no tracked file with an absolute home path or an e-mail address, and a README whose first paragraph mentions pstack. The home path and e-mail checks scan tracked files only, so commit first.
 

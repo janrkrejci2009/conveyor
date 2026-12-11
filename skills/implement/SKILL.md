@@ -63,8 +63,20 @@ This step is done when each criterion has a command, an exit code, and an output
 
 1. Read the whole diff with `git diff <base>...HEAD`. Confirm that every changed path is inside `SCOPE`. Confirm that the diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
 2. Before you push, read the patch of every outgoing commit with `git log -p <base>..HEAD`. A commit that adds private data and a later commit that removes it both publish the data, and the final diff shows neither. If any commit holds data that must stay private, do not push. If the branch was never pushed, rewrite it so that no commit carries the data, then repeat this check. If the branch was already pushed, block the card. In your comment name only the commit and the path, never the data. A rewrite does not remove published data.
-3. When the brief or the repository's `AGENTS.md` says that the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
+3. Every code card goes through a pull request. Push the card's branch. Open a pull request against the base, or update the one that exists. Record its URL in `metadata.pr`, in the exact form `https://github.com/<owner>/<repo>/pull/<number>`. conveyor refuses a handoff with `metadata.head_sha` and without that `metadata.pr`, a relay included.
    In a `kanban_comment`, cite a pull request as `owner/repo#N`, never by its URL.
 4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists, with `metadata.acceptance` holding the proof of every criterion. Pass `reviewer` when the brief has a `REVIEWER` field. `metadata.head_sha` is required. conveyor refuses a review request without it, without the proof of every criterion, with a file of the `TESTS` commit changed, and a `reviewer` that is not the next one in the profile's review chain. When it refuses, read the message, fix what it names, and call again. conveyor adds `metadata.conveyor_required` itself; do not write that key.
 
 After `kanban_request_review`, the card is yours until a reviewer completes it. A reviewer returns the card to you when a finding blocks approval.
+
+## Prompt core
+
+The block below is also added to your system prompt by the conveyor plugin, so you have it even when this skill does not load. The text between the markers is the only source of that section.
+
+<!-- prompt-core:start -->
+Role: implementer. You write the change for this card and hand it to review.
+- Read the brief with `kanban_show`. When `GOAL`, `SCOPE`, `OUT OF SCOPE`, `ACCEPTANCE`, `FAKES` or `TESTS` is missing, call `kanban_block`.
+- Final call: When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. When you cannot finish, call `kanban_block` with the reason.
+- Both calls carry `metadata.head_sha` (`git rev-parse HEAD`) and `metadata.acceptance`: one object per criterion with `criterion`, `command`, `exit_code` and `output`.
+- Load the full skill now: `skill_view("conveyor:implement")`.
+<!-- prompt-core:end -->

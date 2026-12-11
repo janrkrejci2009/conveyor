@@ -5,8 +5,8 @@ checkout of the tag, in an environment whose HOME, HERMES_HOME, XDG and TMPDIR a
 throwaway root. Never imported by the unit suite. No model, no gateway, no network, no credential.
 
 Every check drives the real Hermes code of the tag: the plugin manager, the tool dispatcher with its
-pre_tool_call and post_tool_call hooks, the Kanban session policy, and the Kanban database with its
-lifecycle hooks. Only the final handlers of five tools are replaced by recording fakes:
+pre_tool_call and post_tool_call hooks, the Kanban session policy, the system prompt section renderer
+and the Kanban database with its lifecycle hooks. Only the final handlers of five tools are replaced by recording fakes:
 kanban_request_review, kanban_request_changes, kanban_complete, kanban_comment and terminal. The fake terminal answers
 `hermes kanban --board <board> show <card> --json` with the output of the tag's own `show --json`, run
 in this process, and starts no process.
@@ -14,7 +14,7 @@ in this process, and starts no process.
 With --expect-reject the probe runs against a release below the floor instead: conveyor is enabled in
 plugins.enabled and offered to the tag's own plugin loader, which must list it disabled with the version
 diagnostic, before it imports the module and before anything is registered. The summary then has "mode",
-"reject" and "result" instead of the seven checks.
+"reject" and "result" instead of the checks.
 
 Prints one JSON summary on stdout. Exit 0 when every check is ok, 1 when one fails, 2 when the
 environment is refused before anything is written.
@@ -38,8 +38,9 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
-CHECKS = ("register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db")
+CHECKS = ("register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db", "prompt_section")
 SKILLS = ("implement", "review", "worker-contract")
+SECTION = "conveyor-contract"
 BOARD = "floor-probe"
 IMPLEMENTER = "developer"
 CHAIN = ("qa-reviewer", "security-reviewer")
@@ -343,6 +344,7 @@ class Probe:
             self.fakes.install()
         self.record("register", self.check_register)
         self.record("claim", self.check_claim_implementer)
+        self.record("prompt_section", self.check_prompt_section)  # while the implementer's run is the card's running run
         self.record("handoff", self.check_handoff)
         self.record("claim", self.check_claim_review)
         self.record("veto", self.check_veto)
@@ -557,7 +559,7 @@ class Probe:
         from hermes_cli import kanban_db_connect as kbc
         task = self.state["implementer_run"]
         profile = self.home / "profiles" / IMPLEMENTER
-        metadata = {"head_sha": self.fixture["head"],
+        metadata = {"head_sha": self.fixture["head"], "pr": "https://github.com/acme/shop/pull/1",
                     "acceptance": [{"criterion": CRITERION, "command": "true", "exit_code": 0, "output": "ok"}]}
         args = {"task_id": task.id, "summary": "synthetic handoff", "metadata": metadata}
         chain_file = self.home / "plugin-data" / "conveyor" / "chains" / f"{BOARD}--{task.id}.json"
@@ -679,6 +681,59 @@ class Probe:
         expect(outside_scope != "kanban", "ctx.session_source() is 'kanban' outside the policy scope")
         return f"ctx.session_source() is 'kanban' inside policy_scope and {outside_scope!r} outside"
 
+    # prompt section -------------------------------------------------------------------------
+    def check_prompt_section(self) -> str:
+        """The section is rendered the way the tag's worker renders it, in a worker and nowhere else.
+
+        The tag's worker builds its prompt inside policy_scope (agent/managed_worker.py:442, the agent is
+        built and run_worker_turns runs at :473-486), through _frozen_plugin_prompt_sections
+        (agent/system_prompt.py:119), which calls render_system_prompt_sections
+        (hermes_cli/plugins.py:1163, called at agent/system_prompt.py:132) with the session info.
+        The probe calls that same function, in the same scope, for the implementer profile."""
+        self.needs("claim")
+        from gateway.session_policy import policy_scope
+        from agent.system_prompt import _frozen_plugin_prompt_sections
+        task = self.state["implementer_run"]
+        profile = self.home / "profiles" / IMPLEMENTER
+        warnings = _WarningCounter()
+
+        def render() -> tuple:
+            agent = SimpleNamespace(session_id="floor-probe-session", model=MODEL, provider=PROVIDER, platform="kanban")
+            return tuple(section for section in _frozen_plugin_prompt_sections(agent) if section.id == SECTION)
+
+        logging.getLogger().addHandler(warnings)
+        try:
+            with hermes_home(profile):
+                ctx = conveyor_context(load_manager(self.spy))
+                policy, authority = kanban_policy(task, profile)
+                with worker_env(task.id, task.current_run_id), policy_scope(policy, authority=authority):
+                    source = ctx.session_source()
+                    expect(source == "kanban",
+                           f"ctx.session_source() is {source!r} where the worker builds its prompt, not 'kanban': "
+                           f"the section would be empty for every worker")
+                    inside = render()
+                with policy_scope(policy, authority=authority):
+                    without_card = render()
+                with worker_env(task.id, task.current_run_id):
+                    without_policy = render()
+        finally:
+            logging.getLogger().removeHandler(warnings)
+        expect(len(inside) == 1, f"the worker's prompt has {len(inside)} conveyor-contract sections; "
+                                 f"{warnings.count} Hermes warnings while rendering")
+        found = inside[0]
+        text = found.content
+        expect(found.plugin == "conveyor" and found.position == "after_memory",
+               f"the section came from plugin {found.plugin!r} at position {found.position!r}")
+        for phrase in ("conveyor:worker-contract", "conveyor:implement", "kanban_request_review", "metadata.acceptance"):
+            expect(phrase in text, f"the implementer's section does not hold {phrase}")
+        for phrase in ("approved_head_sha", "could not tell your role"):
+            expect(phrase not in text, f"the implementer's section holds {phrase}")
+        expect(not without_card, "the section was rendered in a session with no HERMES_KANBAN_TASK")
+        expect(not without_policy, "the section was rendered outside the Kanban policy scope")
+        return (f"ctx.session_source() is 'kanban' where the worker builds its prompt; render_system_prompt_sections "
+                f"returned the conveyor-contract section for the implementer ({len(text)} characters, after_memory); "
+                f"it was absent with no card in the environment and outside the policy scope")
+
     # dispatch --------------------------------------------------------------------------------
     def check_dispatch(self) -> str:
         self.needs("handoff", "veto")
@@ -744,6 +799,17 @@ class Probe:
                    "the card read by conveyor differs from the board")
             expect(kb.get_current_board() == BOARD, "the temporary board is not the active board")
         return "escalation.kanban_cards() read the card by the active board slug through kanban_db and kanban_db_connect of the tag"
+
+
+class _WarningCounter(logging.Handler):
+    """Counts the warnings Hermes logs while a section renders. Keeps no message: only the number."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.count = 0
+
+    def emit(self, record) -> None:
+        self.count += 1
 
 
 def failed_reject(detail: str) -> dict:

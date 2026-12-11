@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Follow the README quick start in a throwaway Hermes home and exit with the code of
+# Follow the steps of docs/install.md in a throwaway Hermes home and exit with the code of
 # `hermes conveyor doctor`. HOME and HERMES_HOME both point into one temporary
-# directory, so the real Hermes home is never touched. The commands below are the README's, line for
+# directory, so the real Hermes home is never touched. The commands below are those of docs/install.md, line for
 # line (tests/test_acceptance.py compares them). Steps 1, 8 and 10, the plugin install of step 11 and the three
 # sign-in checks of step 3 are not run: they need a network, a sign-in, or a live
 # card. When a command fails, print its step, the command and its output, and exit 1.
@@ -22,7 +22,7 @@ hermes() { "$HERMES" "$@"; }
 
 exec 3>&1 4>&2 >"$LOG" 2>&1
 STEP=0
-trap 'status=$?; { echo "README step $STEP failed with exit code $status: $BASH_COMMAND"; cat "$LOG"; echo "The README quick start cannot be followed as written. This is a README defect."; } >&4; exit 1' ERR
+trap 'status=$?; { echo "docs/install.md step $STEP failed with exit code $status: $BASH_COMMAND"; cat "$LOG"; echo "The steps of docs/install.md cannot be followed as written. This is a defect of docs/install.md."; } >&4; exit 1' ERR
 
 step() { STEP=$1; echo "step $1: $2" >&3; : >"$LOG"; }
 

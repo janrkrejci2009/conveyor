@@ -193,8 +193,11 @@ def test_the_card_reader_carries_the_body_and_the_workspace():
     assert (card.body, card.workspace) == ("GOAL: x", "/work/t_1")
 
 
+PR = "https://github.com/acme/shop/pull/7"
+
+
 def handoff(repo, head, **metadata):
-    return {"summary": "s", "metadata": {"head_sha": head, "acceptance": GOOD, "not_verified": [], **metadata}}
+    return {"summary": "s", "metadata": {"head_sha": head, "pr": PR, "acceptance": GOOD, "not_verified": [], **metadata}}
 
 
 def check(repo, args, body=None):
@@ -234,7 +237,7 @@ def test_a_card_that_cannot_be_read_is_a_refusal_that_asks_to_call_again(repo):
 def test_the_proof_is_checked_before_the_card_is_read(repo):
     def never():
         raise AssertionError("must not read the card")
-    message = gates.handoff_refusal({"summary": "s", "metadata": {"head_sha": "a" * 40}}, show=never, git=runner)
+    message = gates.handoff_refusal({"summary": "s", "metadata": {"head_sha": "a" * 40, "pr": PR}}, show=never, git=runner)
     assert "metadata.acceptance" in message
 
 

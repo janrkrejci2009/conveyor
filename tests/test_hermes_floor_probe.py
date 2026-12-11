@@ -24,10 +24,11 @@ GIT = shutil.which("git")
 
 V100 = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
 V0235 = "a428f5344f777ccafe389c79d5b09384abef1437"
-CHECKS = ["register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db"]
+CHECKS = ["register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db", "prompt_section"]
 DEPENDENCIES = list(MANIFEST["provides_hooks"]) + [
     "session_source", "dispatch_tool terminal", "dispatch_tool relay", "kanban_db", "kanban_db_connect",
     "claim_task", "claim_review_task", "get_config", "profile_name", "register_skill", "register_cli_command",
+    "register_system_prompt_section",
 ]
 
 
