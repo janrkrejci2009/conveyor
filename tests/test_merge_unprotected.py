@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_b091af44 on the main of 2026-12-11 (with #12 and #18).
 """Acceptance tests: merge_unprotected_repos lets the merge queue merge, with CI green on the approved
 commit, a private repository whose main has no branch protection (free GitHub plan).
 

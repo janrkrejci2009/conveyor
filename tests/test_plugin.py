@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_b091af44 on the main of 2026-12-11 (with #12 and #18).
 # Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 import argparse
 import json
