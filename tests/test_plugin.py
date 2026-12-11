@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 import argparse
 import json
 import re
@@ -265,7 +266,8 @@ def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
                    "pre_llm_call hook and the pre_tool_call hook", "kanban_db.block_task", "the code plan-review",
                    "the hook starts that command itself",
                    "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
-                   "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
+                   "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run",
+                   "rewrites each GitHub pull request URL in the body of a kanban_comment into owner/repo#number"):
         assert phrase in text, phrase
     for gone in ("kanban request-changes", "kanban request-review"):
         assert gone not in text, gone

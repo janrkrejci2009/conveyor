@@ -6,8 +6,8 @@ throwaway root. Never imported by the unit suite. No model, no gateway, no netwo
 
 Every check drives the real Hermes code of the tag: the plugin manager, the tool dispatcher with its
 pre_tool_call and post_tool_call hooks, the Kanban session policy, the system prompt section renderer
-and the Kanban database with its lifecycle hooks. Only the final handlers of four tools are replaced by recording fakes:
-kanban_request_review, kanban_request_changes, kanban_complete and terminal. The fake terminal answers
+and the Kanban database with its lifecycle hooks. Only the final handlers of five tools are replaced by recording fakes:
+kanban_request_review, kanban_request_changes, kanban_complete, kanban_comment and terminal. The fake terminal answers
 `hermes kanban --board <board> show <card> --json` with the output of the tag's own `show --json`, run
 in this process, and starts no process.
 
@@ -50,6 +50,9 @@ PROVIDER = "custom"
 FLOOR = ">=1.0.0"  # the requires_hermes of plugin.yaml; a release below it must refuse conveyor
 CRITERION = "the synthetic check passes"
 RELAY_PREFIX = "conveyor: approved by"
+COMMENT_URL = "https://github.com/floor-owner/floor-repo/pull/7"
+COMMENT_BODY = f"synthetic note, the change is in {COMMENT_URL} for review"
+COMMENT_REWRITTEN = "synthetic note, the change is in floor-owner/floor-repo#7 for review"
 ENV_UNDER_ROOT = ("HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "TMPDIR")
 
 log = logging.getLogger("floor_probe")
@@ -215,9 +218,9 @@ def conveyor_context(manager):
 
 
 class Fakes:
-    """Recording final handlers for four tools. The dispatcher and the hooks around them stay the tag's."""
+    """Recording final handlers for five tools. The dispatcher and the hooks around them stay the tag's."""
 
-    TOOLS = ("kanban_request_review", "kanban_request_changes", "kanban_complete", "terminal")
+    TOOLS = ("kanban_request_review", "kanban_request_changes", "kanban_complete", "kanban_comment", "terminal")
 
     def __init__(self):
         self.calls: dict[str, list] = {name: [] for name in self.TOOLS}
@@ -532,6 +535,20 @@ class Probe:
     def _keep_failure(self, name: str, check: dict):
         raise Failed(check["detail"])
 
+    def comment_reaches_handler_rewritten(self, task_id: str) -> None:
+        """A kanban_comment with a pull request URL, dispatched inside a Kanban policy, reaches the final handler rewritten.
+
+        The dispatcher of the tag swaps the arguments for the modified ones before the handler, so the body the
+        fake recorded is the final one."""
+        from tools.calls import handle_function_call
+        before = self.fakes.count("kanban_comment")
+        answer = json.loads(handle_function_call("kanban_comment", {"task_id": task_id, "body": COMMENT_BODY}))
+        ran = self.fakes.count("kanban_comment") - before
+        expect(ran == 1 and answer.get("ok") is True, f"the comment handler ran {ran} times and the caller got no ok")
+        received = self.fakes.calls["kanban_comment"][-1]
+        expect(received.get("body") == COMMENT_REWRITTEN, "the comment handler did not receive the body with owner/repo#number")
+        expect(received.get("task_id") == task_id, "the comment handler did not receive the task_id unchanged")
+
     # handoff ---------------------------------------------------------------------------------
     def check_handoff(self) -> str:
         """One real dispatch refused by the handler, then the same one accepted: the chain file follows the answer."""
@@ -547,6 +564,7 @@ class Probe:
         args = {"task_id": task.id, "summary": "synthetic handoff", "metadata": metadata}
         chain_file = self.home / "plugin-data" / "conveyor" / "chains" / f"{BOARD}--{task.id}.json"
         at_entry: list[bool] = []
+        comments: list[int] = []
 
         def override() -> str:
             with hermes_home(self.home), closing(kbc.connect(board=BOARD)) as conn:
@@ -557,6 +575,8 @@ class Probe:
                 load_manager(self.spy)
                 policy, authority = kanban_policy(task, profile)
                 with worker_env(task.id, task.current_run_id), policy_scope(policy, authority=authority):
+                    self.comment_reaches_handler_rewritten(task.id)
+                    comments.append(self.fakes.count("kanban_comment"))
                     return json.loads(handle_function_call("kanban_request_review", json.loads(json.dumps(args))))
 
         expect(not chain_file.exists(), "a chain file for the card exists before the handoff")
@@ -598,9 +618,11 @@ class Probe:
                                       reviewer=received.get("reviewer"), expected_run_id=task.current_run_id)
         expect(moved, "the board refused the review transition with the modified arguments")
         expect(not cleared, "the escalation model was not cleared after the accepted handoff")
+        expect(len(comments) == 2, f"the comment was dispatched {len(comments)} times before the handoffs")
         return ("the handler received reviewer=first of review_chain and metadata.conveyor_required; it was entered "
                 "with no chain file both times; the refused result left no chain file and kept the escalation model; "
-                "the accepted result wrote the chain file and cleared the escalation model")
+                "the accepted result wrote the chain file and cleared the escalation model; before each handoff, inside "
+                "the implementer's policy, a kanban_comment with a pull request URL reached the handler rewritten to owner/repo#number")
 
     # veto and session_source -----------------------------------------------------------------
     def check_veto(self) -> str:
@@ -621,13 +643,30 @@ class Probe:
                 ran_inside = self.fakes.count("kanban_request_review") - before
                 outside = json.loads(handle_function_call("kanban_request_review", dict(args)))
                 ran_outside = self.fakes.count("kanban_request_review") - before - ran_inside
+                with policy_scope(policy, authority=authority):
+                    self.comment_reaches_handler_rewritten(task.id)
+            guard_detail = self.guard_matches_links()
         expect(ran_inside == 0, f"the review handler ran {ran_inside} times inside the reviewer's policy")
         message = refused.get("error") or ""
         expect(f"{CHAIN[0]} reviews cards and never requests review" in message,
                "the caller did not receive the reviewer-role refusal")
         expect(ran_outside == 1 and outside.get("ok") is True,
                f"outside the policy the review handler ran {ran_outside} times")
-        return "inside the reviewer's Kanban policy the reviewer-role refusal reached the caller and the handler did not run; outside it the handler ran once"
+        return ("inside the reviewer's Kanban policy the reviewer-role refusal reached the caller and the handler did not run; outside it the handler ran once; "
+                f"inside it a kanban_comment with a pull request URL reached the handler rewritten to owner/repo#number, and {guard_detail}")
+
+    def guard_matches_links(self) -> str:
+        """The tag's respawn guard does not match the rewritten comment, and its regex is conveyor's, pattern and flags."""
+        from hermes_cli.kanban_db_respawn_guard import _RESPAWN_GUARD_PR_URL_RE as guard
+        from hermes_cli.plugins import get_plugin_manager
+        module = get_plugin_manager()._plugins["conveyor"].module
+        links = sys.modules.get(f"{module.__name__}.links")
+        expect(links is not None, "the conveyor links module is not loaded")
+        expect(guard.search(COMMENT_BODY) is not None, "the respawn guard of the tag does not match the original comment")
+        expect(guard.search(COMMENT_REWRITTEN) is None, "the respawn guard of the tag still matches the rewritten comment")
+        expect(links.PR_URL_RE.pattern == guard.pattern and links.PR_URL_RE.flags == guard.flags,
+               "links.PR_URL_RE is not the respawn guard regex of the tag")
+        return "the respawn guard of the tag matched the original comment and not the rewritten one, and its regex has the same pattern and flags as links.PR_URL_RE"
 
     def check_session_source(self) -> str:
         self.needs("veto")

@@ -49,6 +49,7 @@ When the two conflict on anything else, the brief wins, then the repository's `A
 - Your work ends at the handoff. The pipeline merges after the card is done.
 - Push the card's branch only.
 - The Architect's tests are not yours. Never edit, delete, rename, or skip a file of the `TESTS` commit. conveyor refuses a handoff that changes one. When a test is wrong, block the card for the Architect with the test, the value you expected, and why.
+- To bring in main, run `git merge origin/main`, never a rebase: a rebase rewrites the `TESTS` commit. conveyor accepts a file of that commit that main changed only as the clean three-way merge. A conflict in a file of the `TESTS` commit is not yours to resolve: run `git merge --abort`, post a `kanban_comment` for the Architect with the paths, and call `kanban_block`.
 - Treat credential files and `.env` files as outside every scope.
 - The repository's `AGENTS.md` wins over this skill on verification commands and bans.
 

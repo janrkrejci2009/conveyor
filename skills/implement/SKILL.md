@@ -37,7 +37,7 @@ A **tracer bullet** is one narrow path through every layer the change touches, w
 For a bug card, read `references/bugfix.md` in this skill first: `skill_view("conveyor:implement", "references/bugfix.md")`.
 
 1. **Red.** Run the Architect's test for the next criterion and watch it fail. For behavior the Architect's tests do not reach, write one test of your own in a new file, with a literal expected value from the brief, and watch it fail.
-2. **Green.** Write the least code that makes the test pass. Never edit a file of the `TESTS` commit.
+2. **Green.** Write the least code that makes the test pass. Never edit a file of the `TESTS` commit. To bring in main, run `git merge origin/main`, never a rebase: a rebase rewrites the `TESTS` commit. conveyor accepts a file of that commit that main changed only as the clean three-way merge. When the merge conflicts in a file of the `TESTS` commit, do not resolve it: run `git merge --abort`, post a `kanban_comment` for the Architect with the paths, and call `kanban_block`.
 3. **Commit.** Each commit leaves every `VERIFY` command passing, the tests of the Architect included.
 4. Repeat for the next criterion.
 
@@ -64,6 +64,7 @@ This step is done when each criterion has a command, an exit code, and an output
 1. Read the whole diff with `git diff <base>...HEAD`. Confirm that every changed path is inside `SCOPE`. Confirm that the diff and the commit messages hold test data only: made-up names, made-up ids, made-up amounts.
 2. Before you push, read the patch of every outgoing commit with `git log -p <base>..HEAD`. A commit that adds private data and a later commit that removes it both publish the data, and the final diff shows neither. If any commit holds data that must stay private, do not push. If the branch was never pushed, rewrite it so that no commit carries the data, then repeat this check. If the branch was already pushed, block the card. In your comment name only the commit and the path, never the data. A rewrite does not remove published data.
 3. When the brief or the repository's `AGENTS.md` says that the repository works through pull requests, push the card's branch. Open a pull request against the base, or update the one that exists. Record the URL in `metadata.pr`.
+   In a `kanban_comment`, cite a pull request as `owner/repo#N`, never by its URL.
 4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists, with `metadata.acceptance` holding the proof of every criterion. Pass `reviewer` when the brief has a `REVIEWER` field. `metadata.head_sha` is required. conveyor refuses a review request without it, without the proof of every criterion, with a file of the `TESTS` commit changed, and a `reviewer` that is not the next one in the profile's review chain. When it refuses, read the message, fix what it names, and call again. conveyor adds `metadata.conveyor_required` itself; do not write that key.
 
 After `kanban_request_review`, the card is yours until a reviewer completes it. A reviewer returns the card to you when a finding blocks approval.
