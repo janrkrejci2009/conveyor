@@ -33,6 +33,10 @@ config_schema:
     type: list
     default: []
     description: "Allow-list of owner/repo names whose pull requests may be merged. Set it in the profile that launched the gateway. Empty rejects every request."
+  merge_unprotected_repos:
+    type: list
+    default: []
+    description: "List of owner/repo names whose main branch may have no protection (a private repository on a free GitHub account). The merge still needs a green GitHub Actions check run on the approved commit for every name in merge_required_checks. A repository listed here must also be in merge_repos. Empty grants no exception. Set it in the profile that launched the gateway."
   merge_method:
     type: str
     default: squash

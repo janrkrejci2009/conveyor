@@ -84,6 +84,7 @@ class MergeSettings:
     delete_branch: bool = True
     required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     ci_wait_minutes: int = DEFAULT_CI_WAIT_MINUTES
+    unprotected_repos: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -237,6 +238,16 @@ def _required_checks(value: Any) -> dict[str, tuple[str, ...]]:
     return result
 
 
+def _unprotected_repos(value: Any) -> tuple[str, ...]:
+    """The owner/repo names, trimmed and in lower case. Anything but a string or a list grants nothing."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return ()
+    names = (item.strip().lower() for item in value if isinstance(item, str))
+    return tuple(name for name in names if _REPO.match(name))
+
+
 def settings_from(get: Callable[..., Any]) -> MergeSettings:
     """`get(key, default=...)` is `ctx.get_config` or any lookalike."""
     repos = get("merge_repos", default=[])
@@ -261,6 +272,7 @@ def settings_from(get: Callable[..., Any]) -> MergeSettings:
         delete_branch=_flag(get("merge_delete_branch", default=True), True),
         required_checks=_required_checks(get("merge_required_checks", default={})),
         ci_wait_minutes=wait,
+        unprotected_repos=_unprotected_repos(get("merge_unprotected_repos", default=[])),
     )
 
 
@@ -716,6 +728,23 @@ def _read_policy(runner: Runner, repo: str, names: Sequence[str]) -> str:
     return "ok" if _enforced(branch_data, rules_data, names) else "ci-not-enforced"
 
 
+def _read_listed_policy(runner: Runner, repo: str, names: Sequence[str]) -> str:
+    """For a repository in merge_unprotected_repos: `unprotected`, `ok` or `ci-not-enforced`. Raises _ReadFailed.
+
+    Reads the branch once. Only a literal `protected: false` lets the pass go on without the rules; a failed
+    or odd read never counts as an unprotected branch. A protected branch needs the full policy.
+    """
+    branch_data = _gh_json(runner(["gh", "api", f"repos/{repo}/branches/{BASE_BRANCH}"]))
+    if not isinstance(branch_data, dict) or not isinstance(branch_data.get("protected"), bool):
+        raise _ReadFailed()
+    if branch_data["protected"] is False:
+        return "unprotected"
+    rules_data = _gh_json(runner(["gh", "api", f"repos/{repo}/rules/branches/{BASE_BRANCH}"]))
+    if not isinstance(rules_data, list) or not all(isinstance(rule, dict) for rule in rules_data):
+        raise _ReadFailed()
+    return "ok" if _enforced(branch_data, rules_data, names) else "ci-not-enforced"
+
+
 def _read_ci(runner: Runner, repo: str, sha: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The check runs and the commit statuses of `sha`. Always runs both reads. Raises _ReadFailed."""
     runs_result = runner(["gh", "api", "--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?per_page=100"])
@@ -887,10 +916,12 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return Outcome(entry.board, entry.task_id, "merge", "dry-run",
                        " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)", entry.attempts)
 
-    def record_merge(view: View, *, reconciled: bool) -> Outcome:
+    def record_merge(view: View, *, reconciled: bool, ci_policy: str = "") -> Outcome:
         done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
         if reconciled:
             done["reconciled"] = True
+        if ci_policy:
+            done["ci_policy"] = ci_policy
         if view.commit:
             done["merge_commit"] = view.commit
         done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
@@ -925,8 +956,14 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     names = settings.required_checks.get(repo.lower(), ())
     if not names:
         return fail_now("ci-not-configured", REASONS["ci-not-configured"], "reject")
+    unprotected = False
     try:
-        if _read_policy(runner, repo, names) != "ok":
+        if repo.lower() in settings.unprotected_repos:
+            policy = _read_listed_policy(runner, repo, names)
+            unprotected = policy == "unprotected"
+        else:
+            policy = _read_policy(runner, repo, names)
+        if policy not in ("ok", "unprotected"):
             return fail_now("ci-not-enforced", REASONS["ci-not-enforced"], "reject")
         runs, statuses = _read_ci(runner, repo, decision.sha)
         verdict, red = ci_verdict(runs, statuses, decision.sha, names)
@@ -964,7 +1001,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     wrong = head_or_base_wrong(view)
     if wrong:
         return wrong
-    return record_merge(view, reconciled=False)
+    return record_merge(view, reconciled=False, ci_policy="unprotected" if unprotected else "")
 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,
