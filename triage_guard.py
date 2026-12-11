@@ -32,6 +32,7 @@ log = logging.getLogger("conveyor")
 TOOL = "kanban_block"
 PREFIX = "conveyor: repeated block: "
 KINDS = ("needs_input", "capability")  # the kinds conveyor picks, in order; never dependency or transient
+VALID_KINDS = ("dependency", "needs_input", "capability", "transient")  # kanban_db.VALID_BLOCK_KINDS (v1.0.0)
 _COVERED = (Role.IMPLEMENT, Role.REVIEW)
 _RUN_ID = re.compile(r"[0-9]{1,18}")
 
@@ -90,6 +91,16 @@ def guard(tool_name, args, *, session_source, profile, roles: Callable, own_task
     """The directive for a `kanban_block` call, or None to leave the tool alone."""
     if not _in_scope(tool_name, args, session_source=session_source, own_task=own_task, board=board):
         return None
+    # Only a call the tool would accept is touched: a missing or blank reason and a kind that is not
+    # one of VALID_KINDS are left for the tool to refuse (same checks as tools/kanban_tools.py:_handle_block).
+    raw_kind = args.get("kind")
+    if raw_kind is not None and not (isinstance(raw_kind, str) and raw_kind in VALID_KINDS):
+        return None
+    raw_reason = args.get("reason")
+    if not raw_reason or not str(raw_reason).strip():
+        return None
+    reason = str(raw_reason)
+
     try:
         if not any(role in _COVERED for role in roles(profile)):
             return None
@@ -104,8 +115,7 @@ def guard(tool_name, args, *, session_source, profile, roles: Callable, own_task
     if card is None or card.status != "running":
         return None
 
-    requested = args.get("kind") if isinstance(args.get("kind"), str) else None
-    kind = requested
+    kind = raw_kind  # None means "omitted", and it equals a stored None
     if kind == "dependency":
         if card.open_parent:
             return None
@@ -113,7 +123,6 @@ def guard(tool_name, args, *, session_source, profile, roles: Callable, own_task
     if kind != card.block_kind or card.block_recurrences + 1 < limit:
         return None
 
-    reason = args.get("reason") if isinstance(args.get("reason"), str) else ""
     new_kind = _other_kind(card.block_kind)
     if not card.goal_mode:
         return {"action": "modify", "args": {"kind": new_kind, "reason": PREFIX + reason}}
@@ -178,6 +187,13 @@ def _redact(text: str) -> str:
     return redact_sensitive_text(text, force=True)
 
 
+def _owned_task() -> str:
+    """The task this execution OWNS (Hermes' own predicate): empty for a delegated child or a cron run in a worker."""
+    from agent.delegation_context import owned_kanban_task
+
+    return owned_kanban_task()
+
+
 def _limit() -> int:
     from hermes_cli import kanban_db as kb
 
@@ -187,8 +203,14 @@ def _limit() -> int:
 def on_block(tool_name, args, *, session_source, profile, roles) -> Optional[dict]:
     """`guard` with the real Hermes readers and writer, for the worker's own card. Any error leaves the tool alone."""
     try:
+        own_task = os.environ.get("HERMES_KANBAN_TASK", "")
+        # The inherited environment is not proof: a delegated child reads the same variables as its parent
+        # but does not own the card, and the tool refuses it. The hook writes before the tool runs, so it
+        # checks first, before any read or write.
+        if not own_task or _owned_task() != own_task:
+            return None
         return guard(tool_name, args, session_source=session_source, profile=profile, roles=roles,
-                     own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                     own_task=own_task,
                      board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                      run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                      read=_read_card, block=_block_card, redact=_redact, limit=_limit())

@@ -69,14 +69,44 @@ def test_a_redaction_that_returns_no_text_writes_nothing(redacted):
     assert calls.blocks == []
 
 
-@pytest.mark.parametrize("args, reason", [
-    ({"kind": "needs_input"}, triage_guard.PREFIX),
-    ({"kind": "needs_input", "reason": None}, triage_guard.PREFIX),
-    ({"kind": "needs_input", "reason": 12}, triage_guard.PREFIX),
+@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("args", [
+    {"kind": "needs_input"},
+    {"kind": "needs_input", "reason": None},
+    {"kind": "needs_input", "reason": ""},
+    {"kind": "needs_input", "reason": "   \n"},
+    {"kind": "needs_input", "reason": 0},
+    {"kind": "needs_input", "reason": [], },
 ])
-def test_a_reason_that_is_missing_or_not_text_still_gets_the_prefix(args, reason):
+def test_a_reason_the_tool_would_refuse_changes_and_writes_nothing(args, goal):
+    calls = Calls(card(goal=goal))
+    assert run(calls, args) is None
+    assert calls.blocks == []
+
+
+@pytest.mark.parametrize("goal", [False, True])
+@pytest.mark.parametrize("kind", [7, 1.5, True, "", "Needs_Input", "needs input", "unknown", ["needs_input"], {}])
+def test_a_kind_the_tool_would_refuse_is_not_taken_for_an_omitted_kind(kind, goal):
+    # A stored kind of None plus an invalid kind must not look like "omitted twice".
+    calls = Calls(card(kind=None, goal=goal))
+    assert run(calls, {"reason": REASON, "kind": kind}) is None
+    assert calls.blocks == []
+
+
+def test_an_omitted_kind_twice_is_still_a_repetition_on_a_plain_card():
+    calls = Calls(card(kind=None))
+    assert run(calls, {"reason": REASON}) == {"action": "modify", "args": {"kind": "needs_input", "reason": triage_guard.PREFIX + REASON}}
+
+
+def test_a_reason_that_is_not_text_but_not_empty_is_prefixed_as_the_tool_reads_it():
     calls = Calls(card())
-    assert run(calls, args) == {"action": "modify", "args": {"kind": "capability", "reason": reason}}
+    assert run(calls, {"reason": 12, "kind": "needs_input"})["args"]["reason"] == triage_guard.PREFIX + "12"
+
+
+def test_a_call_the_tool_would_refuse_does_not_even_read_the_card():
+    calls = Calls(card())
+    assert run(calls, {"kind": "needs_input"}) is None and run(calls, {"reason": REASON, "kind": 7}) is None
+    assert calls.reads == 0
 
 
 def test_a_dependency_with_an_open_parent_is_left_alone_even_when_the_kind_repeats():
@@ -144,6 +174,7 @@ def test_on_block_reads_the_worker_environment(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "77")
     monkeypatch.setattr(triage_guard, "guard", guard)
     monkeypatch.setattr(triage_guard, "_limit", lambda: 2)
+    monkeypatch.setattr(triage_guard, "_owned_task", lambda: "t_env")
     assert triage_guard.on_block("kanban_block", {}, session_source="kanban", profile="p", roles=None) is None
     assert (seen["own_task"], seen["board"], seen["run_id"], seen["limit"]) == ("t_env", "env-board", "77", 2)
     assert seen["read"] is triage_guard._read_card and seen["block"] is triage_guard._block_card
@@ -161,6 +192,53 @@ def test_on_block_without_hermes_leaves_the_tool_alone(monkeypatch, caplog):
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", TASK)
     monkeypatch.setattr(builtins, "__import__", refuse)
+    with caplog.at_level(logging.WARNING, logger="conveyor"):
+        assert triage_guard.on_block("kanban_block", {"reason": REASON}, session_source="kanban", profile="p",
+                                     roles=lambda profile: [Role.IMPLEMENT]) is None
+    assert any("ImportError" in record.getMessage() for record in caplog.records)
+
+
+# --- on_block: the execution must OWN the card, not only inherit its variables ---
+
+
+@pytest.mark.parametrize("owned", ["", "t_other"])
+def test_an_execution_that_does_not_own_the_card_neither_reads_nor_writes(monkeypatch, owned):
+    # A delegated child or a cron run inside the worker reads the worker's variables but owns nothing.
+    calls = Calls(card(goal=True))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", TASK)
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", BOARD)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "41")
+    monkeypatch.setattr(triage_guard, "_owned_task", lambda: owned)
+    monkeypatch.setattr(triage_guard, "_read_card", calls.read)
+    monkeypatch.setattr(triage_guard, "_block_card", calls.block)
+    monkeypatch.setattr(triage_guard, "_redact", lambda text: text)
+    monkeypatch.setattr(triage_guard, "_limit", lambda: 2)
+    out = triage_guard.on_block("kanban_block", {"reason": REASON, "kind": "needs_input"}, session_source="kanban",
+                                profile="developer", roles=lambda profile: [Role.IMPLEMENT])
+    assert out is None and calls.reads == 0 and calls.blocks == []
+
+
+def test_the_owner_of_the_card_is_guarded(monkeypatch):
+    calls = Calls(card(goal=True))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", TASK)
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", BOARD)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "41")
+    monkeypatch.setattr(triage_guard, "_owned_task", lambda: TASK)
+    monkeypatch.setattr(triage_guard, "_read_card", calls.read)
+    monkeypatch.setattr(triage_guard, "_block_card", calls.block)
+    monkeypatch.setattr(triage_guard, "_redact", lambda text: text)
+    monkeypatch.setattr(triage_guard, "_limit", lambda: 2)
+    out = triage_guard.on_block("kanban_block", {"reason": REASON, "kind": "needs_input"}, session_source="kanban",
+                                profile="developer", roles=lambda profile: [Role.IMPLEMENT])
+    assert out["action"] == "block" and calls.blocks == [(triage_guard.PREFIX + REASON, "capability", 41)]
+
+
+def test_an_ownership_check_that_fails_leaves_the_tool_alone(monkeypatch, caplog):
+    def broken():
+        raise ImportError("agent.delegation_context")
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", TASK)
+    monkeypatch.setattr(triage_guard, "_owned_task", broken)
     with caplog.at_level(logging.WARNING, logger="conveyor"):
         assert triage_guard.on_block("kanban_block", {"reason": REASON}, session_source="kanban", profile="p",
                                      roles=lambda profile: [Role.IMPLEMENT]) is None
