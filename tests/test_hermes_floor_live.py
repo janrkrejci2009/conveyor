@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "acceptance" / "floor_probe.sh"
 REPO = os.environ.get("CONVEYOR_HERMES_REPO")
 V100 = "2e0157dd930767521e3f9ed1a7f61a7b59a0576d"
-CHECKS = ["register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db"]
+CHECKS = ["register", "veto", "handoff", "session_source", "claim", "dispatch", "kanban_db", "prompt_section"]
 
 pytestmark = pytest.mark.skipif(not REPO, reason="set CONVEYOR_HERMES_REPO to a Hermes clone to run the floor probe")
 

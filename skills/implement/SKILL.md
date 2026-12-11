@@ -67,3 +67,15 @@ This step is done when each criterion has a command, an exit code, and an output
 4. Choose the final call the way the Kanban guidance says. When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. Both calls carry the evidence `worker-contract` lists, with `metadata.acceptance` holding the proof of every criterion. Pass `reviewer` when the brief has a `REVIEWER` field. `metadata.head_sha` is required. conveyor refuses a review request without it, without the proof of every criterion, with a file of the `TESTS` commit changed, and a `reviewer` that is not the next one in the profile's review chain. When it refuses, read the message, fix what it names, and call again. conveyor adds `metadata.conveyor_required` itself; do not write that key.
 
 After `kanban_request_review`, the card is yours until a reviewer completes it. A reviewer returns the card to you when a finding blocks approval.
+
+## Prompt core
+
+The block below is also added to your system prompt by the conveyor plugin, so you have it even when this skill does not load. The text between the markers is the only source of that section.
+
+<!-- prompt-core:start -->
+Role: implementer. You write the change for this card and hand it to review.
+- Read the brief with `kanban_show`. When `GOAL`, `SCOPE`, `OUT OF SCOPE`, `ACCEPTANCE`, `FAKES` or `TESTS` is missing, call `kanban_block`.
+- Final call: When the card has a child card for review, QA, or release, call `kanban_complete`. Otherwise call `kanban_request_review`. When you cannot finish, call `kanban_block` with the reason.
+- Both calls carry `metadata.head_sha` (`git rev-parse HEAD`) and `metadata.acceptance`: one object per criterion with `criterion`, `command`, `exit_code` and `output`.
+- Load the full skill now: `skill_view("conveyor:implement")`.
+<!-- prompt-core:end -->

@@ -31,6 +31,7 @@ The table lists every Hermes interface conveyor uses, the place in the tag that 
 | `profile_name` | `hermes_cli/plugins_context.py:215` | probe:veto | The refusal named the reviewer profile the worker ran as. |
 | `register_skill` | `hermes_cli/plugins_content.py:32` | probe:register | The three skills resolve as `conveyor:implement`, `conveyor:review` and `conveyor:worker-contract` from the plugin copy. |
 | `register_cli_command` | `hermes_cli/plugins_context.py:523` | probe:register | The manager holds the `conveyor` CLI command, owned by the plugin. |
+| `register_system_prompt_section` | `hermes_cli/plugins_context.py:865`, rendered by `hermes_cli/plugins_dispatch.py:738` through `hermes_cli/plugins.py:1163`, called at `agent/system_prompt.py:132` | probe:prompt_section | PLACEHOLDER |
 
 ## How the probe runs
 

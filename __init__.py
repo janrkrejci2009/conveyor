@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review, triage_guard
+from . import chain, checkout, doctor, escalation, gates, kanban, merge, plan_review, prompt_section, triage_guard
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -364,6 +364,17 @@ def register(ctx: PluginContext) -> None:
     ctx.register_hook("kanban_task_blocked", on_task_blocked)
     ctx.register_hook("on_kanban_task_updated", on_task_updated)
     ctx.register_hook("on_kanban_worker_spawned", on_worker_spawned)
+    register_contract = getattr(ctx, "register_system_prompt_section", None)
+    if callable(register_contract):
+        try:
+            register_contract(prompt_section.SECTION_ID, prompt_section.content_for(ctx, roles, SKILLS_DIR),
+                              position=prompt_section.POSITION, max_chars=prompt_section.MAX_CHARS)
+        except Exception as error:
+            log.warning("conveyor: could not register the prompt section (%s); workers get the role contract "
+                        "from the skills only", type(error).__name__)
+    else:
+        log.warning("conveyor: this Hermes has no prompt section API, so the role contract reaches workers "
+                    "through the skills only")
     ctx.register_cli_command(
         name="conveyor",
         help="Check the conveyor role profiles and run the merge queue",
