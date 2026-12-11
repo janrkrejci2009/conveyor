@@ -22,7 +22,7 @@ A return by any reviewer goes to the implementer. A new `head_sha` at the next h
 
 ## Set it up
 
-1. Give every reviewer profile the `review` role, as in the README. Run `hermes conveyor doctor <implementer>` and fix every finding.
+1. Give every reviewer profile the `review` role, as in step 5 of [install.md](install.md#steps). Run `hermes conveyor doctor <implementer>` and fix every finding.
 2. List the reviewers in the implementer profile, in review order.
 
    ```bash
