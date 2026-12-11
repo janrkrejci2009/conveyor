@@ -349,9 +349,13 @@ def test_fresh_install_script_runs_the_readme_quick_start_commands():
     assert "hermes config set kanban.dispatch_profiles '[\"implementer\", \"reviewer-gpt\", \"reviewer-opus\"]'" in script
 
 
-def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_session_source():
+def test_the_manifest_and_the_catalog_require_the_hermes_1_0_floor():
     entry = YAML(typ="safe").load((ROOT / "docs" / "catalog-entry.yaml").read_text(encoding="utf-8"))
-    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=0.23.5"
+    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=1.0.0"
+
+
+def test_the_readme_keeps_its_requirement_sentence_until_the_readme_card():
+    """The README sentence changes in its own card ("README: Piso Hermes 1.0"), not with the manifest."""
     assert "You need Hermes Agent 0.23.5 or newer" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 

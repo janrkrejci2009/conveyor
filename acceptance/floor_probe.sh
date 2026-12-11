@@ -2,7 +2,12 @@
 # Prove that conveyor loads and acts in one pinned Hermes release, in a throwaway root, with no model,
 # no gateway, no credential and nothing of the real Hermes home.
 #
-#   acceptance/floor_probe.sh --hermes-repo <Hermes git clone> <tag>
+#   acceptance/floor_probe.sh [--expect-reject] --hermes-repo <Hermes git clone> <tag>
+#
+# --expect-reject runs the same preparation, identity and refusals, then offers conveyor, enabled in
+# plugins.enabled, to a release below the floor (v0.23.5): it passes only when that release's own plugin
+# loader lists conveyor disabled with the version diagnostic, before importing it and before registering a
+# hook, a CLI command or a skill. The summary then carries "mode": "expect-reject" and a "reject" section.
 #
 # 1. Refuse (exit 2) before anything is created: a tag outside the pinned list, a clone that is
 #    missing, a tag whose commit is not the pinned one, a TMPDIR, git, uv or uv directory inside
@@ -25,12 +30,14 @@ V0235=a428f5344f777ccafe389c79d5b09384abef1437
 CHECKS="register veto handoff session_source claim dispatch kanban_db"
 
 refuse() { echo "floor_probe.sh: $*" >&2; exit 2; }
-usage() { refuse "usage: floor_probe.sh --hermes-repo <Hermes git clone> <tag>"; }
+usage() { refuse "usage: floor_probe.sh [--expect-reject] --hermes-repo <Hermes git clone> <tag>"; }
 
 REPO=""
 TAG=""
+EXPECT_REJECT=0
 while [ $# -gt 0 ]; do
 	case "$1" in
+	--expect-reject) [ "$EXPECT_REJECT" -eq 0 ] || usage; EXPECT_REJECT=1; shift ;;
 	--hermes-repo) [ $# -ge 2 ] || usage; REPO=$2; shift 2 ;;
 	--hermes-repo=*) REPO=${1#--hermes-repo=}; shift ;;
 	-*) usage ;;
@@ -115,6 +122,13 @@ trap 'exit 143' TERM
 # Print a failed summary and exit 1: a step that stops the probe before it can report.
 stop() {
 	local detail=$1 first=1 name
+	if [ "$EXPECT_REJECT" -eq 1 ]; then
+		printf '{"mode": "expect-reject", "tag": "%s", "tag_commit": "%s", "conveyor_commit": "%s", "python": "unknown", ' "$TAG" "$COMMIT" "$CONVEYOR_COMMIT"
+		printf '"runtime": {"base_version": "unknown", "commit": "unknown", "module_origin": "unknown"}, '
+		printf '"reject": {"enabled_in_config": false, "listed": false, "enabled": null, "error": "", "module_imported": null, '
+		printf '"registered": {"hooks": [], "cli_commands": [], "skills": []}, "detail": "%s"}, "result": "fail"}\n' "$detail"
+		exit 1
+	fi
 	printf '{"tag": "%s", "tag_commit": "%s", "conveyor_commit": "%s", "python": "unknown", ' "$TAG" "$COMMIT" "$CONVEYOR_COMMIT"
 	printf '"runtime": {"base_version": "unknown", "commit": "unknown", "module_origin": "unknown"}, "checks": {'
 	for name in $CHECKS; do
@@ -194,6 +208,8 @@ chmod 700 "$ROOT/bin/gh"
 
 echo "floor_probe.sh: running the checks offline" >&2
 code=0
+PROBE_ARGS=()
+[ "$EXPECT_REJECT" -eq 0 ] || PROBE_ARGS=(--expect-reject)
 (cd "$ROOT/run" && env -i \
 	PATH="$ROOT/bin:$(dirname "$GIT"):/usr/bin:/bin" \
 	HOME="$ROOT/user" \
@@ -205,7 +221,7 @@ code=0
 	UV_OFFLINE=1 \
 	LANG=en_US.UTF-8 \
 	"$PYTHON" -I "$PROBE" --root "$ROOT" --tag "$TAG" --tag-commit "$COMMIT" \
-	--conveyor "$ROOT/conveyor" --conveyor-commit "$CONVEYOR_COMMIT" \
+	--conveyor "$ROOT/conveyor" --conveyor-commit "$CONVEYOR_COMMIT" ${PROBE_ARGS[@]+"${PROBE_ARGS[@]}"} \
 	>"$ROOT/summary.json" 2>"$ROOT/probe.log") || code=$?
 
 if [ "$code" -le 1 ] && [ -s "$ROOT/summary.json" ]; then

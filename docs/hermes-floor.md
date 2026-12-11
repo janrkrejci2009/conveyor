@@ -46,3 +46,27 @@ TMPDIR=<a directory outside ~/.hermes> acceptance/floor_probe.sh --hermes-repo <
 The summary on stdout carries `tag`, `tag_commit`, `conveyor_commit`, `python`, `runtime` (the `base_version`, the `commit` and the module origin that Hermes reports from inside the probe; the origin is checked with its resolved path and printed relative to the root, as `<root>/hermes`), one `ok` or `fail` per check, and `result`. The script exits 0 only when `result` is `ok`. A `register` check fails when the runtime does not report the tag's version and commit.
 
 Only four final tool handlers are fakes: `kanban_request_review`, `kanban_request_changes`, `kanban_complete` and `terminal`. The fake terminal starts no process; it answers `hermes kanban --board <board> show <card> --json` with the tag's own `show --json`, run in the probe's process. The policy, the dispatcher, the hooks, the plugin manager and the Kanban database are the tag's.
+
+## The release below the floor: v0.23.5 refuses conveyor
+
+conveyor declares `requires_hermes: ">=1.0.0"` in `plugin.yaml` and in `docs/catalog-entry.yaml`. The floor is v1.0.0, the release the table above was checked on. An older Hermes must leave conveyor out, with a diagnostic and with nothing half loaded. The probe proves that on the public tag `v0.23.5`, commit `a428f5344f777ccafe389c79d5b09384abef1437`:
+
+```bash
+TMPDIR=<a directory outside ~/.hermes> acceptance/floor_probe.sh --expect-reject --hermes-repo <Hermes git clone> v0.23.5
+```
+
+`--expect-reject` may come before or after `--hermes-repo`; given twice it is a usage error (exit code 2). The preparation, the identity of the tag (its pinned commit, and a `runtime.base_version` of `0.23.5` read inside the process, never `unknown`) and every refusal of step 1 are the same as in the normal mode. Then the probe writes a throwaway Hermes home that enables conveyor explicitly in `plugins.enabled`, copies conveyor's `HEAD` commit into its `plugins` directory, and asks the tag's own plugin manager to discover and load it. It passes only when all of this holds:
+
+- `list_plugins()` of the tag lists conveyor once, disabled, with the error `requires hermes >=1.0.0, running 0.23.5`. A conveyor that is missing from the list, or listed with another error, is a fail, not a refusal.
+- No conveyor module is in `sys.modules`: the version gate ran before the import. In v0.23.5 the gate is `hermes_fit_error` in `hermes_cli/plugins_loader.py:603-608`, with the message of `requires_hermes_error` in `hermes_cli/plugins_manifest.py:510`, and `list_plugins()` is in `hermes_cli/plugins.py:720-730`.
+- The plugin manager holds no hook, no CLI command and no skill of conveyor.
+
+The script exits 0 only when `result` is `ok`, and removes the root as in the normal mode. An error of conveyor that is not the version diagnostic is not copied into the summary; only its length is.
+
+The summary on stdout is one JSON object (`<root>` is the throwaway root; `<conveyor commit>` is conveyor's `HEAD`):
+
+```json
+{"mode": "expect-reject", "tag": "v0.23.5", "tag_commit": "a428f5344f777ccafe389c79d5b09384abef1437", "conveyor_commit": "<conveyor commit>", "python": "3.14.9", "runtime": {"base_version": "0.23.5", "commit": "a428f5344f777ccafe389c79d5b09384abef1437", "module_origin": "<root>/hermes"}, "reject": {"enabled_in_config": true, "listed": true, "enabled": false, "error": "requires hermes >=1.0.0, running 0.23.5", "module_imported": false, "registered": {"hooks": [], "cli_commands": [], "skills": []}}, "result": "ok"}
+```
+
+A failed run has `"result": "fail"` and a `detail` in `reject` that names the fact that did not hold. Run on `v1.0.0` the mode must fail, because conveyor loads there.
