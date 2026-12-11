@@ -364,10 +364,19 @@ def register(ctx: PluginContext) -> None:
     ctx.register_hook("kanban_task_blocked", on_task_blocked)
     ctx.register_hook("on_kanban_task_updated", on_task_updated)
     ctx.register_hook("on_kanban_worker_spawned", on_worker_spawned)
+    def contract_roles(profile: str) -> list:
+        """The roles for the prompt section: a skills.auto_load that is not a list is an error, not "no role"."""
+        facts = doctor.read_profile(doctor.hermes_root(), profile)
+        if not facts.config_found:
+            raise FileNotFoundError("the profile has no config.yaml")
+        if "skills.auto_load" in facts.not_lists:
+            raise ValueError("skills.auto_load is not a list")
+        return doctor.roles_of(facts)
+
     register_contract = getattr(ctx, "register_system_prompt_section", None)
     if callable(register_contract):
         try:
-            register_contract(prompt_section.SECTION_ID, prompt_section.content_for(ctx, roles, SKILLS_DIR),
+            register_contract(prompt_section.SECTION_ID, prompt_section.content_for(ctx, contract_roles, SKILLS_DIR),
                               position=prompt_section.POSITION, max_chars=prompt_section.MAX_CHARS)
         except Exception as error:
             log.warning("conveyor: could not register the prompt section (%s); workers get the role contract "

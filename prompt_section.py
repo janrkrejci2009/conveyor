@@ -36,8 +36,9 @@ FAIL_CLOSED = (
     "- Find your role: call `skill_view(\"conveyor:implement\")` or `skill_view(\"conveyor:review\")` "
     "(the profile that implements the card or the one that reviews it) and follow that skill and "
     "`conveyor:worker-contract`.\n"
-    "- When the skill does not load, call `kanban_block` with `kind` `capability` and a reason that "
-    "says the role contract is missing."
+    "- When the skill does not load, call `kanban_block` with `kind` `needs_input` and a reason that "
+    "says the role contract is missing. Do not use `capability`: a goal_mode card cannot block with it "
+    "and stays running. Do not call `kanban_complete`."
 )
 
 
