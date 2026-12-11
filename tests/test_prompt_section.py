@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_eeb2a868 (TESTS recommitted with the test_chain fix).
 """Acceptance tests for "Contrato no prompt 1/1": the role contract as a system prompt section.
 
 conveyor registers one section, `conveyor-contract`, through `ctx.register_system_prompt_section`.
@@ -162,7 +163,8 @@ def test_the_reviewer_gets_the_common_block_and_its_role_block(plugin, worker):
 
 def test_the_implementer_text_carries_the_handoff_rule_and_the_limits(plugin, worker):
     text = plain(render(plugin, "impl"))
-    for phrase in ("kanban_request_review", "kanban_complete", "kanban_block", "child card",
+    for phrase in ("kanban_request_review", "kanban_complete", "kanban_block",
+                   "never call kanban_complete; end with kanban_request_review; kanban_block if you cannot",
                    "metadata.acceptance", "head_sha", "TESTS", "skill_view", "conveyor:implement",
                    "conveyor:worker-contract"):
         assert phrase in text, f"the implementer contract misses {phrase!r}"

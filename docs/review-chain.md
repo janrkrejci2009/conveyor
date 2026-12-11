@@ -34,6 +34,8 @@ A return by any reviewer goes to the implementer. A new `head_sha` at the next h
 
 When the implementer profile sets no `review_chain`, a `kanban_request_review` call that names a reviewer is a chain of that one reviewer. When the profile sets a chain, a call that names a reviewer other than the next one is refused with a message that names the next one.
 
+A profile with the `implement` role and not the `review` role never completes a card: conveyor refuses its `kanban_complete` on its own card, with no read of the card, and tells it that the implementer never completes a card and must call `kanban_request_review`. A card with no repository has no handoff to make: the implementer calls `kanban_block` for the Architect.
+
 A profile whose role is `review`, or that is in the chain pinned for the card, never calls `kanban_request_review`: conveyor refuses the call and tells the reviewer to approve with `kanban_complete` or return the card with `kanban_request_changes`. conveyor reads the role from the profile's `skills.auto_load`, the way `hermes conveyor doctor` does. When the profile's `config.yaml` is missing or cannot be read, conveyor refuses the call too and tells the worker to block the card.
 
 ## What you see on the card

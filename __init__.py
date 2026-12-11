@@ -208,6 +208,15 @@ def register(ctx: PluginContext) -> None:
         if tool_name == kanban.CHANGES_TOOL:
             return return_gate(args, read)
         if tool_name == chain.COMPLETE_TOOL:
+            implementer = chain.implementer_complete(
+                tool_name, args,
+                profile=ctx.profile_name,
+                session_source=ctx.session_source(),
+                own_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                roles=roles,
+            )
+            if implementer:
+                return implementer
             directive = chain.on_completion(
                 tool_name, args,
                 profile=ctx.profile_name,

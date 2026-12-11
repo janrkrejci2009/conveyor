@@ -394,7 +394,7 @@ def test_profile_match_ignores_case(make, runner):
     assert complete(make("QA")) == RELAYED
 
 
-@pytest.mark.parametrize("profile", ["impl", "other"])
+@pytest.mark.parametrize("profile", ["other"])
 def test_a_completion_by_a_profile_outside_the_required_chain_is_blocked(make, runner, profile):
     write_state(FRESH)
     ctx = make(profile)
@@ -404,6 +404,21 @@ def test_a_completion_by_a_profile_outside_the_required_chain_is_blocked(make, r
                    "in it, so it did not complete the card. To hand the card over again, call kanban_request_review. "
                    "To stop for a human, call kanban_block.",
     }
+    assert ctx.dispatched == []
+    assert stored() == FRESH
+
+
+IMPLEMENTER_COMPLETE = {
+    "action": "block",
+    "message": "conveyor: the implementer never completes a card; call kanban_request_review with metadata.head_sha, "
+               "metadata.pr and metadata.acceptance (the last reviewer completes it)",
+}
+
+
+def test_a_completion_by_the_implementer_of_a_card_with_a_chain_is_blocked_with_the_handoff_instruction(make, runner):
+    write_state(FRESH)
+    ctx = make("impl")
+    assert complete(ctx) == IMPLEMENTER_COMPLETE
     assert ctx.dispatched == []
     assert stored() == FRESH
 
@@ -486,14 +501,14 @@ def test_a_chain_that_starts_with_the_workers_own_profile_is_refused(make):
     assert not state_file().exists()
 
 
-def test_a_profile_with_no_chain_is_left_alone(make, runner):
+def test_a_profile_with_no_chain_is_left_alone_until_it_completes(make, runner):
     runner.stdout = NO_CHAIN
     ctx = make("impl", [])
     assert hand_over(ctx) is None
-    assert complete(ctx) is None
+    assert complete(ctx) == IMPLEMENTER_COMPLETE
     assert not state_file().exists()
     assert ctx.dispatched == []
-    assert runner.calls == [(SHOW, 12)]
+    assert runner.calls == []  # D1: the role gate refuses before any card read
     assert ctx.terminal == []
 
 
