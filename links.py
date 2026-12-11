@@ -18,9 +18,26 @@ def _short(match: re.Match) -> str:
     return f"{parts[3]}/{parts[4]}#{parts[6]}"
 
 
+# Each pass removes one `github.com/` from the text, so the loop ends; the cap bounds the work anyway.
+MAX_PASSES = 8
+REMOVED = "[link de PR removido]"
+
+
 def rewrite(body) -> str | None:
-    """The body with each pull request URL as `owner/repo#number`, or None when there is nothing to change."""
+    """The body with each pull request URL as `owner/repo#number`, or None when there is nothing to change.
+
+    Well formed text is changed in one pass and nothing else in it moves. The one exception is malformed
+    text, where a pasted prefix (`https://github.com/` before a URL) makes the swap join a new match: the
+    swap repeats until `PR_URL_RE` no longer matches, and after `MAX_PASSES` passes any match left becomes
+    `[link de PR removido]`. The result never matches the guard, so a second call returns None.
+    """
     if not isinstance(body, str) or not body:
         return None
-    changed = PR_URL_RE.sub(_short, body)
-    return changed if changed != body else None
+    text = body
+    for _ in range(MAX_PASSES):
+        if PR_URL_RE.search(text) is None:
+            break
+        text = PR_URL_RE.sub(_short, text)
+    else:
+        text = PR_URL_RE.sub(REMOVED, text)
+    return text if text != body else None
