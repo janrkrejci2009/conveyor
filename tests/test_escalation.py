@@ -6,6 +6,8 @@ import pytest
 from conftest import terminal_result
 from conveyor import escalation, merge
 
+pytestmark = pytest.mark.usefixtures("terminal_reads")
+
 RELAY = merge.relay_reason("qa", "a" * 40, "sec")
 
 

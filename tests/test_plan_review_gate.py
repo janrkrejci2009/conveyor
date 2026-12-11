@@ -23,6 +23,8 @@ from ruamel.yaml import YAML
 
 from conveyor import doctor, escalation, merge
 
+pytestmark = pytest.mark.usefixtures("terminal_reads")
+
 BOARD = "b"
 R1 = "t_a0000001"
 R2 = "t_a0000002"

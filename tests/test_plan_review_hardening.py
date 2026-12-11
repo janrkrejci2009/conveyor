@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("terminal_reads")
+
 _spec = importlib.util.spec_from_file_location("plan_receipt_world", Path(__file__).with_name("test_plan_review_receipt.py"))
 world = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(world)

@@ -87,3 +87,36 @@ def isolated_hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "isolated-hermes"))
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+
+
+@pytest.fixture
+def terminal_reads(monkeypatch):
+    """Let the worker hooks of a test keep reading cards through the test's fake terminal tool.
+
+    The hooks read the card in process (`reader.db_runner`). Tests that script the card as the output of
+    `hermes kanban show` bridge that runner to `ctx.dispatch_tool("terminal", ...)` for the length of each hook call."""
+    reader, kanban = plugin_module.reader, plugin_module.kanban
+    original = plugin_module.register
+
+    def bridged(ctx):
+        register_hook = ctx.register_hook
+
+        def bridge(callback):
+            def call(*args, **kwargs):
+                def terminal(board, deadline, **options):
+                    run = kanban.terminal_runner(ctx.dispatch_tool)
+                    run.failure = ""
+                    return run
+                before, reader.db_runner = reader.db_runner, terminal
+                try:
+                    return callback(*args, **kwargs)
+                finally:
+                    reader.db_runner = before
+            return call
+
+        ctx.register_hook = lambda name, callback: register_hook(name, bridge(callback))
+        try:
+            return original(ctx)
+        finally:
+            ctx.register_hook = register_hook
+    monkeypatch.setattr(plugin_module, "register", bridged)

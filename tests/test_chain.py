@@ -6,6 +6,8 @@ import pytest
 from conftest import terminal_result
 from conveyor import chain, doctor, merge
 
+pytestmark = pytest.mark.usefixtures("terminal_reads")
+
 SHA = "a" * 40
 NEW_SHA = "b" * 40
 URL = "https://github.com/acme/shop/pull/7"

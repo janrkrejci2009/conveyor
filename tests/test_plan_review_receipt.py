@@ -18,6 +18,8 @@ import shlex
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("terminal_reads")
+
 BOARD = "b"
 R1 = "t_a0000001"
 R2 = "t_a0000002"
