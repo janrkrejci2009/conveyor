@@ -41,8 +41,27 @@ REVIEW_REQUESTED = "review_requested"
 CHANGES_REQUESTED = "changes_requested"
 RELAY_PREFIX = "conveyor: approved by"
 
-# Entry files store only these fixed texts, never the command's stderr.
+# Entry files and the card notice carry only these fixed texts, never the command's stderr or a received value.
 REASONS = {
+    "card-mismatch": "the card Kanban showed is not the queued card",
+    "not-done": "the card is not done",
+    "no-completed-run": "the card has no completed run",
+    "run-mismatch": "the queued run is not the last completed run of the card",
+    "no-worker-evidence": "the last completed run was not executed by a dispatched worker",
+    "not-reviewer": "the profile that completed the card does not have review as its one role",
+    "not-approved": "the last completion is not an approval",
+    "approved-sha-missing": "the approval has no approved_head_sha",
+    "approved-sha-malformed": "the approved_head_sha of the approval is not a 40-character hex string",
+    "no-handoff": "no implementer handoff carries conveyor_required",
+    "handoff-after-approval": "the implementer's handoff came after the approval",
+    "chain-incomplete": ("the approvals do not show every reviewer of the required chain approving the handed-off "
+                         "commit in order"),
+    "head-sha-malformed": "the head_sha of the implementer's handoff is not a 40-character hex string",
+    "sha-mismatch": "the approved commit differs from the handed-off commit",
+    "no-pr": "the implementer's handoff has no pull request in metadata.pr",
+    "bad-pr-url": "the pull request of the implementer's handoff is not a GitHub pull request URL",
+    "repo-not-allowed": "the repository of the pull request is not in merge_repos",
+    "plan-review": "the card has no valid plan review",
     "gh-failed": "gh pr merge failed",
     "gh-timeout": "gh pr merge timed out",
     "view-failed": "gh pr view failed after the merge call",
@@ -418,7 +437,7 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
 
     if card.task_id != task_id:
         return reject("card-mismatch", "task.id differs from the queued task id")
-    if not any(_text(run.metadata.get("pr")) for run in card.runs):
+    if not any(_text(run.metadata.get("pr")) for run in card.runs) and required_handoff(card.runs) is None:
         return Decision("skip", "the card has no pull request")
     if card.status != "done":
         return reject("not-done", "task.status is not `done`")
@@ -455,6 +474,8 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
     if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile) \
             or not _relayed(card, required, approval_index):
         return reject("chain-incomplete", CHAIN_INCOMPLETE)
+    if not url:
+        return reject("no-pr", REASONS["no-pr"])
     found = _PR_URL.match(url)
     if not found:
         return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")
@@ -853,6 +874,15 @@ def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
     return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
 
 
+def _notice(runner: Runner, entry: Entry, code: str) -> bool:
+    """Comment on the card that the queue stopped, with the fixed text of `code`. Never raises."""
+    text = f"merge queue stopped: {code} \u2014 {REASONS[code]}"
+    try:
+        return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
+    except Exception:
+        return False
+
+
 def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str) -> str:
     """Move the local checkout to the merged base. Returns the status it records; never raises."""
     try:
@@ -882,8 +912,15 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         finish(broken, FAILED, {"code": "unreadable-entry", "reason": reason, "failed_at": _stamp(clock)})
         return Outcome("", path.stem, "reject", "rejected", reason)
 
+    def write_failed(failed_entry: Entry, code: str, reason: str) -> None:
+        """The one place that writes failed/ for a readable entry: it comments on the card first."""
+        extra: dict[str, Any] = {"code": code, "reason": reason, "failed_at": _stamp(clock)}
+        if not dry_run:
+            extra["commented"] = _notice(runner, failed_entry, code)
+        finish(failed_entry, FAILED, extra)
+
     def fail_now(code: str, reason: str, decision: str, stderr: str = "") -> Outcome:
-        finish(entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+        write_failed(entry, code, reason)
         action = "dry-run" if dry_run else "rejected"
         return Outcome(entry.board, entry.task_id, decision, action, reason, entry.attempts, clean_error(stderr))
 
@@ -892,7 +929,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         shown = clean_error(stderr)
         if failed_entry.attempts >= settings.max_attempts:
             reason = REASONS[code] + (f" with exit code {exit_code}" if exit_code is not None else "")
-            finish(failed_entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+            write_failed(failed_entry, code, reason)
             return Outcome(entry.board, entry.task_id, "merge", "failed", code, failed_entry.attempts, shown)
         if not dry_run:
             _write_atomic(path, _entry_data(failed_entry))
