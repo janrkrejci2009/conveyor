@@ -74,7 +74,7 @@ def relay_reason(reviewer: str, sha: str, following: str) -> str:
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
-_GITHUB_SHA = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_SHA = re.compile(r"[0-9a-f]{40}")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SECRET = re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 
@@ -851,7 +851,7 @@ def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
     except ValueError:
         return None
     sha = data.get("sha") if isinstance(data, dict) else None
-    return sha if isinstance(sha, str) and _GITHUB_SHA.match(sha) else None
+    return sha if isinstance(sha, str) and _GITHUB_SHA.fullmatch(sha) else None
 
 
 def _has_commit(runner: Runner, workspace: str, sha: str) -> bool:
@@ -961,7 +961,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         if main is None:
             return retry("main-read-failed", None, "")
         workspace = card.workspace
-        if not workspace or not os.path.isdir(workspace) or not os.path.exists(os.path.join(workspace, ".git")):
+        if (not workspace or not os.path.isdir(workspace)
+                or runner(["git", "-C", workspace, "rev-parse", "--git-dir"]).returncode != 0):
             return fail_now("tests-unproven", REASONS["tests-unproven"], "reject")
         missing = _fetch_missing(runner, workspace, owner, name, [main, decision.sha])
         if missing is not None:
