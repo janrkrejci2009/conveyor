@@ -883,11 +883,11 @@ def _notice(runner: Runner, entry: Entry, code: str) -> bool:
         return False
 
 
-def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str) -> str:
+def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str, root: Path) -> str:
     """Move the local checkout to the merged base. Returns the status it records; never raises."""
     try:
         found = PR_URL.match(url)
-        result = checkout.sync(lambda argv: runner(argv), workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base)
+        result = checkout.sync(workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base, root=root)
         if result.detail and not result.ok:
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, result.detail])
         return result.status
@@ -964,7 +964,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
         done["commented"] = _comment(runner, entry, decision.url, view)
         if card.workspace and view.base:
-            done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base)
+            done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base, root)
         finish(entry, DONE, done)
         return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
