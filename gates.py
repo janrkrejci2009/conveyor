@@ -117,17 +117,22 @@ MAIN_REF = "refs/remotes/origin/main^{commit}"
 REGULAR = ("100644", "100755")
 FULL_SHA = re.compile(r"[0-9a-f]{7,40}")
 KINDS = ("restore", "merge", "unproven", "error")
+# `git merge-file` refuses a side as binary when it has a NUL byte in its first FIRST_FEW_BYTES bytes or
+# is bigger than MAX_XDIFF_SIZE (git's xdiff-interface.h). The gate applies the same test to the blobs.
+FIRST_FEW_BYTES = 8000
+MAX_XDIFF_SIZE = 1024 * 1024 * 1023
 
 
 class _Unreadable(Exception):
-    """A read of the repository failed with a code that is not the documented "no".
+    """A read of the repository failed with a code that is not the documented "no"."""
 
-    `held` is the main M the gate had already read when the read failed, so the refusal can name it.
-    """
 
-    def __init__(self, held: Optional[str] = None):
-        super().__init__()
-        self.held = held
+class _Seen:
+    """The parent B and the main M the gate has read so far, so a refusal for a failed read names them."""
+
+    def __init__(self) -> None:
+        self.parent: Optional[str] = None
+        self.held: Optional[str] = None
 
 
 def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str] = None,
@@ -156,10 +161,11 @@ def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Opti
                        "card's branch, on top of that commit, and hand over again.")
     if main is None and not local_main:
         return _old_rule(git, base, sha, head)
+    seen = _Seen()
     try:
-        return _with_main(git, raw or run_bytes, workspace, base, sha, head, main)
+        return _with_main(git, raw or run_bytes, workspace, base, sha, head, main, seen)
     except Exception:
-        return _could_not_compute(sha, head, None, None, "the history")
+        return _could_not_compute(sha, head, seen.parent, seen.held, "the history")
 
 
 def _files(git: Git, base: list, sha: str, strict: bool = False) -> tuple[list, str]:
@@ -220,11 +226,14 @@ def _answer(done: Any, no: int = 1) -> bool:
     raise _Unreadable()
 
 
-def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: str, main: Optional[str]) -> str:
+def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: str, main: Optional[str],
+               seen: _Seen) -> str:
     remote = None
     if main is not None:
         given = main.strip().lower() if isinstance(main, str) else ""
         found = git([*base, "rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"]) if FULL_SHA.fullmatch(given) else None
+        if found is not None and found.returncode not in (0, 1):
+            return _could_not_compute(sha, head, None, None, f"the main commit {given}")
         if found is None or found.returncode != 0 or not found.stdout.strip():
             shown = given if FULL_SHA.fullmatch(given) else "unknown"
             return _refuse(f"the main commit {shown} is not a commit in this repository, so conveyor cannot check the "
@@ -242,7 +251,7 @@ def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: s
                        f"kanban_comment for the Architect with the commit {sha}, and call {BLOCK}.")
     if not above:
         return _old_rule(git, base, sha, head)
-    parent = above[0]
+    parent = seen.parent = above[0]
     try:
         files, refusal = _files(git, base, sha, strict=True)
     except _Unreadable:
@@ -260,9 +269,9 @@ def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: s
         if not remote:
             return _could_not_compute(sha, head, parent, None, "refs/remotes/origin/main")
     try:
-        holds = _held_main(git, base, sha, parent, head, remote)
-    except _Unreadable as unread:
-        return _could_not_compute(sha, head, parent, unread.held, "how your commit and main are related")
+        holds = _held_main(git, base, sha, parent, head, remote, seen)
+    except _Unreadable:
+        return _could_not_compute(sha, head, parent, seen.held, "how your commit and main are related")
     if holds is None:
         return _old_rule(git, base, sha, head)
     groups: dict[str, list] = {kind: [] for kind in KINDS}
@@ -280,7 +289,7 @@ def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: s
     return _mixed_refusal(sha, parent, holds, head, groups)
 
 
-def _held_main(git: Git, base: list, sha: str, parent: str, head: str, remote: str) -> Optional[str]:
+def _held_main(git: Git, base: list, sha: str, parent: str, head: str, remote: str, seen: _Seen) -> Optional[str]:
     """The main M that `head` holds, when the topology is the supported one, or None."""
     bases = git([*base, "merge-base", "--all", head, remote])
     if not _answer(bases):
@@ -288,19 +297,16 @@ def _held_main(git: Git, base: list, sha: str, parent: str, head: str, remote: s
     found = bases.stdout.split()
     if len(found) != 1:
         return None
-    held = found[0]
-    try:
-        chain = git([*base, "rev-list", "--first-parent", remote])
-        if chain.returncode != 0:
-            raise _Unreadable()
-        if held not in chain.stdout.split():
-            return None
-        if not _answer(git([*base, "merge-base", "--is-ancestor", parent, held])):
-            return None
-        if _answer(git([*base, "merge-base", "--is-ancestor", sha, held])):
-            return None
-    except _Unreadable:
-        raise _Unreadable(held) from None
+    held = seen.held = found[0]
+    chain = git([*base, "rev-list", "--first-parent", remote])
+    if chain.returncode != 0:
+        raise _Unreadable()
+    if held not in chain.stdout.split():
+        return None
+    if not _answer(git([*base, "merge-base", "--is-ancestor", parent, held])):
+        return None
+    if _answer(git([*base, "merge-base", "--is-ancestor", sha, held])):
+        return None
     return held
 
 
@@ -321,25 +327,22 @@ def _regular(entry: Optional[tuple]) -> bool:
     return entry is not None and entry[1] == "blob" and entry[0] in REGULAR
 
 
-def _binary(git: Git, base: list, path: str, *pairs: tuple) -> bool:
-    """True when the content of a side is binary to `git merge-file` (a NUL byte near the start).
+def _binary(git: Git, raw: Raw, workspace: str, base: list, oid: str) -> bool:
+    """True when `git merge-file` refuses the blob `oid` as binary, judged by the blob's own bytes.
 
-    `git diff --numstat` reports such a side as `-`, but it also does so for a path whose `diff`
-    attribute is set, so the answer counts only when that attribute is unspecified. Otherwise the
-    content is not proven binary and the merge itself decides.
+    Attributes and diff settings (`-diff`, `binary`, `core.bigFileThreshold`) change what `git diff`
+    calls binary but not what `merge-file` merges, so they play no part here.
     """
-    attr = git([*base, "check-attr", "-z", "diff", "--", path])
-    if attr.returncode != 0:
+    size = git([*base, "cat-file", "-s", oid])
+    if size.returncode != 0 or not re.fullmatch(r"[0-9]+", size.stdout.strip()):
         raise _Unreadable()
-    if attr.stdout.split("\0")[2:3] != ["unspecified"]:
-        return False
-    for old, new in pairs:
-        done = git([*base, "diff", "--numstat", "--no-renames", "-z", old, new, "--", path])
-        if done.returncode != 0:
-            raise _Unreadable()
-        if done.stdout.startswith("-\t-\t"):
-            return True
-    return False
+    length = int(size.stdout.strip())
+    if length > MAX_XDIFF_SIZE:
+        return True
+    blob = raw(["git", "-C", workspace, "cat-file", "blob", oid])
+    if blob.returncode != 0 or not isinstance(blob.stdout, bytes) or len(blob.stdout) != length:
+        raise _Unreadable()
+    return b"\0" in blob.stdout[:FIRST_FEW_BYTES]
 
 
 def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: str, sha: str, held: str,
@@ -354,7 +357,7 @@ def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: st
     if not all(_regular(entry) for entry in (b, t, m, h)) or b[0] != m[0] or h[0] != t[0]:
         return "unproven"
     try:
-        if _binary(git, base, path, (parent, sha), (parent, held)):
+        if any(_binary(git, raw, workspace, base, oid) for oid in dict.fromkeys((t[2], b[2], m[2]))):
             return "unproven"
     except _Unreadable:
         return "error"

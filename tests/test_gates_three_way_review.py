@@ -122,18 +122,20 @@ def test_a_binary_file_is_unproven_without_running_merge_file(tmp_path):
 
     def raw(argv, stdin=b""):
         calls.append(list(argv))
-        return types.SimpleNamespace(returncode=-9, stdout=b"")
+        if "merge-file" in argv:
+            return types.SimpleNamespace(returncode=-9, stdout=b"")
+        return gates.run_bytes(argv, stdin)
 
     message = gates.tests_refusal(runner, str(tmp_path), tests, head, main=m, raw=raw)
     assert "cannot prove" in message and data in message and "could not compute" not in message
-    assert calls == []
+    assert not any("merge-file" in argv for argv in calls)
 
 
-def test_an_unreadable_attribute_check_is_an_error(world):
+def test_an_unreadable_blob_size_is_an_error(world):
     _, head = merged_world(world)
 
     def run(argv, stdin=None):
-        if "check-attr" in argv:
+        if "cat-file" in argv:
             return merge.CommandResult(128, "", "")
         return merge.run_command(argv)
 
