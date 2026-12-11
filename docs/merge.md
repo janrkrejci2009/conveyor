@@ -138,6 +138,7 @@ Limits of this path:
 - A check run proves that GitHub Actions reported the name on that commit. It does not prove which workflow definition ran. Without protection, GitHub does not block a pull request that changes `.github/workflows` either, so review such a change in the pull request as code.
 - `merge dry-run` makes no GitHub call and checks no readiness: it prints `ci: not checked (dry-run)`.
 - `ci_probe` reads the default way, with two reads, even for a listed repository, so it does not show the result of the exception path.
+- The exception reads `branches/main` and never the rules. A ruleset on `main` that requires a check is not read on this path, so list only a repository whose `main` has no rules, as on the free plan.
 
 ## Secret scan
 
