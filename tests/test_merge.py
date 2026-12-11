@@ -1032,10 +1032,12 @@ def sync_card(workspace="/work/shop/.worktrees/t_1"):
 
 class SyncProbe:
     def __init__(self, result):
-        self.result, self.calls = result, []
+        self.result, self.calls, self.roots, self.runs = result, [], [], []
 
-    def __call__(self, run, workspace, repo, base):
+    def __call__(self, workspace, repo, base, *, root, run=None):
         self.calls.append((workspace, repo, base))
+        self.roots.append(root)
+        self.runs.append(run)
         return self.result
 
 
@@ -1050,6 +1052,8 @@ def test_a_merge_updates_the_local_checkout_of_the_cards_workspace(world, monkey
     (outcome,), runner = run(world, sync_card())
     assert outcome.action == "merged"
     assert probe.calls == [("/work/shop/.worktrees/t_1", "acme/shop", "main")]
+    assert probe.roots == [world.root]
+    assert probe.runs == [None], "the queue's runner is not handed to the sync: it uses safegit.run"
     assert comments(runner) == [COMMENT]
     assert saved(world.root, "done")["local_checkout"] == "updated"
 
@@ -1064,7 +1068,7 @@ def test_a_checkout_that_could_not_move_gets_one_comment_on_the_card_and_the_mer
 
 
 def test_a_sync_that_raises_never_changes_the_merge(world, monkeypatch):
-    def broken(*a):
+    def broken(*a, **k):
         raise RuntimeError("boom")
     monkeypatch.setattr(merge.checkout, "sync", broken)
     queue(world.root)
