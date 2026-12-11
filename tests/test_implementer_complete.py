@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_eeb2a868 (TESTS recommitted with the test_chain fix).
 """Acceptance tests for "Implementer sem complete 1/1": the implementer never completes a card.
 
 In a Kanban worker session, `kanban_complete` on the worker's own card by a profile that has the implement

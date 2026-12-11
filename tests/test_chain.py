@@ -508,7 +508,7 @@ def test_a_profile_with_no_chain_is_left_alone_until_it_completes(make, runner):
     assert complete(ctx) == IMPLEMENTER_COMPLETE
     assert not state_file().exists()
     assert ctx.dispatched == []
-    assert runner.calls == [(SHOW, 12)]
+    assert runner.calls == []  # D1: the role gate refuses before any card read
     assert ctx.terminal == []
 
 

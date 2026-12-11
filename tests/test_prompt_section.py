@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_eeb2a868 (TESTS recommitted with the test_chain fix).
 """Acceptance tests for "Contrato no prompt 1/1": the role contract as a system prompt section.
 
 conveyor registers one section, `conveyor-contract`, through `ctx.register_system_prompt_section`.

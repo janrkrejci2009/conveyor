@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_eeb2a868 (TESTS recommitted with the test_chain fix).
 """Acceptance tests for "Implementer sem complete 1/1": the texts a worker reads say one final call.
 
 The implementer ends every card with `kanban_request_review` (or `kanban_block`), never `kanban_complete`,
