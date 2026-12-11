@@ -158,6 +158,11 @@ GH_VIEW = ["gh", "pr", "view", URL, "--json", "state,mergeCommit,headRefName,hea
 GH_DIFF = ["gh", "pr", "diff", URL, "--patch"]
 GITLEAKS = ["gitleaks", "stdin", "--no-banner", "--redact", "--exit-code", "2"]
 GH_DELETE = ["gh", "api", "-X", "DELETE", "repos/acme/shop/git/refs/heads/feature/x"]
+
+
+def notice(code):
+    """The comment the queue posts on the card before it writes a failed/ file."""
+    return ["hermes", "kanban", "--board", "main", "comment", "t_1", f"merge queue stopped: {code} \u2014 {merge.REASONS[code]}"]
 COMMENT = ["hermes", "kanban", "--board", "main", "comment", "t_1", f"MERGE: {COMMIT} (feature/x -> main) {URL}"]
 GH_DISABLE = ["gh", "pr", "merge", URL, "--disable-auto"]
 SHOW = ["hermes", "kanban", "--board", "main", "show", "t_1", "--json"]
@@ -226,7 +231,8 @@ def test_reject_moves_file_to_failed_with_code_and_reason_and_runs_no_gh(world, 
     queue(world.root)
     (outcome,), runner = run(world, card_json(**show_kwargs))
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", reason)
-    assert [call[0] for call in runner.calls] == ["hermes"]
+    assert [call[0] for call in runner.calls] == ["hermes", "hermes"]
+    assert runner.calls[1] == notice(code)
     assert files(world.root, "pending") == [] and files(world.root, "failed") == ["main--t_1--9.json"]
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["reason"]) == (code, reason)
@@ -254,7 +260,7 @@ def test_completion_without_the_full_ordered_chain_proof_is_rejected(world, proo
     (outcome,), runner = run(world, card_json(proof=proof))
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", CHAIN_INCOMPLETE)
     assert saved(world.root, "failed")["code"] == "chain-incomplete"
-    assert runner.calls == [SHOW]
+    assert runner.calls == [SHOW, notice("chain-incomplete")]
 
 
 def relay_run(profile="qa", reason=f"conveyor: approved by qa at {SHA}; the implementer hands the card to rev", run_id=8):
@@ -305,7 +311,7 @@ def test_a_chain_proof_without_a_relay_run_of_each_earlier_reviewer_is_rejected(
     (outcome,), runner = run(world, chain_card(IMPL_HANDOFF, *runs, proof=FULL_PROOF, workers=workers))
     assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
     assert saved(world.root, "failed")["code"] == "chain-incomplete"
-    assert runner.calls == [SHOW]
+    assert runner.calls == [SHOW, notice("chain-incomplete")]
 
 
 def test_a_chain_proof_with_the_relay_run_of_the_first_reviewer_merges(world):
@@ -333,7 +339,7 @@ def test_a_qa_only_proof_on_a_card_that_requires_qa_and_sec_is_rejected(world):
     (outcome,), runner = run(world, card)
     assert (outcome.action, outcome.detail) == ("rejected", CHAIN_INCOMPLETE)
     assert saved(world.root, "failed")["code"] == "chain-incomplete"
-    assert runner.calls == [SHOW]
+    assert runner.calls == [SHOW, notice("chain-incomplete")]
 
 
 def test_a_handoff_by_a_profile_inside_the_chain_it_pins_does_not_replace_the_required_one(world):
@@ -400,7 +406,7 @@ def test_approval_of_the_older_commit_does_not_merge_the_newer_handoff(world):
     ]})
     (outcome,), runner = run(world, card)
     assert outcome.detail == f"approved_head_sha {SHA} differs from the handed-off head_sha {OTHER_SHA}"
-    assert [call[0] for call in runner.calls] == ["hermes"]
+    assert [call[0] for call in runner.calls] == ["hermes", "hermes"]
 
 
 def test_entry_without_a_run_id_skips_only_the_run_id_check(world):
@@ -418,7 +424,7 @@ def test_completion_from_the_cli_leaves_no_worker_events_and_is_rejected(world):
     assert (outcome.action, outcome.detail) == (
         "rejected", "the last completed run has no claimed and worker_bound events")
     assert saved(world.root, "failed")["code"] == "no-worker-evidence"
-    assert [call[0] for call in runner.calls] == ["hermes"]
+    assert [call[0] for call in runner.calls] == ["hermes", "hermes"]
 
 
 def test_claim_events_of_another_run_are_not_evidence(world):
@@ -488,14 +494,14 @@ def test_head_changed_at_github_is_a_reject_at_once_not_a_retry(world):
     assert (outcome.decision, outcome.action, outcome.detail) == ("reject", "rejected", "the pull request head changed after approval")
     assert files(world.root, "pending") == [] and saved(world.root, "failed")["code"] == "head-changed"
     assert saved(world.root, "failed")["attempts"] == 0
-    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, notice("head-changed")]
 
 
 def test_a_pull_request_merged_at_another_head_is_a_head_changed_failure_with_no_cleanup(world):
     queue(world.root)
     view = json.dumps({**json.loads(MERGED), "headRefOid": OTHER_SHA})
     (outcome,), runner = run(world, card_json(), view=(0, view))
-    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, notice("head-changed")]
     assert (outcome.decision, outcome.action, outcome.detail) == (
         "reject", "rejected", "the pull request head changed after approval")
     assert files(world.root, "done") == [] and files(world.root, "pending") == []
@@ -515,7 +521,7 @@ def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})),
                              disable=(1, "cannot disable"))
-    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DISABLE]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, GH_DISABLE, notice("not-merged")]
     assert (outcome.action, outcome.detail) == ("rejected", "not merged directly")
     assert files(world.root, "done") == [] and files(world.root, "pending") == []
     failed = saved(world.root, "failed")
@@ -525,7 +531,7 @@ def test_not_merged_state_disables_auto_merge_and_fails_the_entry(world):
 def test_view_failure_after_the_merge_call_fails_the_entry_and_does_not_retry_the_merge(world, capsys):
     queue(world.root)
     (outcome,), runner = run(world, card_json(), view=(1, ""))
-    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, GH_MERGE, GH_VIEW, notice("view-failed")]
     assert (outcome.action, outcome.stderr) == ("rejected", "view stderr")
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["reason"]) == ("view-failed", "gh pr view failed after the merge call")
@@ -874,7 +880,7 @@ def test_a_leak_rejects_at_once_runs_no_merge_and_keeps_the_leak_off_disk(world)
     assert (outcome.decision, outcome.action, outcome.detail) == (
         "reject", "rejected", "the secret scan found a secret in the pull request diff")
     assert outcome.stderr == redacted + " [redacted]"
-    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS]
+    assert runner.calls == [SHOW, *CI_READS, GH_DIFF, GITLEAKS, notice("secret-found")]
     assert files(world.root, "pending") == [] and files(world.root, "done") == []
     failed = saved(world.root, "failed")
     assert (failed["code"], failed["attempts"]) == ("secret-found", 0)
@@ -1004,8 +1010,9 @@ def test_the_comment_goes_to_the_board_and_task_of_the_entry(world):
 def test_a_not_merged_pull_request_gets_no_delete_and_no_comment(world):
     queue(world.root)
     _, runner = run(world, card_json(), view=(0, json.dumps({"state": "OPEN", "mergeCommit": None})))
-    assert runner.calls[-1] == GH_DISABLE
-    assert [call for call in runner.calls if call[:2] == ["gh", "api"] and "-X" in call or "comment" in call] == []
+    assert runner.calls[-2:] == [GH_DISABLE, notice("not-merged")]
+    assert [call for call in runner.calls if call[:2] == ["gh", "api"] and "-X" in call or "comment" in call] == [
+        notice("not-merged")]
 
 
 def test_run_command_passes_stdin_to_the_process():
