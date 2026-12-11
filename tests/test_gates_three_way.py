@@ -36,13 +36,16 @@ def git_failing(word, code=128):
     return run
 
 
-def test_run_bytes_keeps_raw_bytes_in_and_out():
+def test_run_bytes_keeps_raw_bytes_in_and_out(tmp_path):
     data = b"a\r\nb\x00c\xff\n"
-    done = gates.run_bytes(["cat"], data)
-    assert done.returncode == 0 and done.stdout == data
+    done = gates.run_bytes(["git", "-C", str(tmp_path), "hash-object", "--stdin"], data)
+    expected = subprocess.run(["git", "hash-object", "--stdin"], input=data, capture_output=True, check=True)
+    assert done.returncode == 0 and done.stdout == expected.stdout
 
 
-def test_run_bytes_reports_a_command_that_cannot_start():
+def test_run_bytes_reports_a_command_that_cannot_start(tmp_path):
+    done = gates.run_bytes(["git", "-C", str(tmp_path / "missing"), "cat-file", "blob", "0" * 40])
+    assert done.returncode != 0 and done.stdout == b""
     done = gates.run_bytes(["/nonexistent/conveyor-no-such-command"])
     assert done.returncode == -1 and done.stdout == b""
 

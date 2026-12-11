@@ -105,12 +105,60 @@ class BytesResult(NamedTuple):
 
 
 def run_bytes(argv: Sequence[str], stdin: bytes = b"") -> BytesResult:
-    """Run `argv` with no shell and raw bytes in and out. A command that cannot start returns -1."""
+    """Run one of the three read-only git commands the gate sends through `raw`, with no shell and bytes in and out.
+
+    Allowed: `merge-file --object-id -p <T> <B> <M>`, `hash-object --stdin` (no `-w`) and `cat-file blob <oid>`.
+    `cat-file` reads at most FIRST_FEW_BYTES bytes by streaming and stops the process, so a big blob is never
+    held whole. Any other command is refused without running (exit -1, "could not compute" for the gate), and
+    so is a command that cannot start.
+    """
+    kind = _allowed(argv)
+    if kind is None:
+        return BytesResult(-1, b"")
     try:
+        if kind == "cat-file":
+            return _read_prefix(argv)
         done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False)
     except (OSError, subprocess.SubprocessError):
         return BytesResult(-1, b"")
     return BytesResult(done.returncode, done.stdout)
+
+
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+ALLOWED = {
+    "merge-file": ("merge-file", "--object-id", "-p"),
+    "hash-object": ("hash-object", "--stdin"),
+    "cat-file": ("cat-file", "blob"),
+}
+ARGS = {"merge-file": 3, "hash-object": 0, "cat-file": 1}
+
+
+def _allowed(argv: Sequence[str]) -> Optional[str]:
+    """The name of the allowed command in `argv` (git -C <dir> <command> ...), or None."""
+    parts = list(argv) if isinstance(argv, (list, tuple)) else []
+    if len(parts) < 4 or not all(isinstance(part, str) for part in parts):
+        return None
+    if parts[0] != "git" or parts[1] != "-C" or not parts[2]:
+        return None
+    rest = parts[3:]
+    for name, head in ALLOWED.items():
+        if tuple(rest[:len(head)]) == head:
+            operands = rest[len(head):]
+            if len(operands) == ARGS[name] and all(OBJECT_ID.fullmatch(op) for op in operands):
+                return name
+    return None
+
+
+def _read_prefix(argv: Sequence[str]) -> BytesResult:
+    """`cat-file blob` through a pipe: at most FIRST_FEW_BYTES bytes are read, then the process is stopped."""
+    with subprocess.Popen(list(argv), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        data = proc.stdout.read(FIRST_FEW_BYTES)
+        if len(data) < FIRST_FEW_BYTES:
+            return BytesResult(proc.wait(timeout=600), data)
+        proc.kill()
+        proc.wait()
+        return BytesResult(0, data)
 
 
 MAIN_REF = "refs/remotes/origin/main^{commit}"
@@ -340,7 +388,7 @@ def _binary(git: Git, raw: Raw, workspace: str, base: list, oid: str) -> bool:
     if length > MAX_XDIFF_SIZE:
         return True
     blob = raw(["git", "-C", workspace, "cat-file", "blob", oid])
-    if blob.returncode != 0 or not isinstance(blob.stdout, bytes) or len(blob.stdout) != length:
+    if blob.returncode != 0 or not isinstance(blob.stdout, bytes) or len(blob.stdout) < min(length, FIRST_FEW_BYTES):
         raise _Unreadable()
     return b"\0" in blob.stdout[:FIRST_FEW_BYTES]
 
