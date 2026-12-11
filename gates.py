@@ -120,7 +120,14 @@ KINDS = ("restore", "merge", "unproven", "error")
 
 
 class _Unreadable(Exception):
-    """A read of the repository failed with a code that is not the documented "no"."""
+    """A read of the repository failed with a code that is not the documented "no".
+
+    `held` is the main M the gate had already read when the read failed, so the refusal can name it.
+    """
+
+    def __init__(self, held: Optional[str] = None):
+        super().__init__()
+        self.held = held
 
 
 def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str] = None,
@@ -155,8 +162,12 @@ def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Opti
         return _could_not_compute(sha, head, None, None, "the history")
 
 
-def _files(git: Git, base: list, sha: str) -> tuple[list, str]:
+def _files(git: Git, base: list, sha: str, strict: bool = False) -> tuple[list, str]:
+    """The files of the tests commit. With `strict`, a failed read raises `_Unreadable` instead of
+    reading as a commit with no file, so the three-way rule reports it as an error."""
     listed = git([*base, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha])
+    if strict and listed.returncode != 0:
+        raise _Unreadable()
     files = [name for name in listed.stdout.split("\0") if name]
     if listed.returncode != 0 or not files:
         return [], _refuse(f"the TESTS commit {sha} changes no file, so there are no tests to keep. Post a "
@@ -210,6 +221,17 @@ def _answer(done: Any, no: int = 1) -> bool:
 
 
 def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: str, main: Optional[str]) -> str:
+    remote = None
+    if main is not None:
+        given = main.strip().lower() if isinstance(main, str) else ""
+        found = git([*base, "rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"]) if FULL_SHA.fullmatch(given) else None
+        if found is None or found.returncode != 0 or not found.stdout.strip():
+            shown = given if FULL_SHA.fullmatch(given) else "unknown"
+            return _refuse(f"the main commit {shown} is not a commit in this repository, so conveyor cannot check the "
+                           f"Architect's tests (commit {sha}) in your commit {head} against main. Call "
+                           "kanban_request_review again. If this repeats, post a kanban_comment for the Architect "
+                           f"with the commits {sha} and {shown}, and call {BLOCK}.")
+        remote = found.stdout.strip()
     parents = git([*base, "rev-list", "--parents", "-n", "1", sha])
     if parents.returncode != 0 or not parents.stdout.split():
         return _could_not_compute(sha, head, None, None, "the parents of the TESTS commit")
@@ -221,20 +243,13 @@ def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: s
     if not above:
         return _old_rule(git, base, sha, head)
     parent = above[0]
-    files, refusal = _files(git, base, sha)
+    try:
+        files, refusal = _files(git, base, sha, strict=True)
+    except _Unreadable:
+        return _could_not_compute(sha, head, parent, None, "the files of the TESTS commit")
     if refusal:
         return refusal
-    if main is not None:
-        given = main.strip().lower() if isinstance(main, str) else ""
-        found = git([*base, "rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"]) if FULL_SHA.fullmatch(given) else None
-        if found is None or found.returncode != 0 or not found.stdout.strip():
-            shown = given if FULL_SHA.fullmatch(given) else "unknown"
-            return _refuse(f"the main commit {shown} is not a commit in this repository, so conveyor cannot check the "
-                           f"Architect's tests (commit {sha}) in your commit {head} against main. Call "
-                           "kanban_request_review again. If this repeats, post a kanban_comment for the Architect "
-                           f"with the commits {sha} and {shown}, and call {BLOCK}.")
-        remote = found.stdout.strip()
-    else:
+    if remote is None:
         found = git([*base, "rev-parse", "--verify", "--quiet", MAIN_REF])
         try:
             if not _answer(found):
@@ -246,8 +261,8 @@ def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: s
             return _could_not_compute(sha, head, parent, None, "refs/remotes/origin/main")
     try:
         holds = _held_main(git, base, sha, parent, head, remote)
-    except _Unreadable:
-        return _could_not_compute(sha, head, parent, None, "how your commit and main are related")
+    except _Unreadable as unread:
+        return _could_not_compute(sha, head, parent, unread.held, "how your commit and main are related")
     if holds is None:
         return _old_rule(git, base, sha, head)
     groups: dict[str, list] = {kind: [] for kind in KINDS}
@@ -274,15 +289,18 @@ def _held_main(git: Git, base: list, sha: str, parent: str, head: str, remote: s
     if len(found) != 1:
         return None
     held = found[0]
-    chain = git([*base, "rev-list", "--first-parent", remote])
-    if chain.returncode != 0:
-        raise _Unreadable()
-    if held not in chain.stdout.split():
-        return None
-    if not _answer(git([*base, "merge-base", "--is-ancestor", parent, held])):
-        return None
-    if _answer(git([*base, "merge-base", "--is-ancestor", sha, held])):
-        return None
+    try:
+        chain = git([*base, "rev-list", "--first-parent", remote])
+        if chain.returncode != 0:
+            raise _Unreadable()
+        if held not in chain.stdout.split():
+            return None
+        if not _answer(git([*base, "merge-base", "--is-ancestor", parent, held])):
+            return None
+        if _answer(git([*base, "merge-base", "--is-ancestor", sha, held])):
+            return None
+    except _Unreadable:
+        raise _Unreadable(held) from None
     return held
 
 
@@ -304,6 +322,17 @@ def _regular(entry: Optional[tuple]) -> bool:
 
 
 def _binary(git: Git, base: list, path: str, *pairs: tuple) -> bool:
+    """True when the content of a side is binary to `git merge-file` (a NUL byte near the start).
+
+    `git diff --numstat` reports such a side as `-`, but it also does so for a path whose `diff`
+    attribute is set, so the answer counts only when that attribute is unspecified. Otherwise the
+    content is not proven binary and the merge itself decides.
+    """
+    attr = git([*base, "check-attr", "-z", "diff", "--", path])
+    if attr.returncode != 0:
+        raise _Unreadable()
+    if attr.stdout.split("\0")[2:3] != ["unspecified"]:
+        return False
     for old, new in pairs:
         done = git([*base, "diff", "--numstat", "--no-renames", "-z", old, new, "--", path])
         if done.returncode != 0:
@@ -324,12 +353,14 @@ def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: st
         return "ok" if h == t else "restore"
     if not all(_regular(entry) for entry in (b, t, m, h)) or b[0] != m[0] or h[0] != t[0]:
         return "unproven"
+    try:
+        if _binary(git, base, path, (parent, sha), (parent, held)):
+            return "unproven"
+    except _Unreadable:
+        return "error"
     merged = raw(["git", "-C", workspace, "merge-file", "--object-id", "-p", t[2], b[2], m[2]])
     if not 0 <= merged.returncode <= 127:
-        try:
-            return "unproven" if _binary(git, base, path, (parent, sha), (parent, held)) else "error"
-        except _Unreadable:
-            return "error"
+        return "error"
     if merged.returncode != 0:
         return "unproven"
     hashed = raw(["git", "-C", workspace, "hash-object", "--stdin"], merged.stdout)
