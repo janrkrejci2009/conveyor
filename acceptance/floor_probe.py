@@ -11,6 +11,11 @@ kanban_request_review, kanban_request_changes, kanban_complete and terminal. The
 `hermes kanban --board <board> show <card> --json` with the output of the tag's own `show --json`, run
 in this process, and starts no process.
 
+With --expect-reject the probe runs against a release below the floor instead: conveyor is enabled in
+plugins.enabled and offered to the tag's own plugin loader, which must list it disabled with the version
+diagnostic, before it imports the module and before anything is registered. The summary then has "mode",
+"reject" and "result" instead of the seven checks.
+
 Prints one JSON summary on stdout. Exit 0 when every check is ok, 1 when one fails, 2 when the
 environment is refused before anything is written.
 """
@@ -41,6 +46,7 @@ CHAIN = ("qa-reviewer", "security-reviewer")
 MODEL = "floor-probe-model"
 ESCALATED = "floor-probe-escalated"
 PROVIDER = "custom"
+FLOOR = ">=1.0.0"  # the requires_hermes of plugin.yaml; a release below it must refuse conveyor
 CRITERION = "the synthetic check passes"
 RELAY_PREFIX = "conveyor: approved by"
 ENV_UNDER_ROOT = ("HOME", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "TMPDIR")
@@ -275,6 +281,20 @@ def kanban_policy(task, profile_dir: Path):
     return policy, authority
 
 
+def empty_reject() -> dict:
+    """The reject section before the loader was asked anything: nothing known, nothing registered."""
+    return {"enabled_in_config": False, "listed": False, "enabled": None, "error": "", "module_imported": None,
+            "registered": {"hooks": [], "cli_commands": [], "skills": []}}
+
+
+def read_yaml(path: Path):
+    from ruamel.yaml import YAML
+    try:
+        return YAML(typ="safe").load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def read_json(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -329,6 +349,82 @@ class Probe:
         checks = {name: self.checks[name] for name in CHECKS}
         result = "ok" if all(check["status"] == "ok" for check in checks.values()) else "fail"
         return {"runtime": self.runtime, "checks": checks, "result": result}
+
+    # expect-reject ---------------------------------------------------------------------------
+    def run_reject(self) -> dict:
+        """Offer conveyor, enabled in plugins.enabled, to a release below the floor: it must be left out."""
+        self.read_identity()
+        reject = empty_reject()
+        detail = ""
+        try:
+            detail = self.check_reject(reject)
+        except Failed as failure:
+            detail = str(failure)
+        except Exception as error:  # a Hermes API that changed shape is a failed check, never a crash
+            frame = traceback.extract_tb(error.__traceback__)[-1]
+            detail = f"{type(error).__name__} at {Path(frame.filename).name}:{frame.lineno}"
+        if detail:
+            reject["detail"] = detail
+        return {"runtime": self.runtime, "reject": reject, "result": "fail" if detail else "ok"}
+
+    def check_reject(self, reject: dict) -> str:
+        """Fill `reject` with what the tag's loader did; return "" when it refused cleanly, else why not."""
+        refusal = self.identity_refusal()
+        if refusal:
+            return refusal
+        dump_yaml(self.home / "config.yaml", profile_config(()))
+        shutil.copytree(self.conveyor, self.home / "plugins" / "conveyor")
+        config = read_yaml(self.home / "config.yaml")
+        enabled = ((config.get("plugins") or {}).get("enabled") or []) if isinstance(config, dict) else []
+        reject["enabled_in_config"] = "conveyor" in enabled
+        expect(reject["enabled_in_config"], "conveyor is not in plugins.enabled of the throwaway config")
+        with hermes_home(self.home):
+            from hermes_cli.plugins import get_plugin_manager
+            manager = get_plugin_manager()
+            manager.discover_and_load()
+            listed = [item for item in manager.list_plugins() if item["name"] == "conveyor"]
+            reject["listed"] = len(listed) >= 1
+            reject["module_imported"] = self.conveyor_module_imported()
+            reject["registered"] = self.conveyor_registrations(manager)
+            if len(listed) != 1:
+                return f"list_plugins() shows conveyor {len(listed)} times"
+            reject["enabled"] = listed[0]["enabled"] is True
+            want = f"requires hermes {FLOOR}, running {self.tag.removeprefix('v')}"
+            error = str(listed[0]["error"] or "")
+            # Published as the tag wrote it only when it is the diagnostic the card expects: any other error
+            # could carry a path of the machine, so only its size is kept.
+            reject["error"] = error if want in error else f"<{len(error)} characters, not the version diagnostic>"
+        if reject["enabled"]:
+            return "list_plugins() shows conveyor enabled"
+        if want not in error:
+            return f"the error of conveyor in list_plugins() is not the version diagnostic ({len(error)} characters)"
+        if reject["module_imported"]:
+            return "the conveyor module is in sys.modules: the version gate did not run before the import"
+        if any(reject["registered"].values()):
+            counts = {kind: len(names) for kind, names in reject["registered"].items()}
+            return f"conveyor registered something in a release below the floor: {counts}"
+        return ""
+
+    def conveyor_module_imported(self) -> bool:
+        """True when any loaded module is conveyor's, by its Hermes module name or by the file it came from."""
+        for name, module in list(sys.modules.items()):
+            if name == "hermes_plugins.conveyor" or name.startswith("hermes_plugins.conveyor."):
+                return True
+            origin = getattr(module, "__file__", None)
+            if isinstance(origin, str) and inside(Path(origin), self.home / "plugins" / "conveyor"):
+                return True
+        return False
+
+    def conveyor_registrations(self, manager) -> dict:
+        """The hooks, CLI commands and skills the manager holds for conveyor, read from the manager's own tables."""
+        hooks = sorted(hook for hook, callbacks in manager._hooks.items()
+                       if any((getattr(cb, "__module__", "") or "").startswith("hermes_plugins.conveyor") for cb in callbacks))
+        loaded = manager._plugins.get("conveyor")
+        hooks = sorted(set(hooks) | set(getattr(loaded, "hooks_registered", None) or ()))
+        commands = sorted(name for name, entry in manager._cli_commands.items()
+                          if name == "conveyor" or (isinstance(entry, dict) and entry.get("plugin") == "conveyor"))
+        skills = sorted(name for name in manager._plugin_skills if name.startswith("conveyor:"))
+        return {"hooks": hooks, "cli_commands": commands, "skills": skills}
 
     def read_identity(self) -> None:
         import hermes_cli
@@ -611,6 +707,10 @@ class Probe:
         return "escalation.kanban_cards() read the card by the active board slug through kanban_db and kanban_db_connect of the tag"
 
 
+def failed_reject(detail: str) -> dict:
+    return {**empty_reject(), "detail": detail}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", required=True)
@@ -618,9 +718,11 @@ def main(argv=None) -> int:
     parser.add_argument("--tag-commit", required=True)
     parser.add_argument("--conveyor", required=True)
     parser.add_argument("--conveyor-commit", required=True)
+    parser.add_argument("--expect-reject", action="store_true")
     options = parser.parse_args(argv)
     root = Path(options.root)
-    summary = {"tag": options.tag, "tag_commit": options.tag_commit, "conveyor_commit": options.conveyor_commit,
+    summary = {"mode": "expect-reject"} if options.expect_reject else {}
+    summary |= {"tag": options.tag, "tag_commit": options.tag_commit, "conveyor_commit": options.conveyor_commit,
                "python": ".".join(str(part) for part in sys.version_info[:3])}
     refusal = refuse_environment(root)
     if refusal:
@@ -630,13 +732,17 @@ def main(argv=None) -> int:
     real_stdout = sys.stdout
     try:
         with contextlib.redirect_stdout(sys.stderr):  # nothing Hermes prints reaches the summary
-            summary.update(Probe(root, options.tag, options.tag_commit, Path(options.conveyor)).run())
+            probe = Probe(root, options.tag, options.tag_commit, Path(options.conveyor))
+            summary.update(probe.run_reject() if options.expect_reject else probe.run())
     except Exception as error:
         frame = traceback.extract_tb(error.__traceback__)[-1]
         traceback.print_exc(file=sys.stderr)
         detail = f"the probe stopped: {type(error).__name__} at {Path(frame.filename).name}:{frame.lineno}"
         summary.setdefault("runtime", {"base_version": "unknown", "commit": "unknown", "module_origin": "unknown"})
-        summary["checks"] = {name: {"status": "fail", "detail": detail} for name in CHECKS}
+        if options.expect_reject:
+            summary["reject"] = failed_reject(detail)
+        else:
+            summary["checks"] = {name: {"status": "fail", "detail": detail} for name in CHECKS}
         summary["result"] = "fail"
     print(json.dumps(summary, sort_keys=False), file=real_stdout)
     return 0 if summary["result"] == "ok" else 1

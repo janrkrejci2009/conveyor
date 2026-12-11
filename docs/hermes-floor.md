@@ -17,6 +17,9 @@ The table lists every Hermes interface conveyor uses, the place in the tag that 
 | `kanban_task_blocked` | `hermes_cli/kanban_db.py:3178` | static: `tests/test_escalated_model.py::test_a_card_the_implementer_blocks_loses_the_override_until_the_next_claim` | Fired after the block commits, with `task_id` and `board`, the fields conveyor reads. |
 | `on_kanban_task_updated` | `hermes_cli/kanban_db.py:227`, called by `set_model_override` at `hermes_cli/kanban_db.py:1480` | static: `tests/test_escalated_model.py::test_an_escalated_card_runs_the_implementer_on_the_new_model_and_every_reviewer_on_its_own` | Fired after a model change commits, with `task_id`, `board` and `changed_fields` naming `model_override`. |
 | `on_kanban_worker_spawned` | `hermes_cli/kanban_db.py:205`, called by `hermes_cli/kanban_db_dispatch.py:1985` | static: `tests/test_escalated_model.py::test_a_reviewer_that_spawns_with_an_override_is_reported` | Fired after the worker's PID is stored, with `task_id`, `board` and `assignee`, the fields conveyor reads. |
+| `pre_api_request` | `agent/turn_api_request.py:85`, in `_fire_pre_api_request_hook` (`agent/turn_api_request.py:62`), called at `agent/turn_api_request.py:205` | static: `tests/test_plan_review_receipt.py::test_a_failed_attempt_on_another_family_stays_in_the_receipt` | Fired once for each model attempt of a turn, with `provider` and `model`, the fields conveyor reads to keep the attempt in memory for the plan-review receipt. A plugin session fork never fires it; it reaches conveyor through `pre_auxiliary_call`. The hook only observes: Hermes swallows an error in it, so a failure is silent. |
+| `pre_auxiliary_call` | `agent/auxiliary_hooks.py:137`, in `_AuxCallHooks.pre` (`agent/auxiliary_hooks.py:124`) | static: `tests/test_plan_review_receipt.py::test_round_one_completion_writes_a_receipt_with_the_attempts` | Fired once for each physical attempt of an auxiliary call (and of a plugin session fork), with `provider` and `model` in the payload, the fields conveyor reads to keep the attempt in memory for the plan-review receipt. The hook only observes: a failing subscriber is logged and never propagated, so a failure is silent. |
+| `pre_llm_call` | `agent/turn_context.py:945`, in `_collect_pre_llm_call_context` (`agent/turn_context.py:931`) | static: `tests/test_plan_review_gate.py::test_pre_llm_call_is_registered` | Fired before each model turn. A hook that returns a veto ends the turn with no inference (`PRE_LLM_BLOCK_EXIT_REASON`, `agent/turn_context.py:880`). conveyor uses it to deny the implementer's turn when there is no plan-review receipt. |
 | `session_source` | `hermes_cli/plugins_context.py:477`, reading `hermes_cli/plugin_session.py:144` | probe:session_source | `ctx.session_source()` was `kanban` inside the tag's `policy_scope` of a Kanban worker policy and empty outside it. The veto check also saw conveyor let the same call through outside the scope. |
 | `dispatch_tool terminal` | `hermes_cli/plugins_context.py:577`, into `tools/registry.py:1014` | probe:dispatch | `ctx.dispatch_tool("terminal")` and conveyor's own `hermes kanban show --json` reads reached the terminal handler, and conveyor's `pre_tool_call` and `post_tool_call` did not run again for them. |
 | `dispatch_tool relay` | `hermes_cli/plugins_context.py:577`, into `tools/registry.py:1014` | probe:dispatch | A non-last reviewer's approval made conveyor call `kanban_request_changes` with the relay reason through `ctx.dispatch_tool`; the completion handler did not run. |
@@ -43,3 +46,27 @@ TMPDIR=<a directory outside ~/.hermes> acceptance/floor_probe.sh --hermes-repo <
 The summary on stdout carries `tag`, `tag_commit`, `conveyor_commit`, `python`, `runtime` (the `base_version`, the `commit` and the module origin that Hermes reports from inside the probe; the origin is checked with its resolved path and printed relative to the root, as `<root>/hermes`), one `ok` or `fail` per check, and `result`. The script exits 0 only when `result` is `ok`. A `register` check fails when the runtime does not report the tag's version and commit.
 
 Only four final tool handlers are fakes: `kanban_request_review`, `kanban_request_changes`, `kanban_complete` and `terminal`. The fake terminal starts no process; it answers `hermes kanban --board <board> show <card> --json` with the tag's own `show --json`, run in the probe's process. The policy, the dispatcher, the hooks, the plugin manager and the Kanban database are the tag's.
+
+## The release below the floor: v0.23.5 refuses conveyor
+
+conveyor declares `requires_hermes: ">=1.0.0"` in `plugin.yaml` and in `docs/catalog-entry.yaml`. The floor is v1.0.0, the release the table above was checked on. An older Hermes must leave conveyor out, with a diagnostic and with nothing half loaded. The probe proves that on the public tag `v0.23.5`, commit `a428f5344f777ccafe389c79d5b09384abef1437`:
+
+```bash
+TMPDIR=<a directory outside ~/.hermes> acceptance/floor_probe.sh --expect-reject --hermes-repo <Hermes git clone> v0.23.5
+```
+
+`--expect-reject` may come before or after `--hermes-repo`; given twice it is a usage error (exit code 2). The preparation, the identity of the tag (its pinned commit, and a `runtime.base_version` of `0.23.5` read inside the process, never `unknown`) and every refusal of step 1 are the same as in the normal mode. Then the probe writes a throwaway Hermes home that enables conveyor explicitly in `plugins.enabled`, copies conveyor's `HEAD` commit into its `plugins` directory, and asks the tag's own plugin manager to discover and load it. It passes only when all of this holds:
+
+- `list_plugins()` of the tag lists conveyor once, disabled, with the error `requires hermes >=1.0.0, running 0.23.5`. A conveyor that is missing from the list, or listed with another error, is a fail, not a refusal.
+- No conveyor module is in `sys.modules`: the version gate ran before the import. In v0.23.5 the gate is `hermes_fit_error` in `hermes_cli/plugins_loader.py:603-608`, with the message of `requires_hermes_error` in `hermes_cli/plugins_manifest.py:510`, and `list_plugins()` is in `hermes_cli/plugins.py:720-730`.
+- The plugin manager holds no hook, no CLI command and no skill of conveyor.
+
+The script exits 0 only when `result` is `ok`, and removes the root as in the normal mode. An error of conveyor that is not the version diagnostic is not copied into the summary; only its length is.
+
+The summary on stdout is one JSON object (`<root>` is the throwaway root; `<conveyor commit>` is conveyor's `HEAD`):
+
+```json
+{"mode": "expect-reject", "tag": "v0.23.5", "tag_commit": "a428f5344f777ccafe389c79d5b09384abef1437", "conveyor_commit": "<conveyor commit>", "python": "3.14.9", "runtime": {"base_version": "0.23.5", "commit": "a428f5344f777ccafe389c79d5b09384abef1437", "module_origin": "<root>/hermes"}, "reject": {"enabled_in_config": true, "listed": true, "enabled": false, "error": "requires hermes >=1.0.0, running 0.23.5", "module_imported": false, "registered": {"hooks": [], "cli_commands": [], "skills": []}}, "result": "ok"}
+```
+
+A failed run has `"result": "fail"` and a `detail` in `reject` that names the fact that did not hold. Run on `v1.0.0` the mode must fail, because conveyor loads there.

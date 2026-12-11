@@ -60,7 +60,7 @@ def test_register_exposes_the_three_skills_the_hook_and_the_command(plugin):
     assert sorted(ctx.hooks) == sorted(MANIFEST["provides_hooks"]) == [
         "kanban_task_blocked", "kanban_task_claimed", "kanban_task_completed", "on_kanban_dispatch_tick",
         "on_kanban_task_updated", "on_kanban_worker_spawned", "post_tool_call", "pre_api_request",
-        "pre_auxiliary_call", "pre_tool_call"]
+        "pre_auxiliary_call", "pre_llm_call", "pre_tool_call"]
     assert sorted(ctx.cli) == ["conveyor"]
 
 
@@ -228,7 +228,8 @@ def test_completion_logs_one_warning_when_the_enqueue_fails(plugin, tmp_path, mo
 SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool",
-                 "merge_required_checks": "dict", "merge_ci_wait_minutes": "int"}
+                 "merge_required_checks": "dict", "merge_ci_wait_minutes": "int",
+                 "plan_review": "dict"}
 
 
 def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
@@ -249,6 +250,7 @@ def test_every_setting_the_code_reads_is_in_the_manifest():
     read = set()
     for name in ("__init__.py", "chain.py", "merge.py"):
         read |= set(re.findall(r'\bget(?:_config)?\("([a-z_]+)", default=', (ROOT / name).read_text(encoding="utf-8")))
+    read |= set(re.findall(r'"(plan_review)" in settings', (ROOT / "doctor.py").read_text(encoding="utf-8")))
     assert read == set(MANIFEST["config_schema"])
 
 
@@ -257,6 +259,8 @@ def test_manifest_disclosure_names_every_side_effect_of_the_plugin_code():
     for phrase in ("hermes kanban show --json", "kanban_request_changes tool through ctx.dispatch_tool",
                    "plugin-data/conveyor/chains/", "plugin-data/conveyor/merge-queue/", "plugin-data/conveyor/plan-reviews/",
                    "pre_api_request and pre_auxiliary_call", "PLAN SERIES or PLAN ROUND",
+                   "pre_llm_call hook and the pre_tool_call hook", "kanban_db.block_task", "the code plan-review",
+                   "the hook starts that command itself",
                    "gh pr diff --patch", "gitleaks stdin", "gh pr merge", "gh pr view", "gh api -X DELETE",
                    "hermes kanban comment", "gh pr merge --disable-auto", "12 second", "still the card's active run"):
         assert phrase in text, phrase
@@ -344,9 +348,13 @@ def test_fresh_install_script_runs_the_readme_quick_start_commands():
     assert "hermes config set kanban.dispatch_profiles '[\"implementer\", \"reviewer-gpt\", \"reviewer-opus\"]'" in script
 
 
-def test_the_manifest_the_catalog_and_the_readme_require_the_first_hermes_with_session_source():
+def test_the_manifest_and_the_catalog_require_the_hermes_1_0_floor():
     entry = YAML(typ="safe").load((ROOT / "docs" / "catalog-entry.yaml").read_text(encoding="utf-8"))
-    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=0.23.5"
+    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=1.0.0"
+
+
+def test_the_readme_keeps_its_requirement_sentence_until_the_readme_card():
+    """The README sentence changes in its own card ("README: Piso Hermes 1.0"), not with the manifest."""
     assert "You need Hermes Agent 0.23.5 or newer" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
