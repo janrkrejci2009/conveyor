@@ -6,10 +6,11 @@ import argparse
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import chain, checkout, doctor, escalation, gates, kanban, links, merge, plan_review, triage_guard
+from . import chain, checkout, doctor, escalation, gates, kanban, links, merge, plan_review, reader, triage_guard
 from .reviewer import REVIEW_TOOL, WORKER_SESSION, route_review
 
 if TYPE_CHECKING:
@@ -18,6 +19,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("conveyor")
 
 SKILLS_DIR = Path(__file__).parent / "skills"
+# One deadline for all the reads of one hook invocation. It holds with `plugins.hook_callback_timeout` >= 30 s.
+READ_DEADLINE_SECONDS = 20.0
 
 
 def skill_files() -> dict[str, Path]:
@@ -90,7 +93,7 @@ def register(ctx: PluginContext) -> None:
             log.warning("conveyor: plan review check of card %s failed: %s", task, type(error).__name__)
             return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
 
-    def plan_barrier():
+    def plan_barrier(read):
         """A block for each model turn and tool call of a covered implementer's worker that has no valid plan review.
 
         Nothing is kept between calls: every turn and every tool call reads the card and the receipts again."""
@@ -103,18 +106,33 @@ def register(ctx: PluginContext) -> None:
         if not covered:
             return None
         message = plan_message(settings, os.environ.get("HERMES_KANBAN_BOARD", ""),
-                               os.environ.get("HERMES_KANBAN_TASK", ""))
+                               os.environ.get("HERMES_KANBAN_TASK", ""), read)
         return {"action": "block", "message": message} if message else None
 
-    def on_pre_llm_call(**kwargs):
-        return plan_barrier()
+    def invocation(hook):
+        """Wrap a hook so that each call reads the card through a new in-process runner with one shared deadline.
+
+        When the hook blocks and that runner recorded a failure, the block names the reason of the failure."""
+        def run(*args, **kwargs):
+            read = reader.db_runner(os.environ.get("HERMES_KANBAN_BOARD", ""),
+                                    time.monotonic() + READ_DEADLINE_SECONDS)
+            directive = hook(read, *args, **kwargs)
+            if isinstance(directive, dict) and directive.get("action") == "block" and read.failure:
+                return {"action": "block", "message": f"conveyor: could not read the card ({read.failure})"}
+            return directive
+        run.__name__ = getattr(hook, "__name__", "hook")
+        return run
+
+    @invocation
+    def on_pre_llm_call(read, **kwargs):
+        return plan_barrier(read)
 
     def plan_scope(tool_name, args) -> bool:
         return plan_review.in_scope(tool_name=tool_name, args=args, session_source=ctx.session_source(),
                                     own_task=os.environ.get("HERMES_KANBAN_TASK", ""), profile=ctx.profile_name,
                                     roles=roles)
 
-    def plan_gate(tool_name, args):
+    def plan_gate(tool_name, args, read):
         """Check the reviewer's round before the completion and reserve its slot. A refusal is a block."""
         reserved.clear()
         if not plan_scope(tool_name, args):
@@ -124,7 +142,7 @@ def register(ctx: PluginContext) -> None:
                 args=args, own=os.environ.get("HERMES_KANBAN_TASK", ""),
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
-                directory=plan_review.receipts_dir(), runner=runner)
+                directory=plan_review.receipts_dir(), runner=read)
         except Exception as error:
             log.warning("conveyor: plan review check failed: %s", type(error).__name__)
             return {"action": "block", "message": "conveyor: plan review: could not check the round, so it did not "
@@ -164,8 +182,9 @@ def register(ctx: PluginContext) -> None:
             return None
         return {"action": "modify", "args": {"body": body}} if body is not None else None
 
-    def on_pre_tool_call(tool_name=None, args=None, **kwargs):
-        barrier = plan_barrier()
+    @invocation
+    def on_pre_tool_call(read, tool_name=None, args=None, **kwargs):
+        barrier = plan_barrier(read)
         if barrier:
             return barrier
         if tool_name == kanban.COMMENT_TOOL:
@@ -174,7 +193,7 @@ def register(ctx: PluginContext) -> None:
             return triage_guard.on_block(tool_name, args, session_source=ctx.session_source(),
                                          profile=_text(ctx.profile_name), roles=roles)
         if tool_name == kanban.CHANGES_TOOL:
-            return return_gate(args)
+            return return_gate(args, read)
         if tool_name == chain.COMPLETE_TOOL:
             directive = chain.on_completion(
                 tool_name, args,
@@ -184,18 +203,18 @@ def register(ctx: PluginContext) -> None:
                 board=os.environ.get("HERMES_KANBAN_BOARD", ""),
                 run_id=os.environ.get("HERMES_KANBAN_RUN_ID", ""),
                 directory=chain.chains_dir(),
-                runner=runner,
+                runner=read,
                 dispatch=ctx.dispatch_tool,
             )
             if directive and directive.get("action") == "block":
                 return directive
-            return plan_gate(tool_name, args) or directive
+            return plan_gate(tool_name, args, read) or directive
         if tool_name != REVIEW_TOOL:
             return None
         refusal = chain.reviewer_handoff(args, roles=roles, **chain_scope())
         if refusal:
             return refusal
-        gate = handoff_gate(args)
+        gate = handoff_gate(args, read)
         if gate:
             return gate
         review_chain = chain.read_setting(ctx.get_config)
@@ -218,9 +237,9 @@ def register(ctx: PluginContext) -> None:
         directive = handoff or directive
         return directive
 
-    def read_card():
-        shown = runner(kanban.show_argv(os.environ.get("HERMES_KANBAN_BOARD", ""), os.environ.get("HERMES_KANBAN_TASK", "")),
-                       kanban.TIMEOUT_SECONDS)
+    def read_card(read):
+        shown = read(kanban.show_argv(os.environ.get("HERMES_KANBAN_BOARD", ""), os.environ.get("HERMES_KANBAN_TASK", "")),
+                     kanban.TIMEOUT_SECONDS)
         if shown.returncode != 0:
             return None
         try:
@@ -228,25 +247,25 @@ def register(ctx: PluginContext) -> None:
         except ValueError:
             return None
 
-    def return_gate(args):
+    def return_gate(args, read):
         own = os.environ.get("HERMES_KANBAN_TASK", "")
         reason = args.get("reason") if isinstance(args, dict) else ""
         if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
             return None
         if isinstance(reason, str) and reason.strip().lower().startswith(merge.RELAY_PREFIX):
             return None
-        card = read_card()
+        card = read_card(read)
         if card is None:
             return {"action": "block", "message": "conveyor: could not read the card to count its returns, so it did "
                     "not return the card. Call kanban_request_changes again with the same reason."}
         message = escalation.refusal(card, reason if isinstance(reason, str) else "")
         return {"action": "block", "message": message} if message else None
 
-    def handoff_gate(args):
+    def handoff_gate(args, read):
         own = os.environ.get("HERMES_KANBAN_TASK", "")
         if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
             return None
-        message = gates.handoff_refusal(args, show=read_card, git=merge.run_command)
+        message = gates.handoff_refusal(args, show=lambda: read_card(read), git=merge.run_command)
         return {"action": "block", "message": message} if message else None
 
     def chain_scope() -> dict:

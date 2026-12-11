@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_b091af44 on the main of 2026-12-11 (with #12 and #18).
 # Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 import argparse
 import json
@@ -230,7 +231,7 @@ SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool",
                  "merge_required_checks": "dict", "merge_ci_wait_minutes": "int",
-                 "plan_review": "dict"}
+                 "merge_unprotected_repos": "list", "plan_review": "dict"}
 
 
 def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():

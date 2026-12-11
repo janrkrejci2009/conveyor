@@ -48,6 +48,20 @@ Each prints one line per fact (`ok` or `FAIL`) and stops at the first fact that 
 
 `tests/test_hermes_floor_live.py` runs the probe when `CONVEYOR_HERMES_REPO` names a Hermes clone with the tag.
 
+## smoke.sh
+
+```bash
+bash acceptance/smoke.sh [--out <absolute path of a new file>]
+```
+
+`smoke.sh` is the standard check for a conveyor change. In a Hermes home that lives in one temporary directory, it clones the checkout's commit, runs `hermes plugins validate`, creates three synthetic profiles (`developer`, `qa-reviewer`, `security-reviewer`), loads the commit as the plugin of each, runs `hermes conveyor doctor` on the three, and creates a card on a throwaway board. It then checks with `hermes kanban dispatch --dry-run` that the dispatcher would start that card for `developer`. The real Hermes home, profiles and boards are not written, and no model, credential or gateway is used.
+
+It refuses to start (exit 2) when the checkout has uncommitted changes, when `--out` is empty or not a new absolute path, or when the Hermes install tree holds a dotenv file (Hermes would load it). It needs `git`, `jq` and `hermes` on `PATH`. A new Hermes home has no Python environment, so the first call is `hermes pm repair` inside the temporary directory: it needs the network, a few hundred MB and a few minutes (the repair failing makes the script exit 2). Nothing is linked or copied from the real Hermes home.
+
+stdout is a safe summary only: `sha:`, `hermes:`, one `step <name>: <code>` line per step (`validate`, `profiles`, `install`, `revision`, `doctor`, `board`, `card`, `dispatch`), `roles:`, `card:` and a last line, `SMOKE OK` or `SMOKE FAIL at <step>`. Raw command output goes to a log inside the temporary directory, which is deleted. With `--out`, the same text is written to a new file (mode 600). The verdict is printed only after the temporary directory is confirmed gone: a cleanup that fails gives `SMOKE FAIL at cleanup`. The exit code is 0 on success, 1 when a step or the cleanup fails, 2 when a pre-check refuses, and 129, 130 or 143 when the script is stopped by HUP, INT or TERM (the running step and every process it started are stopped, with a bounded escalation to KILL, and the temporary directory is deleted).
+
+**This is not a security boundary.** It runs only a trusted checkout of the factory and trusts the `hermes`, `git` and `jq` on `PATH`. The clean environment it gives Hermes keeps accidents out; it does not contain hostile code. `tests/test_smoke.py` tests the script against a fake `hermes`.
+
 ## Tests
 
 `tests/test_acceptance.py` tests the decisions of `check_live.py` on cards shaped like real `hermes kanban show --json` output. The two-reviewer fixture follows `docs/review-chain.md`. A live card went through two reviewers on three different models, with a return by the second reviewer, a relay at the same commit, and a merge at the approved commit, and `chain` and `merge` pass on it.

@@ -85,5 +85,46 @@ def home(tmp_path):
 def isolated_hermes_home(tmp_path, monkeypatch):
     """No test reads or writes the real Hermes home or acts as a Kanban worker."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "isolated-hermes"))
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+    for name in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_TASK", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _card_reads_of(ctx):
+    """How a fake worker context answers a card read: its `read(argv, timeout)`, or its `cards` (task id -> show JSON)."""
+    read = getattr(ctx, "read", None)
+    if callable(read):
+        return read
+    cards = getattr(ctx, "cards", None)
+    if not isinstance(cards, dict):
+        return None
+
+    def from_cards(argv, timeout=0):
+        found = cards.get(argv[5])
+        if found is None:
+            return plugin_module.merge.CommandResult(1, "", f"no such task: {argv[5]}")
+        return plugin_module.merge.CommandResult(0, found, "")
+    return from_cards
+
+
+@pytest.fixture(autouse=True)
+def hooks_read_the_fake_card(monkeypatch):
+    """The worker hooks read their card in process (`reader.db_runner`), never through the terminal tool.
+
+    The tests of the hook logic put a fake where that runner is: after `plugin.register(ctx)`, a context that has a
+    `read(argv, timeout)` or a `cards` dict answers the hooks' reads. It records no failure. The real reader, with
+    a synthetic SQLite board and the deadline, is proved in test_inprocess_hooks.py."""
+    register = plugin_module.register
+
+    def registered(ctx):
+        register(ctx)
+        read = _card_reads_of(ctx)
+        if read is None:
+            return
+
+        def factory(board, deadline, **options):
+            def runner(argv, timeout=0):
+                return read(argv, timeout)
+            runner.failure = ""
+            return runner
+        monkeypatch.setattr(plugin_module.reader, "db_runner", factory)
+    monkeypatch.setattr(plugin_module, "register", registered)

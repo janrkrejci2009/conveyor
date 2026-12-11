@@ -85,9 +85,12 @@ class Context:
     def session_source(self):
         return self.source
 
+    def read(self, argv, timeout):
+        return subprocess.CompletedProcess(argv, self.code, self.shown, "boom")
+
     def dispatch_tool(self, name, args):
         self.terminal.append(args)
-        return terminal_result(lambda argv, timeout: subprocess.CompletedProcess(argv, self.code, self.shown, "boom"), args)
+        return terminal_result(self.read, args)
 
 
 @pytest.fixture
