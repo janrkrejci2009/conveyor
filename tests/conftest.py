@@ -89,34 +89,42 @@ def isolated_hermes_home(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
 
 
-@pytest.fixture
-def terminal_reads(monkeypatch):
-    """Let the worker hooks of a test keep reading cards through the test's fake terminal tool.
+def _card_reads_of(ctx):
+    """How a fake worker context answers a card read: its `read(argv, timeout)`, or its `cards` (task id -> show JSON)."""
+    read = getattr(ctx, "read", None)
+    if callable(read):
+        return read
+    cards = getattr(ctx, "cards", None)
+    if not isinstance(cards, dict):
+        return None
 
-    The hooks read the card in process (`reader.db_runner`). Tests that script the card as the output of
-    `hermes kanban show` bridge that runner to `ctx.dispatch_tool("terminal", ...)` for the length of each hook call."""
-    reader, kanban = plugin_module.reader, plugin_module.kanban
-    original = plugin_module.register
+    def from_cards(argv, timeout=0):
+        found = cards.get(argv[5])
+        if found is None:
+            return plugin_module.merge.CommandResult(1, "", f"no such task: {argv[5]}")
+        return plugin_module.merge.CommandResult(0, found, "")
+    return from_cards
 
-    def bridged(ctx):
-        register_hook = ctx.register_hook
 
-        def bridge(callback):
-            def call(*args, **kwargs):
-                def terminal(board, deadline, **options):
-                    run = kanban.terminal_runner(ctx.dispatch_tool)
-                    run.failure = ""
-                    return run
-                before, reader.db_runner = reader.db_runner, terminal
-                try:
-                    return callback(*args, **kwargs)
-                finally:
-                    reader.db_runner = before
-            return call
+@pytest.fixture(autouse=True)
+def hooks_read_the_fake_card(monkeypatch):
+    """The worker hooks read their card in process (`reader.db_runner`), never through the terminal tool.
 
-        ctx.register_hook = lambda name, callback: register_hook(name, bridge(callback))
-        try:
-            return original(ctx)
-        finally:
-            ctx.register_hook = register_hook
-    monkeypatch.setattr(plugin_module, "register", bridged)
+    The tests of the hook logic put a fake where that runner is: after `plugin.register(ctx)`, a context that has a
+    `read(argv, timeout)` or a `cards` dict answers the hooks' reads. It records no failure. The real reader, with
+    a synthetic SQLite board and the deadline, is proved in test_inprocess_hooks.py."""
+    register = plugin_module.register
+
+    def registered(ctx):
+        register(ctx)
+        read = _card_reads_of(ctx)
+        if read is None:
+            return
+
+        def factory(board, deadline, **options):
+            def runner(argv, timeout=0):
+                return read(argv, timeout)
+            runner.failure = ""
+            return runner
+        monkeypatch.setattr(plugin_module.reader, "db_runner", factory)
+    monkeypatch.setattr(plugin_module, "register", registered)

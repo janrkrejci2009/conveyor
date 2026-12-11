@@ -6,8 +6,6 @@ import pytest
 from conftest import terminal_result
 from conveyor import gates, merge
 
-pytestmark = pytest.mark.usefixtures("terminal_reads")
-
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
@@ -246,7 +244,7 @@ class HookContext:
     def __init__(self, repo, body, profile="impl", settings=None):
         self.repo, self.body, self.profile_name = repo, body, profile
         self.settings = {"review_chain": ["qa"], **(settings or {})}
-        self.hooks, self.shown = {}, 0
+        self.hooks, self.shown, self.terminal = {}, 0, []
 
     def register_skill(self, name, path):
         pass
@@ -263,11 +261,13 @@ class HookContext:
     def session_source(self):
         return "kanban"
 
+    def read(self, argv, timeout):
+        self.shown += 1
+        return subprocess.CompletedProcess(argv, 0, card_json(self.body, self.repo.path), "")
+
     def dispatch_tool(self, name, args):
-        def run(argv, timeout):
-            self.shown += 1
-            return subprocess.CompletedProcess(argv, 0, card_json(self.body, self.repo.path), "")
-        return terminal_result(run, args)
+        self.terminal.append(args)
+        return terminal_result(self.read, args)
 
 
 @pytest.fixture
@@ -311,9 +311,9 @@ def test_the_hook_asks_the_card_once_and_only_for_a_code_handoff(worker, repo):
     ctx = worker()
     head = repo.commit("src/greet.py", "x\n")
     request_review(ctx, head)
-    assert ctx.shown == 1
+    assert ctx.shown == 1 and ctx.terminal == []
     ctx.hooks["pre_tool_call"](tool_name="kanban_request_review", args={"summary": "s", "metadata": {"pr": "p"}})
-    assert ctx.shown == 1
+    assert ctx.shown == 1 and ctx.terminal == []
 
 
 def test_a_reviewer_session_is_not_gated(plugin, home, monkeypatch, repo):

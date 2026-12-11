@@ -6,8 +6,6 @@ import pytest
 from conftest import terminal_result
 from conveyor import chain, doctor, merge
 
-pytestmark = pytest.mark.usefixtures("terminal_reads")
-
 SHA = "a" * 40
 NEW_SHA = "b" * 40
 URL = "https://github.com/acme/shop/pull/7"
@@ -86,6 +84,9 @@ class FakeContext:
 
     def session_source(self):
         return self.source
+
+    def read(self, argv, timeout):
+        return self.runner(argv, timeout)
 
     def dispatch_tool(self, name, args):
         if name == "terminal":
@@ -490,7 +491,7 @@ def test_a_profile_with_no_chain_is_left_alone(make, runner):
     assert not state_file().exists()
     assert ctx.dispatched == []
     assert runner.calls == [(SHOW, 12)]
-    assert ctx.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}]
+    assert ctx.terminal == []
 
 
 @pytest.mark.parametrize("extra", [{}, {"reviewer": "sec"}])
@@ -605,11 +606,12 @@ def test_a_profile_whose_role_cannot_be_read_cannot_request_review(make, runner,
     assert runner.calls == []
 
 
-def test_the_hooks_run_hermes_through_the_terminal_tool(make, runner):
+def test_the_hooks_read_the_card_through_the_db_runner(make, runner):
     write_state(FRESH)
     qa = make("qa")
     assert complete(qa) == RELAYED
-    assert qa.terminal == [{"command": "hermes kanban --board shop show t_1 --json", "timeout": 12}]
+    assert runner.calls == [(SHOW, 12)]
+    assert qa.terminal == []
 
 
 def test_with_no_chain_naming_the_own_profile_as_reviewer_is_refused(make):
