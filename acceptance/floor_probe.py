@@ -606,7 +606,7 @@ class Probe:
             pinned = (received.get("metadata") or {}).get("conveyor_required")
             expect(pinned == {"chain": list(CHAIN), "head_sha": self.fixture["head"]},
                    "the handler did not receive metadata.conveyor_required with the chain and the commit")
-        expect(self.fakes.count("terminal") > shows, "the handoff gate did not read the card through the terminal tool")
+        expect(self.fakes.count("terminal") == shows, "the handoff gate read the card through the terminal tool")
         stored = read_json(chain_file)
         expect(isinstance(stored, dict) and stored.get("chain") == list(CHAIN) and stored.get("head_sha") == self.fixture["head"],
                "no chain file for the card under plugin-data/conveyor/chains after the accepted handoff")
@@ -759,7 +759,7 @@ class Probe:
             with worker_env(task.id, task.current_run_id), policy_scope(policy, authority=authority):
                 result = json.loads(handle_function_call("kanban_complete", approval))
         expect(self.fakes.count("kanban_complete") == completes, "the completion handler ran; conveyor should relay instead")
-        expect(self.fakes.count("terminal") > terminals, "the completion did not read the card through the terminal tool")
+        expect(self.fakes.count("terminal") == terminals, "the completion read the card through the terminal tool")
         expect(self.fakes.count("kanban_request_changes") == changes + 1,
                f"the relay reached kanban_request_changes {self.fakes.count('kanban_request_changes') - changes} times")
         relay = self.fakes.calls["kanban_request_changes"][-1]
