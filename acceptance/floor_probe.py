@@ -341,11 +341,11 @@ class Probe:
             self.fakes.install()
         self.record("register", self.check_register)
         self.record("claim", self.check_claim_implementer)
+        self.record("prompt_section", self.check_prompt_section)  # while the implementer's run is the card's running run
         self.record("handoff", self.check_handoff)
         self.record("claim", self.check_claim_review)
         self.record("veto", self.check_veto)
         self.record("session_source", self.check_session_source)
-        self.record("prompt_section", self.check_prompt_section)
         self.record("dispatch", self.check_dispatch)
         self.record("kanban_db", self.check_kanban_db)
         checks = {name: self.checks[name] for name in CHECKS}
@@ -651,7 +651,7 @@ class Probe:
         (agent/system_prompt.py:119), which calls render_system_prompt_sections
         (hermes_cli/plugins.py:1163, called at agent/system_prompt.py:132) with the session info.
         The probe calls that same function, in the same scope, for the implementer profile."""
-        self.needs("claim", "session_source")
+        self.needs("claim")
         from gateway.session_policy import policy_scope
         from agent.system_prompt import _frozen_plugin_prompt_sections
         task = self.state["implementer_run"]
