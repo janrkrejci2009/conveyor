@@ -16,8 +16,8 @@ PINS = ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_RUN_ID", "HERME
 
 def test_the_probe_sees_no_kanban_pin():
     """Runs inside the suite and inside the subprocesses below."""
-    for name in PINS:
-        assert name not in os.environ, name
+    present = [name for name in PINS if name in os.environ]  # names only: a failure never prints a value
+    assert present == []
 
 
 def _pytest_as_a_worker(tmp_path, target):
@@ -30,13 +30,19 @@ def _pytest_as_a_worker(tmp_path, target):
     return done, real
 
 
+def _summary(done):
+    """The last line of pytest's output (counts only), so a failure never echoes the environment."""
+    lines = [line for line in done.stdout.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
 def test_a_worker_pin_does_not_reach_a_test(tmp_path):
     done, real = _pytest_as_a_worker(tmp_path, "tests/test_kanban_isolation.py::test_the_probe_sees_no_kanban_pin")
-    assert done.returncode == 0, done.stdout[-3000:]
+    assert done.returncode == 0, _summary(done)
     assert not real.exists()
 
 
 def test_the_tests_that_create_cards_never_touch_the_pinned_board(tmp_path):
     done, real = _pytest_as_a_worker(tmp_path, "tests/test_escalated_model.py")
-    assert done.returncode in (0, 5), done.stdout[-3000:]
+    assert done.returncode in (0, 5), _summary(done)
     assert not real.exists(), "a test wrote to the pinned (real) Kanban home"
