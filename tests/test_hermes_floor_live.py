@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 """Acceptance test: acceptance/floor_probe.sh against the real Hermes tag v1.0.0 (card "Piso Hermes 1.0 1/2").
 
 Runs only when CONVEYOR_HERMES_REPO names a Hermes git clone that has the tag v1.0.0; the proof

@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 """Acceptance tests for "Link de PR sem trava 1/1" (the Architect's file: do not change it).
 
 The Hermes respawn guard keeps a card out of the ready lane for 24 hours after a comment that holds a
