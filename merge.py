@@ -870,6 +870,26 @@ def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base:
         return "error"
 
 
+@contextmanager
+def _ignoring_replacements() -> Iterator[None]:
+    """Run every git child of the block with replacement objects off (`GIT_NO_REPLACE_OBJECTS=1`).
+
+    `refs/replace` sits in the repository a card's worktree shares, and the implementer writes there, so a
+    proof that reads GitHub's main by sha must not read it through a replacement. The queue lock makes the
+    runner single-threaded; the variable is put back when the block ends.
+    """
+    name = "GIT_NO_REPLACE_OBJECTS"
+    before = os.environ.get(name)
+    os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+
 def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
     """The sha of `main` of the pull request's repository, read on GitHub, or None when the read is unusable."""
     result = runner(["gh", "api", f"repos/{owner}/{name}/commits/main"])
@@ -1052,7 +1072,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return retry("scan-failed", scan_code, scan_text)
     proved = ""
     if tests:
-        refused = prove_tests(repo)
+        with _ignoring_replacements():
+            refused = prove_tests(repo)
         if refused:
             return refused
         proved = "proven"
