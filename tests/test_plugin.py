@@ -354,9 +354,35 @@ def test_the_manifest_and_the_catalog_require_the_hermes_1_0_floor():
     assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == ">=1.0.0"
 
 
-def test_the_readme_keeps_its_requirement_sentence_until_the_readme_card():
-    """The README sentence changes in its own card ("README: Piso Hermes 1.0"), not with the manifest."""
-    assert "You need Hermes Agent 0.23.5 or newer" in (ROOT / "README.md").read_text(encoding="utf-8")
+def readme_requirement_paragraph():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    paragraphs = [block for block in readme.split("\n\n") if block.startswith("You need Hermes Agent ")]
+    assert len(paragraphs) == 1, "the README has exactly one paragraph that starts with 'You need Hermes Agent '"
+    return paragraphs[0]
+
+
+def test_the_readme_requirement_sentence_states_the_1_0_0_floor():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert readme_requirement_paragraph().startswith("You need Hermes Agent 1.0.0 or newer")
+    assert "0.23.5 or newer" not in readme
+
+
+def test_the_readme_floor_agrees_with_the_manifest_and_the_catalog():
+    entry = YAML(typ="safe").load((ROOT / "docs" / "catalog-entry.yaml").read_text(encoding="utf-8"))
+    floor = re.match(r"You need Hermes Agent (\d+\.\d+\.\d+) or newer", readme_requirement_paragraph()).group(1)
+    assert MANIFEST["requires_hermes"] == entry["requires_hermes"] == f">={floor}"
+
+
+def test_the_readme_floor_is_a_support_floor_linked_to_its_proof():
+    paragraph = readme_requirement_paragraph()
+    assert "(docs/hermes-floor.md)" in paragraph
+    assert "session_source" not in paragraph
+    assert "first release" not in paragraph
+
+
+def test_the_readme_status_keeps_the_0_23_6_history():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error." in readme
 
 
 def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
