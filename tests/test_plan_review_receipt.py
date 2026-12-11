@@ -89,6 +89,9 @@ class FakeContext:
     def register_cli_command(self, name, help, setup_fn, handler_fn):
         self.cli[name] = (setup_fn, handler_fn)
 
+    def register_system_prompt_section(self, id, content, *, position="after_memory", max_chars=4000):
+        pass
+
     def get_config(self, key, default=None):
         return default
 
