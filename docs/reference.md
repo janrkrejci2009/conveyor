@@ -1,0 +1,56 @@
+# Reference
+
+Doctor findings, what conveyor does on your machine, the commands, and what the skills tell a worker to do.
+
+## Doctor findings
+
+`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile in the `review_chain` of one of them. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
+
+A profile with no role skill passes when its `merge_enabled` is `true`: it is the profile that launched the gateway and only merges. A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
+
+| Code | Level | Meaning |
+|---|---|---|
+| `no-config` | error | The profile has no `config.yaml`. |
+| `plugin-not-enabled` | error | `conveyor` is not in `plugins.enabled`. |
+| `plugin-disabled` | error | `conveyor` is in `plugins.disabled`. |
+| `plugin-not-installed` | error | The profile has no `plugins/conveyor` directory that holds both `plugin.yaml` and `__init__.py`. |
+| `no-role` | error | `skills.auto_load` names neither role skill. |
+| `two-roles` | error | `skills.auto_load` names both role skills. |
+| `skill-not-loaded` | error | `skills.auto_load` does not list a required skill. |
+| `skill-missing` | error | The installed plugin lacks a required skill. Doctor checks this only when the plugin is installed. |
+| `skill-disabled` | error | A required skill is in `skills.disabled`. |
+| `not-a-list` | error | `skills.auto_load` or another list key holds a value that is not a YAML list. Hermes ignores such a value. |
+| `self-review` | error | An entry of `review_chain` is the implementer profile itself. |
+| `reviewer-not-found` | error | An entry of `review_chain` names a profile that has no `config.yaml`. |
+| `reviewer-without-role` | error | An entry of `review_chain` names a profile whose one role is not `review`. |
+| `reviewer-broken` | error | An entry of `review_chain` names a review profile that has errors of its own. The message lists their codes. |
+| `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
+| `same-model-review` | warning | A `review_chain` entry has the implementer's model and provider, so that review runs on the model that implemented the card. |
+| `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
+
+Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
+
+## What conveyor does on your machine
+
+- In a Kanban worker session, on the worker's own card, conveyor's hooks read the card in process before `kanban_request_review`, `kanban_request_changes`, and every `kanban_complete`, to get its brief, its runs, and whether the run is still the active one. They open the board's SQLite file read-only, with a 20 second deadline for each hook call. When the read fails, the hook blocks the worker's call with a message in the form `conveyor: could not read the card (<reason>)`, for example `conveyor: could not read the card (deadline)`; the worker should then repeat the call. On a handoff they also run `git` in the card's workspace, read-only, to compare the Architect's tests commit with the commit handed over.
+- When a reviewer that is not the last in a `review_chain` approves, conveyor calls the native `kanban_request_changes` tool through the plugin API to return the card to the implementer, and blocks that approval.
+- conveyor keeps state under `<hermes root>/plugin-data/conveyor/`: one chain file per card (`chains/`) and one escalation model per card that got one (`escalations/`), both deleted when the card completes, and merge requests (`merge-queue/`) when the merge queue is on, and `plan-reviews/` (one receipt per completed plan-review round and one slot file per round of a series), which is never deleted. It uses the Hermes root and not `plugin_data_dir`, because `plugin_data_dir` follows the active profile and the implementer and the reviewers are different profiles that must read the same files.
+- The hooks `kanban_task_claimed`, `kanban_task_blocked`, `on_kanban_task_updated` and `on_kanban_worker_spawned` read and write a card's model override through the Hermes Kanban Python API, in the process that fires them, and only for a card that has an escalation model. A failed write is logged, and the next claim or exit repeats it.
+- `hermes conveyor doctor` reads the `config.yaml` and the `plugins` directory of every profile under the Hermes home. It changes neither.
+- Each merge pass runs, on approved pull requests, `hermes kanban show` and `hermes kanban comment`, `gh pr view`, `gh api` calls that only read the protection of `main` and the checks of the approved commit (`repos/<owner>/<repo>/branches/main`, `rules/branches/main` except for a repository in `merge_unprotected_repos` whose `main` is not protected, `commits/<sha>/check-runs`, `commits/<sha>/status`), `gh pr diff` piped to `gitleaks`, `gh pr merge`, `gh pr view`, and `gh api -X DELETE` to delete the merged branch, then `git` in the card's checkout (`fetch`, and a fast-forward only when it is safe). The pass is started by the dispatch tick hook, on a thread of the gateway. It does so only when `merge_enabled` is true and the repository is in `merge_repos`, and it uses the `gh` login already on the machine. The `gh` calls and `git fetch` are the only network access conveyor makes.
+- In a Kanban worker session of a profile with the implement or review role, the `pre_tool_call` hook rewrites each GitHub pull request URL in the body of a kanban_comment into owner/repo#number. The Hermes respawn guard holds a card out of the ready lane for 24 hours after a comment with such a URL, and a worker must not trip it. The hook changes only the `body` of the comment, on any card, runs and writes nothing, and never refuses the call. `metadata.pr` and the other Kanban calls keep the URL.
+- The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says so. No skill tells a worker to merge.
+
+## Command reference
+
+| Command | Does |
+|---|---|
+| `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error or when it finds no profile. |
+| `hermes conveyor merge dry-run [--json]` | Prints what the next merge pass would do. Runs no `gh` and moves no file. |
+| `hermes conveyor merge status [--json]` | Lists pending, done, and failed merge requests. |
+
+`hermes conveyor` with no subcommand prints a usage line and exits 2.
+
+## What the skills tell a worker to do
+
+The skills are instructions, and a worker acts on them with the tools and permissions of its profile. They tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request when the brief or the repository's `AGENTS.md` says that the repository works through pull requests. They tell a reviewer to read and run, and to change no file. No skill tells a worker to merge.

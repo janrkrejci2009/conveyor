@@ -23,7 +23,9 @@ def test_nothing_of_the_per_review_model_switch_is_left():
 
 def test_no_cron_or_scheduler_is_left_for_the_merge():
     left = []
-    for name in ("README.md", "docs/merge.md", "plugin.yaml", "docs/catalog-entry.yaml"):
+    for name in ("README.md", "docs/merge.md", "docs/install.md", "docs/concepts.md", "docs/cards.md",
+                 "docs/reference.md", "docs/plan-review.md", "docs/limits.md", "docs/review-chain.md",
+                 "plugin.yaml", "docs/catalog-entry.yaml"):
         text = (ROOT / name).read_text(encoding="utf-8")
         left += [name for word in (r"launchd", r"systemd", r"crontab", r"conveyor-merge", r"merge run\b") if re.search(word, text)]
     assert left == []

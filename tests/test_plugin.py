@@ -13,7 +13,7 @@ from conveyor.reviewer import route_review
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = YAML(typ="safe").load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 SKILL_DIRS = sorted(path.parent for path in (ROOT / "skills").glob("*/SKILL.md"))
-PROSE = sorted([*ROOT.glob("*.md"), *(ROOT / "skills").rglob("*.md")])
+PROSE = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md"), *(ROOT / "skills").rglob("*.md")])
 
 FILL = {"action": "modify", "args": {"reviewer": "rev"}}
 REFUSE = {
@@ -43,6 +43,9 @@ class FakeContext:
 
     def register_cli_command(self, name, help, setup_fn, handler_fn):
         self.cli[name] = (setup_fn, handler_fn)
+
+    def register_system_prompt_section(self, id, content, *, position="after_memory", max_chars=4000):
+        pass
 
     def get_config(self, key, default=None):
         return self.settings.get(key, default)
@@ -334,8 +337,8 @@ def test_readme_documents_every_doctor_finding_code():
 
 
 def quick_start_commands():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split("## Quick start")[1].split("## How the parts fit")[0]
+    install = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
+    section = re.split(r"^## ", install.split("\n## Steps\n", 1)[1], flags=re.M)[0]
     blocks = re.findall(r"```bash\n(.*?)```", section, re.S)
     lines = {line.strip() for block in blocks for line in block.splitlines()}
     return {line for line in lines if line.startswith(("hermes ", "for profile", "mkdir -p ~", "ln -sfn", "done"))}
