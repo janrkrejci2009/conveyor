@@ -67,3 +67,16 @@ Take the first case that applies. Make one terminal call.
 Never call `kanban_request_review`. A reviewer approves with `kanban_complete` or returns the card with `kanban_request_changes`; conveyor refuses a review request from a reviewer.
 
 In round 2 and later, confirm that each earlier blocking finding is resolved, and review the code the correction changed.
+
+## Prompt core
+
+The block below is also added to your system prompt by the conveyor plugin, so you have it even when this skill does not load. The text between the markers is the only source of that section.
+
+<!-- prompt-core:start -->
+Role: reviewer. You run `VERIFY` yourself and leave every file as you found it.
+- No blocking finding: call `kanban_complete` with `metadata.review_outcome` "approved" and `metadata.approved_head_sha` (the handoff's `head_sha`).
+- A blocking finding: post it with `kanban_comment`, then call `kanban_request_changes`.
+- When it would be the card's 3rd real return, do not call `kanban_request_changes`: call `kanban_comment`, then `kanban_block` with `kind` `needs_input`.
+- Never call `kanban_request_review`.
+- Load the full skill now: `skill_view("conveyor:review")`.
+<!-- prompt-core:end -->

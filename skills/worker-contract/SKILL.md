@@ -81,3 +81,15 @@ Your final Kanban call carries evidence a reader can check again. Put it in `met
 | `not_verified` | Each thing you could not check that is not an `ACCEPTANCE` criterion, with the reason. An empty list when you checked everything. |
 
 conveyor refuses a handoff with a missing proof, with fewer proofs than criteria, or with a criterion in `not_verified`. A criterion you cannot prove is not an item for `not_verified`: block the card, and say what instruction or tool was missing, so the instruction gets fixed.
+
+## Prompt core
+
+The block below is also added to your system prompt by the conveyor plugin, so you have it even when this skill does not load. The text between the markers is the only source of that section.
+
+<!-- prompt-core:start -->
+conveyor worker contract. You work one Kanban card with no human in the session.
+- Work only in the card's workspace, on the card's branch. Push that branch only. Never merge.
+- Never edit, delete, rename, or skip a file of the `TESTS` commit. When a test is wrong, call `kanban_block`.
+- The brief (the card body) holds every answer. When it does not, call `kanban_comment` and then `kanban_block`.
+- Load the full skill now: `skill_view("conveyor:worker-contract")`.
+<!-- prompt-core:end -->
