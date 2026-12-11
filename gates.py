@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Callable, Optional, Sequence
+import subprocess
+from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 from .merge import Card
 
 Git = Callable[[Sequence[str]], Any]
+Raw = Callable[..., Any]
 SHOWN = Callable[[], Optional[Card]]
 BLOCK = "kanban_block"
 SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -97,8 +99,38 @@ def _unverified(metadata: dict) -> list:
     return [value] if value else []
 
 
-def tests_refusal(git: Git, workspace: str, tests: str, head: str) -> str:
-    """The refusal when a file of the Architect's tests commit differs at `head`, or \"\"."""
+class BytesResult(NamedTuple):
+    returncode: int
+    stdout: bytes
+
+
+def run_bytes(argv: Sequence[str], stdin: bytes = b"") -> BytesResult:
+    """Run `argv` with no shell and raw bytes in and out. A command that cannot start returns -1."""
+    try:
+        done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return BytesResult(-1, b"")
+    return BytesResult(done.returncode, done.stdout)
+
+
+MAIN_REF = "refs/remotes/origin/main^{commit}"
+REGULAR = ("100644", "100755")
+FULL_SHA = re.compile(r"[0-9a-f]{7,40}")
+KINDS = ("restore", "merge", "unproven", "error")
+
+
+class _Unreadable(Exception):
+    """A read of the repository failed with a code that is not the documented "no"."""
+
+
+def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str] = None,
+                  local_main: bool = False, raw: Optional[Raw] = None) -> str:
+    """The refusal when a file of the Architect's tests commit differs at `head`, or \"\".
+
+    Without `main` and `local_main` a file must be exactly as in the tests commit T. With them, a file
+    that main changed may also be the clean three-way merge of T, its parent B and the main M that
+    `head` holds: `main=<sha>` names the main, `local_main=True` reads `refs/remotes/origin/main`.
+    """
     named = SHA.search(tests.replace("`", " ").lower())
     if not named:
         return _refuse(f"the TESTS field of the brief ({tests or 'empty'}) names no commit. Post a kanban_comment "
@@ -115,22 +147,231 @@ def tests_refusal(git: Git, workspace: str, tests: str, head: str) -> str:
     if git([*base, "merge-base", "--is-ancestor", sha, head]).returncode != 0:
         return _refuse(f"the TESTS commit {sha} is not part of the commit you hand over ({head}). Work on the "
                        "card's branch, on top of that commit, and hand over again.")
+    if main is None and not local_main:
+        return _old_rule(git, base, sha, head)
+    try:
+        return _with_main(git, raw or run_bytes, workspace, base, sha, head, main)
+    except Exception:
+        return _could_not_compute(sha, head, None, None, "the history")
+
+
+def _files(git: Git, base: list, sha: str) -> tuple[list, str]:
     listed = git([*base, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", sha])
     files = [name for name in listed.stdout.split("\0") if name]
     if listed.returncode != 0 or not files:
-        return _refuse(f"the TESTS commit {sha} changes no file, so there are no tests to keep. Post a kanban_comment "
-                       f"for the Architect and call {BLOCK}.")
+        return [], _refuse(f"the TESTS commit {sha} changes no file, so there are no tests to keep. Post a "
+                           f"kanban_comment for the Architect and call {BLOCK}.")
+    return files, ""
+
+
+def _old_rule(git: Git, base: list, sha: str, head: str) -> str:
+    """Today's rule: every file of the tests commit is at `head` exactly as in the tests commit."""
+    files, refusal = _files(git, base, sha)
+    if refusal:
+        return refusal
     moved = git([*base, "diff", "--name-only", "--no-renames", "-z", sha, head, "--", *files])
     changed = [name for name in moved.stdout.split("\0") if name]
     if moved.returncode != 0:
         return _refuse("conveyor could not compare the TESTS commit with your commit. Call kanban_request_review again.")
     if not changed:
         return ""
-    shown = ", ".join(changed[:LISTED_FILES]) + (f" and {len(changed) - LISTED_FILES} more" if len(changed) > LISTED_FILES else "")
-    return _refuse(f"the Architect's tests (commit {sha}) differ in your commit {head}: {shown}. Restore them with "
-                   f"`git checkout {sha} -- <path>`, commit, and call kanban_request_review again. If a test is "
-                   "wrong, do not edit it: post a kanban_comment with the test, the value you expected and why, "
-                   f"and call {BLOCK} so the Architect corrects it.")
+    return _restore_refusal(sha, head, changed)
+
+
+def _shown(paths: Sequence[str], room: int = LISTED_FILES) -> str:
+    listed = list(paths[:max(room, 0)])
+    rest = len(paths) - len(listed)
+    if not listed:
+        return f"{rest} more, not listed"
+    return ", ".join(listed) + (f" and {rest} more" if rest else "")
+
+
+def _restore_refusal(sha: str, head: str, changed: Sequence[str]) -> str:
+    return _refuse(f"the Architect's tests (commit {sha}) differ in your commit {head}: {_shown(changed)}. Restore "
+                   f"them with `git checkout {sha} -- <path>`, commit, and call kanban_request_review again. If a "
+                   "test is wrong, do not edit it: post a kanban_comment with the test, the value you expected and "
+                   f"why, and call {BLOCK} so the Architect corrects it.")
+
+
+def _could_not_compute(sha: str, head: str, parent: Optional[str], main: Optional[str], what: str) -> str:
+    return _refuse(f"conveyor could not compute the three-way merge that checks the Architect's tests (commit {sha}) "
+                   f"in your commit {head}: it could not read {what}. Call kanban_request_review again. If this "
+                   f"repeats, post a kanban_comment for the Architect with the commits {sha}, {parent or 'unknown'} "
+                   f"and {main or 'unknown'}, and call {BLOCK}.")
+
+
+def _answer(done: Any, no: int = 1) -> bool:
+    """True for exit 0, False for the documented "no" exit code, `_Unreadable` for anything else."""
+    if done.returncode == 0:
+        return True
+    if done.returncode == no:
+        return False
+    raise _Unreadable()
+
+
+def _with_main(git: Git, raw: Raw, workspace: str, base: list, sha: str, head: str, main: Optional[str]) -> str:
+    parents = git([*base, "rev-list", "--parents", "-n", "1", sha])
+    if parents.returncode != 0 or not parents.stdout.split():
+        return _could_not_compute(sha, head, None, None, "the parents of the TESTS commit")
+    above = parents.stdout.split()[1:]
+    if len(above) >= 2:
+        return _refuse(f"the TESTS commit {sha} has {len(above)} parents, and conveyor cannot list the files of a "
+                       "merge commit, so it cannot check the Architect's tests. Do not edit them: post a "
+                       f"kanban_comment for the Architect with the commit {sha}, and call {BLOCK}.")
+    if not above:
+        return _old_rule(git, base, sha, head)
+    parent = above[0]
+    files, refusal = _files(git, base, sha)
+    if refusal:
+        return refusal
+    if main is not None:
+        given = main.strip().lower() if isinstance(main, str) else ""
+        found = git([*base, "rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"]) if FULL_SHA.fullmatch(given) else None
+        if found is None or found.returncode != 0 or not found.stdout.strip():
+            shown = given if FULL_SHA.fullmatch(given) else "unknown"
+            return _refuse(f"the main commit {shown} is not a commit in this repository, so conveyor cannot check the "
+                           f"Architect's tests (commit {sha}) in your commit {head} against main. Call "
+                           "kanban_request_review again. If this repeats, post a kanban_comment for the Architect "
+                           f"with the commits {sha} and {shown}, and call {BLOCK}.")
+        remote = found.stdout.strip()
+    else:
+        found = git([*base, "rev-parse", "--verify", "--quiet", MAIN_REF])
+        try:
+            if not _answer(found):
+                return _old_rule(git, base, sha, head)
+        except _Unreadable:
+            return _could_not_compute(sha, head, parent, None, "refs/remotes/origin/main")
+        remote = found.stdout.strip()
+        if not remote:
+            return _could_not_compute(sha, head, parent, None, "refs/remotes/origin/main")
+    try:
+        holds = _held_main(git, base, sha, parent, head, remote)
+    except _Unreadable:
+        return _could_not_compute(sha, head, parent, None, "how your commit and main are related")
+    if holds is None:
+        return _old_rule(git, base, sha, head)
+    groups: dict[str, list] = {kind: [] for kind in KINDS}
+    for path in files:
+        try:
+            kind = _judge(git, raw, workspace, base, path, parent, sha, holds, head)
+        except Exception:
+            kind = "error"
+        if kind != "ok":
+            groups[kind].append(path)
+    if not any(groups.values()):
+        return ""
+    if groups["restore"] and not any(groups[kind] for kind in KINDS[1:]):
+        return _restore_refusal(sha, head, groups["restore"])
+    return _mixed_refusal(sha, parent, holds, head, groups)
+
+
+def _held_main(git: Git, base: list, sha: str, parent: str, head: str, remote: str) -> Optional[str]:
+    """The main M that `head` holds, when the topology is the supported one, or None."""
+    bases = git([*base, "merge-base", "--all", head, remote])
+    if not _answer(bases):
+        return None
+    found = bases.stdout.split()
+    if len(found) != 1:
+        return None
+    held = found[0]
+    chain = git([*base, "rev-list", "--first-parent", remote])
+    if chain.returncode != 0:
+        raise _Unreadable()
+    if held not in chain.stdout.split():
+        return None
+    if not _answer(git([*base, "merge-base", "--is-ancestor", parent, held])):
+        return None
+    if _answer(git([*base, "merge-base", "--is-ancestor", sha, held])):
+        return None
+    return held
+
+
+def _entry(git: Git, base: list, rev: str, path: str) -> Optional[tuple]:
+    """(mode, type, object id) of `path` at `rev`, or None when `rev` has no such path."""
+    done = git([*base, "ls-tree", "--full-tree", "-z", rev, "--", path])
+    if done.returncode != 0:
+        raise _Unreadable()
+    for record in done.stdout.split("\0"):
+        meta, tab, name = record.partition("\t")
+        if tab and name == path:
+            mode, kind, oid = meta.split(" ")
+            return mode, kind, oid
+    return None
+
+
+def _regular(entry: Optional[tuple]) -> bool:
+    return entry is not None and entry[1] == "blob" and entry[0] in REGULAR
+
+
+def _binary(git: Git, base: list, path: str, *pairs: tuple) -> bool:
+    for old, new in pairs:
+        done = git([*base, "diff", "--numstat", "--no-renames", "-z", old, new, "--", path])
+        if done.returncode != 0:
+            raise _Unreadable()
+        if done.stdout.startswith("-\t-\t"):
+            return True
+    return False
+
+
+def _judge(git: Git, raw: Raw, workspace: str, base: list, path: str, parent: str, sha: str, held: str,
+           head: str) -> str:
+    """ok, restore, merge, unproven or error, for one file of the tests commit."""
+    try:
+        b, t, m, h = (_entry(git, base, rev, path) for rev in (parent, sha, held, head))
+    except _Unreadable:
+        return "error"
+    if b == m:
+        return "ok" if h == t else "restore"
+    if not all(_regular(entry) for entry in (b, t, m, h)) or b[0] != m[0] or h[0] != t[0]:
+        return "unproven"
+    merged = raw(["git", "-C", workspace, "merge-file", "--object-id", "-p", t[2], b[2], m[2]])
+    if not 0 <= merged.returncode <= 127:
+        try:
+            return "unproven" if _binary(git, base, path, (parent, sha), (parent, held)) else "error"
+        except _Unreadable:
+            return "error"
+    if merged.returncode != 0:
+        return "unproven"
+    hashed = raw(["git", "-C", workspace, "hash-object", "--stdin"], merged.stdout)
+    expected = hashed.stdout.decode("ascii", "replace").strip() if isinstance(hashed.stdout, bytes) else ""
+    if hashed.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", expected):
+        return "error"
+    return "ok" if expected == h[2] else "merge"
+
+
+def _mixed_refusal(sha: str, parent: str, held: str, head: str, groups: dict) -> str:
+    room, shown = LISTED_FILES, {}
+    for kind in KINDS:
+        if groups[kind]:
+            shown[kind] = _shown(groups[kind], room)
+            room = max(room - len(groups[kind]), 0)
+    commits = f"the commits {sha}, {parent} and {held}"
+    parts = [(f"the Architect's tests (commit {sha}) differ in your commit {head}. conveyor accepts a file of that "
+              f"commit only as it is in {sha}, or, when main changed it, as the clean three-way merge of {sha} (the "
+              f"tests), its parent {parent} (the base) and {held} (the main your commit holds).")]
+    if "restore" in shown:
+        parts.append(f"Files main did not change: {shown['restore']}. Restore them with `git checkout {sha} -- <path>`, "
+                     "commit, and call kanban_request_review again. If a test is wrong, do not edit it: post a "
+                     f"kanban_comment with the test, the value you expected and why, and call {BLOCK} so the "
+                     "Architect corrects it.")
+    if "merge" in shown:
+        parts.append(f"Files that are not the clean three-way merge: {shown['merge']}. For each one, rebuild it in a "
+                     f"temporary file outside the repository with `git merge-file --object-id -p {sha}:<path> "
+                     f"{parent}:<path> {held}:<path> > <temporary file>`, check that the command exits 0, and only "
+                     "then copy the temporary file over the file, commit, and call kanban_request_review again. Never "
+                     "send the output straight onto the file, and do not restore these files from the tests commit. "
+                     f"If the command does not exit 0, do not edit the file: post a kanban_comment for the Architect "
+                     f"with the paths and {commits}, and call {BLOCK}.")
+    if "unproven" in shown:
+        parts.append("Files main changed in a way conveyor cannot prove is a clean three-way merge (a conflict, a "
+                     "deleted, created or renamed file, a mode change, a symlink, a submodule or a binary file): "
+                     f"{shown['unproven']}. Do not edit them: post a kanban_comment for the Architect with these "
+                     f"paths and {commits}, and call {BLOCK}.")
+    if "error" in shown:
+        parts.append(f"Files for which conveyor could not compute the three-way merge: {shown['error']}. Call "
+                     "kanban_request_review again. If this repeats, post a kanban_comment for the Architect with "
+                     f"these paths and {commits}, and call {BLOCK}.")
+    return _refuse(" ".join(parts))
 
 
 def handoff_refusal(args: Any, *, show: SHOWN, git: Git) -> str:

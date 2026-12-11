@@ -37,7 +37,7 @@ A **tracer bullet** is one narrow path through every layer the change touches, w
 For a bug card, read `references/bugfix.md` in this skill first: `skill_view("conveyor:implement", "references/bugfix.md")`.
 
 1. **Red.** Run the Architect's test for the next criterion and watch it fail. For behavior the Architect's tests do not reach, write one test of your own in a new file, with a literal expected value from the brief, and watch it fail.
-2. **Green.** Write the least code that makes the test pass. Never edit a file of the `TESTS` commit.
+2. **Green.** Write the least code that makes the test pass. Never edit a file of the `TESTS` commit. To bring in main, run `git merge origin/main`, never a rebase: a rebase rewrites the `TESTS` commit. conveyor accepts a file of that commit that main changed only as the clean three-way merge. When the merge conflicts in a file of the `TESTS` commit, do not resolve it: run `git merge --abort`, post a `kanban_comment` for the Architect with the paths, and call `kanban_block`.
 3. **Commit.** Each commit leaves every `VERIFY` command passing, the tests of the Architect included.
 4. Repeat for the next criterion.
 

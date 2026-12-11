@@ -33,7 +33,7 @@ A command that you cannot run gives an **inconclusive** result. An inconclusive 
 
 ## 3. Review on two axes
 
-**Brief.** Map each `ACCEPTANCE` line to evidence: a part of the diff, or a command you ran. Run `git diff <tests sha> HEAD -- <files of that commit>`, where the `TESTS` field names the sha: it must be empty, because the Architect's tests are not the implementer's to change. A change there is a blocking finding. Look for a criterion with no evidence, behavior that differs from the brief, and work the brief did not ask for.
+**Brief.** Map each `ACCEPTANCE` line to evidence: a part of the diff, or a command you ran. Run `git diff <tests sha> HEAD -- <files of that commit>`, where the `TESTS` field names the sha. The Architect's tests are not the implementer's to change, so that diff may hold only files that main changed and that came in with `git merge origin/main`. conveyor proved at the handoff of `head_sha` that each of them is exactly the clean three-way merge of the tests commit, its parent and the main that commit holds, and it proves that again when it merges against main on GitHub. Do not recompute the merge by hand: confirm that you review `head_sha` (step 1). A file of the `TESTS` commit with a conflict marker (`<<<<<<<`, `=======` or `>>>>>>>`), or with a change that main does not explain, is a blocking finding. Look for a criterion with no evidence, behavior that differs from the brief, and work the brief did not ask for.
 
 **Standards.** The repository's documented standards come first: `AGENTS.md`, `CONTRIBUTING.md`, lint and type configuration. Skip what tooling already enforces. Then check this baseline:
 
