@@ -6,6 +6,7 @@ hook runs on the caller's thread with no timeout and no retry.
 
 from __future__ import annotations
 
+import contextvars
 import fcntl
 import json
 import os
@@ -205,9 +206,30 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# The environment the merge proof adds to each of its git children. It rides in a context variable, so it
+# reaches the git commands that `run_command` starts on the proof's own thread and context, and never
+# `os.environ`: the merge queue runs on a thread of the dispatcher, which starts processes of its own.
+PROOF_GIT_ENV: Mapping[str, str] = {"GIT_NO_REPLACE_OBJECTS": "1"}
+_proof_env: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvars.ContextVar("conveyor_proof_env",
+                                                                                         default=None)
+
+
+def _child_env(argv: Sequence[str]) -> Optional[dict[str, str]]:
+    """The environment of one child: this process's plus the proof's, for a git child of the proof; else None."""
+    extra = _proof_env.get()
+    if not extra or not argv or argv[0] != "git":
+        return None
+    return {**os.environ, **extra}
+
+
 def run_command(argv: Sequence[str], stdin: Optional[str] = None) -> CommandResult:
+    options: dict[str, Any] = {}
+    env = _child_env(argv)
+    if env is not None:
+        options["env"] = env
     try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False, input=stdin)
+        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False, input=stdin,
+                              **options)
     except FileNotFoundError:
         return CommandResult(127, "", f"command not found: {argv[0]}")
     except subprocess.TimeoutExpired:
@@ -871,23 +893,37 @@ def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base:
 
 
 @contextmanager
-def _ignoring_replacements() -> Iterator[None]:
-    """Run every git child of the block with replacement objects off (`GIT_NO_REPLACE_OBJECTS=1`).
+def _proof_git_env() -> Iterator[None]:
+    """Give each git child that `run_command` starts in the block `PROOF_GIT_ENV` (replacement objects off).
 
     `refs/replace` sits in the repository a card's worktree shares, and the implementer writes there, so a
-    proof that reads GitHub's main by sha must not read it through a replacement. The queue lock makes the
-    runner single-threaded; the variable is put back when the block ends.
+    proof that reads GitHub's main by sha must not read it through a replacement. Only the children get the
+    variable, in their own `env=`; `os.environ` stays as it is. A runner that does not start its git
+    commands through `run_command` does not get it.
     """
-    name = "GIT_NO_REPLACE_OBJECTS"
-    before = os.environ.get(name)
-    os.environ[name] = "1"
+    token = _proof_env.set(PROOF_GIT_ENV)
     try:
         yield
     finally:
-        if before is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = before
+        _proof_env.reset(token)
+
+
+def _proof_raw(argv: Sequence[str], stdin: bytes = b"") -> Any:
+    """The `raw` of the proof: `gates.run_bytes` with `PROOF_GIT_ENV` in the child's environment.
+
+    The command check is the gate's own (`gates._allowed`): only `merge-file --object-id -p <T> <B> <M>`
+    and `hash-object --stdin` run; any other command, or one that cannot start, gives exit -1.
+    """
+    from . import gates
+
+    if gates._allowed(argv) is None:
+        return gates.BytesResult(-1, b"")
+    try:
+        done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False,
+                              env={**os.environ, **PROOF_GIT_ENV})
+    except (OSError, subprocess.SubprocessError):
+        return gates.BytesResult(-1, b"")
+    return gates.BytesResult(done.returncode, done.stdout)
 
 
 def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
@@ -1018,7 +1054,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         missing = _fetch_missing(runner, workspace, owner, name, [main, decision.sha])
         if missing is not None:
             return retry("main-fetch-failed", missing or None, "")
-        refusal = gates.tests_refusal(runner, workspace, tests, decision.sha, main=main)
+        refusal = gates.tests_refusal(runner, workspace, tests, decision.sha, main=main, raw=_proof_raw)
         if refusal:
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, refusal])
             return fail_now("tests-changed", REASONS["tests-changed"], "reject")
@@ -1072,7 +1108,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return retry("scan-failed", scan_code, scan_text)
     proved = ""
     if tests:
-        with _ignoring_replacements():
+        with _proof_git_env():
             refused = prove_tests(repo)
         if refused:
             return refused
