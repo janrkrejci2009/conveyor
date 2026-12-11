@@ -44,7 +44,7 @@ Gap: A card's reasoning effort can be set only at creation through Python code o
 
 - Evidence: `hermes_cli/kanban_parser.py` has no reasoning option for `set-model` (`:253-258`), `create` or `edit`. `tools/kanban_tools_schemas.py` and `tools/kanban_tools.py` have no reasoning field. The setter `set_reasoning_effort` (`hermes_cli/kanban_db.py:1479`) and the creation parameter (`:1124`) have no CLI or tool caller.
 - The dashboard HTTP handler is the one caller: `plugins/kanban/dashboard/plugin_api.py:629-630` and `:634-636`. This is a bundled plugin route, not part of `hermes_cli/data/plugin_api.json`.
-- Conveyor workaround: none. conveyor does not manage reasoning effort (`README.md`, "Write a card").
+- Conveyor workaround: none. conveyor does not manage reasoning effort ([cards.md](cards.md#write-a-card)).
 - Smallest upstream change: add a `--reasoning` option to `hermes kanban set-model` and `hermes kanban create`, and a matching `reasoning` field in the `kanban_create` tool schema.
 
 ### 5. No CLI or tool sets a card's skills after creation
@@ -52,7 +52,7 @@ Gap: A card's reasoning effort can be set only at creation through Python code o
 Gap: The skills of an existing card cannot be changed. Skills are fixed when the card is created.
 
 - Evidence: `hermes_cli/kanban_parser.py` defines the `edit` options `--title`, `--body`, `--priority`, `--result` and `--kind` (`:307`) and no skills option. No SQL statement in `hermes_cli/kanban_db.py` updates the `skills` column (search for `skills = ?` returns no match). The agent tool list (`tools/kanban_tools.py:1326-1343`) has no skills setter. Skills are accepted only at creation: `hermes kanban create --skill` (`hermes_cli/kanban.py:371`), `create_task` (`hermes_cli/kanban_db.py:657`) and the `kanban_create` tool (`tools/kanban_tools.py:1170`).
-- Conveyor workaround: conveyor keeps the role skills in each profile's `skills.auto_load` and not on the card. `README.md` ("How the parts fit") says the role lives in the profile, so no card needs a skill change.
+- Conveyor workaround: conveyor keeps the role skills in each profile's `skills.auto_load` and not on the card. [concepts.md](concepts.md#how-the-parts-fit) says the role lives in the profile, so no card needs a skill change.
 - Smallest upstream change: a `hermes kanban set-skills <card> <skill>...` command, or a `--skill` option on `edit`, that writes the same `skills` column that `create` writes.
 
 ### 6. A reviewer that hands a card to a second reviewer becomes the implementer
@@ -87,7 +87,7 @@ Gap: A skill named both in the profile's `skills.auto_load` and in the card's `s
 
 - Evidence: the card skills are rendered into the first user message at `gateway/session_kanban.py:413`, with no `excluded_loaded_names` argument. The parameter exists (`agent/skill_commands.py:860`, `:865`, `:882`) and the CLI passes it, but not the Kanban path. The `auto_load` block is added to the system prompt by `agent/system_prompt.py:332-350` (`_auto_load_parts`), which skips agents with `skip_context_files` set. The Kanban owner agent is built with `skip_context_files=policy.ignore_rules` (`agent/managed_worker.py:452`), so `auto_load` applies unless the policy sets `ignore_rules`.
 - Not executed: the duplicate was derived from these code paths and was not observed in a run.
-- Conveyor workaround: conveyor does not list role skills on cards (`README.md`, "How the parts fit"), so the duplicate does not occur for conveyor roles.
+- Conveyor workaround: conveyor does not list role skills on cards ([concepts.md](concepts.md#how-the-parts-fit)), so the duplicate does not occur for conveyor roles.
 - Smallest upstream change: pass the canonical `auto_load` names as `excluded_loaded_names` in `_run_task_turns` (`gateway/session_kanban.py:413`), or skip card skills already present in the system prompt.
 
 ### 10. User documentation describes dispatcher flags that the code does not send
@@ -106,7 +106,7 @@ Gap: The plugin developer guide says plugin skills are not listed in the system 
 
 - Documentation: `website/docs/developer-guide/plugins/index.md:1452` ("Plugin skills are **not** listed in the system prompt's `<available_skills>` index").
 - Code: `agent/prompt_builder.py:1201` (`_plugin_skill_prompt_rows`, whose docstring says it is the "one path into `<available_skills>`"), called at `:1389`. Rows come from `list_plugin_skill_metadata()` for enabled plugins.
-- Conveyor workaround: conveyor loads its skills by name through `skills.auto_load` (`README.md`, step 3), so it does not depend on the index either way.
+- Conveyor workaround: conveyor loads its skills by name through `skills.auto_load` ([install.md](install.md#steps), step 5), so it does not depend on the index either way.
 - Smallest upstream change: correct `index.md:1452` to match the code, or, if the documented behavior is wanted, filter plugin rows out of `_plugin_skill_prompt_rows`.
 
 ### 12. No Kanban module is in the public plugin API
