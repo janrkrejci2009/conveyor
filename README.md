@@ -278,7 +278,7 @@ Doctor reads configuration files. It does not start a worker, so it cannot see a
 - A call with no reviewer, when the first entry is the worker's own profile, is refused, with a message that tells the operator to set `plugins.entries.conveyor.settings.review_chain` to start with a different profile.
 - A call whose chain lists the worker's own profile anywhere, or lists one reviewer twice, is refused, with a message that names that entry.
 - A call from a profile with the `review` role, from a profile in the chain pinned for the card, or from a profile whose `config.yaml` is missing or cannot be read, is refused.
-- A call that hands over the same commit as the last handoff keeps that handoff's pull request: conveyor adds it when the call has no `metadata.pr`, and refuses a call that names another one.
+- A call that hands over the same commit as the last handoff, a relay, must carry `metadata.pr`. A relay without `metadata.pr` is refused, and so is a call that names another pull request than that handoff.
 - A call whose `task_id` names another card than the worker's own (`HERMES_KANBAN_TASK`) passes unchanged.
 - When a reviewer that is not the last in the chain completes the card with `review_outcome: "approved"`, conveyor returns the card to its implementer and blocks that completion. The implementer's next `kanban_request_review` goes to the next reviewer. The last reviewer's approval completes the card.
 
