@@ -59,6 +59,10 @@ REASONS = {
     "ci-query-failed": "a GitHub read of the pull request, the protection or the checks failed",
     "wrong-base": "the pull request does not target main",
     "pr-closed": "the pull request was closed without a merge",
+    "tests-changed": "the Architect's tests differ at the approved head from the tests commit and from main on GitHub",
+    "tests-unproven": "the card's workspace is missing or is not a git repository, so the Architect's tests were not checked",
+    "main-read-failed": "the read of main on GitHub failed or came back in a shape conveyor does not know",
+    "main-fetch-failed": "the commit of main or of the approved head could not be fetched from GitHub",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -70,6 +74,7 @@ def relay_reason(reviewer: str, sha: str, following: str) -> str:
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
+_GITHUB_SHA = re.compile(r"^[0-9a-f]{40}$")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SECRET = re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 
@@ -836,7 +841,42 @@ def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base:
         return "error"
 
 
+def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
+    """The sha of `main` of the pull request's repository, read on GitHub, or None when the read is unusable."""
+    result = runner(["gh", "api", f"repos/{owner}/{name}/commits/main"])
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None
+    sha = data.get("sha") if isinstance(data, dict) else None
+    return sha if isinstance(sha, str) and _GITHUB_SHA.match(sha) else None
+
+
+def _has_commit(runner: Runner, workspace: str, sha: str) -> bool:
+    return runner(["git", "-C", workspace, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
+
+
+def _fetch_missing(runner: Runner, workspace: str, owner: str, name: str, shas: Sequence[str]) -> Optional[int]:
+    """Fetch each missing commit by sha from the repository's GitHub URL, writing no ref and no FETCH_HEAD.
+
+    Returns None when every commit is present afterwards, else the exit code (0 when the fetch ran but
+    left the commit missing).
+    """
+    for sha in dict.fromkeys(shas):
+        if _has_commit(runner, workspace, sha):
+            continue
+        fetched = runner(["git", "-C", workspace, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                          f"https://github.com/{owner}/{name}.git", sha])
+        if fetched.returncode != 0 or not _has_commit(runner, workspace, sha):
+            return fetched.returncode
+    return None
+
+
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
+    from . import gates  # imported here: gates needs Card from this module
+
     base = queue_dir(root)
 
     def finish(entry: Entry, state: str, extra: Mapping[str, Any]) -> None:
@@ -883,12 +923,19 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return Outcome(entry.board, entry.task_id, "skip", "dry-run" if dry_run else "removed", decision.reason, entry.attempts)
     if decision.outcome == "reject":
         return fail_now(decision.code, decision.reason, "reject")
+    tests = gates.brief_field(card.body, "TESTS")
     if dry_run:
-        return Outcome(entry.board, entry.task_id, "merge", "dry-run",
-                       " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)", entry.attempts)
+        line = " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)"
+        if tests:
+            line += "; tests: not checked (dry-run)"
+        return Outcome(entry.board, entry.task_id, "merge", "dry-run", line, entry.attempts)
 
-    def record_merge(view: View, *, reconciled: bool) -> Outcome:
+    def record_merge(view: View, *, reconciled: bool, tests_check: str = "") -> Outcome:
         done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
+        if not tests:
+            done["tests_check"] = "no-tests-field"
+        elif tests_check:
+            done["tests_check"] = tests_check
         if reconciled:
             done["reconciled"] = True
         if view.commit:
@@ -905,6 +952,24 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("head-changed", REASONS["head-changed"], "reject")
         if view.base != BASE_BRANCH:
             return fail_now("wrong-base", REASONS["wrong-base"], "reject")
+        return None
+
+    def prove_tests(repo: str) -> Optional[Outcome]:
+        """The Architect's tests against main as GitHub holds it now. None when proven, else the outcome."""
+        owner, name = repo.split("/", 1)
+        main = _github_main(runner, owner, name)
+        if main is None:
+            return retry("main-read-failed", None, "")
+        workspace = card.workspace
+        if not workspace or not os.path.isdir(workspace) or not os.path.exists(os.path.join(workspace, ".git")):
+            return fail_now("tests-unproven", REASONS["tests-unproven"], "reject")
+        missing = _fetch_missing(runner, workspace, owner, name, [main, decision.sha])
+        if missing is not None:
+            return retry("main-fetch-failed", missing or None, "")
+        refusal = gates.tests_refusal(runner, workspace, tests, decision.sha, main=main)
+        if refusal:
+            runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, refusal])
+            return fail_now("tests-changed", REASONS["tests-changed"], "reject")
         return None
 
     found = _PR_URL.match(decision.url)
@@ -947,6 +1012,12 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("secret-found", REASONS["secret-found"], "reject", scan_text)
         if scan_verdict == "scan-failed":
             return retry("scan-failed", scan_code, scan_text)
+    proved = ""
+    if tests:
+        refused = prove_tests(repo)
+        if refused:
+            return refused
+        proved = "proven"
     result = runner(gh_command(decision, settings.method))
     if result.returncode != 0:
         if HEAD_CHANGED in result.stderr.lower():
@@ -964,7 +1035,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     wrong = head_or_base_wrong(view)
     if wrong:
         return wrong
-    return record_merge(view, reconciled=False)
+    return record_merge(view, reconciled=False, tests_check=proved)
 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,
