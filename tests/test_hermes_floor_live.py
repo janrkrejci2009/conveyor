@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_c9f74360 on the main of 2026-12-11 (with #16, #17, #19).
 """Acceptance test: acceptance/floor_probe.sh against the real Hermes tag v1.0.0 (card "Piso Hermes 1.0 1/2").
 
 Runs only when CONVEYOR_HERMES_REPO names a Hermes git clone that has the tag v1.0.0; the proof
@@ -66,6 +67,22 @@ def test_every_check_ran_and_passed_and_none_was_skipped(summary):
     for name, check in summary["checks"].items():
         assert check["status"] == "ok", f"{name}: {check}"
     assert summary["result"] == "ok"
+
+
+def test_the_veto_check_proves_the_comment_rewrite_against_the_tags_guard(summary):
+    """Card "Link de PR sem trava 1/1": inside the reviewer's policy a kanban_comment with a pull request URL
+    reaches the final handler rewritten, the tag's respawn-guard regex does not match the body it got, and that
+    regex has the same pattern and flags as conveyor's links.PR_URL_RE."""
+    detail = summary["checks"]["veto"]["detail"]
+    for phrase in ("kanban_comment", "rewritten", "respawn guard", "same pattern and flags"):
+        assert phrase in detail, phrase
+
+
+def test_the_handoff_check_proves_the_comment_rewrite_for_the_implementer(summary):
+    """Same card: inside the implementer's policy, before its handoff, a kanban_comment is rewritten too."""
+    detail = summary["checks"]["handoff"]["detail"]
+    for phrase in ("kanban_comment", "rewritten"):
+        assert phrase in detail, phrase
 
 
 def test_the_throwaway_root_is_removed(probe):
