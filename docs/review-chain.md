@@ -2,6 +2,24 @@
 
 A chain sends one card through several reviewer profiles, one after the other, on the same card. The implementer's handoff pins the chain and the commit, in the handoff run that Hermes stores. Each approval but the last returns the card to the implementer, whose next run relays it to the next reviewer. A return from any reviewer goes back to the implementer. The card is done when the last reviewer approves, and that completion carries the proof that every reviewer approved the same commit in order. No model decides who reviews next.
 
+## The review chain
+
+`review_chain` is a YAML list of reviewer profiles, set in the implementer profile. The hook acts only in a Kanban worker session. With `review_chain` set, in that session:
+
+- A `kanban_request_review` call with no reviewer goes to the chain's next reviewer, the first one on a new commit.
+- A call that names the worker's own profile is refused, with a message that tells the worker what to call instead.
+- A call that names another profile than the next reviewer is refused, with a message that names the next reviewer.
+- A call with no reviewer, when the first entry is the worker's own profile, is refused, with a message that tells the operator to set `plugins.entries.conveyor.settings.review_chain` to start with a different profile.
+- A call whose chain lists the worker's own profile anywhere, or lists one reviewer twice, is refused, with a message that names that entry.
+- A call from a profile with the `review` role, from a profile in the chain pinned for the card, or from a profile whose `config.yaml` is missing or cannot be read, is refused.
+- A call that hands over the same commit as the last handoff keeps that handoff's pull request: conveyor adds it when the call has no `metadata.pr`, and refuses a call that names another one.
+- A call whose `task_id` names another card than the worker's own (`HERMES_KANBAN_TASK`) passes unchanged.
+- When a reviewer that is not the last in the chain completes the card with `review_outcome: "approved"`, conveyor returns the card to its implementer and blocks that completion. The implementer's next `kanban_request_review` goes to the next reviewer. The last reviewer's approval completes the card.
+
+When the implementer profile sets no `review_chain`, a call that names a reviewer counts as a chain of that one reviewer.
+
+A return by any reviewer goes to the implementer. A new `head_sha` at the next handoff starts the chain again at the first reviewer, and the same `head_sha` keeps the approvals already given. To keep a card with one specific reviewer, put `REVIEWER` in the brief. See [Set it up](#set-it-up).
+
 ## Set it up
 
 1. Give every reviewer profile the `review` role, as in the README. Run `hermes conveyor doctor <implementer>` and fix every finding.
