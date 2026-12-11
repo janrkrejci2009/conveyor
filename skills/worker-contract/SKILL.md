@@ -75,7 +75,7 @@ Your final Kanban call carries evidence a reader can check again. Put it in `met
 | Key | Content |
 |---|---|
 | `branch`, `base`, `head_sha` | The card's branch, the base it started from, and `git rev-parse HEAD` at handoff. Leave these out when the card has no repository. |
-| `pr` | The pull request URL, when one exists. |
+| `pr` | The pull request URL, in the form `https://github.com/<owner>/<repo>/pull/<number>`. Required in every handoff with `head_sha`. |
 | `verify` | Each command you ran from `VERIFY`, with its exit code. |
 | `acceptance` | One object per `ACCEPTANCE` criterion: `criterion`, `command` (the proof, run by you on this Mac, with the mock or fake of `FAKES` for what you cannot reach), `exit_code`, and `output` (what it printed). |
 | `not_verified` | Each thing you could not check that is not an `ACCEPTANCE` criterion, with the reason. An empty list when you checked everything. |

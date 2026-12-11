@@ -13,12 +13,18 @@ import re
 import subprocess
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
-from .merge import Card
+from .merge import PR_URL, Card
 
 Git = Callable[[Sequence[str]], Any]
 Raw = Callable[..., Any]
 SHOWN = Callable[[], Optional[Card]]
 BLOCK = "kanban_block"
+NO_PR = ("the handoff has no pull request. Push the card's branch, open the pull request against main, "
+         "and call kanban_request_review again with metadata.pr set to its URL in the exact form "
+         "https://github.com/<owner>/<repo>/pull/<number>.")
+BAD_PR = ("metadata.pr is not a pull request URL in the exact form "
+          "https://github.com/<owner>/<repo>/pull/<number>. Call kanban_request_review again with that URL in "
+          "metadata.pr.")
 SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
 FIELD = re.compile(r"^[\s>*_`#-]*([A-Z][A-Z ]+?)[\s*_`]*:[\s*_]*(.*)$")
 ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
@@ -423,6 +429,11 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git) -> str:
         head = _text(metadata.get("head_sha"))
         if not head:
             return ""
+        pr = _text(metadata.get("pr"))
+        if not pr:
+            return _refuse(NO_PR)
+        if not PR_URL.match(pr):
+            return _refuse(BAD_PR)
         refusal = proof_refusal(metadata, 0)
         if refusal:
             return refusal
