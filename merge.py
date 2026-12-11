@@ -209,7 +209,9 @@ def _utc_now() -> datetime:
 # The environment the merge proof adds to each of its git children. It rides in a context variable, so it
 # reaches the git commands that `run_command` starts on the proof's own thread and context, and never
 # `os.environ`: the merge queue runs on a thread of the dispatcher, which starts processes of its own.
-PROOF_GIT_ENV: Mapping[str, str] = {"GIT_NO_REPLACE_OBJECTS": "1"}
+# Replacement objects off, and the grafts file moved to a path no one can create (a file under
+# `/dev/null`), so neither `refs/replace` nor `info/grafts` of the shared repository rewrites main.
+PROOF_GIT_ENV: Mapping[str, str] = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null/conveyor-no-grafts"}
 _proof_env: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvars.ContextVar("conveyor_proof_env",
                                                                                          default=None)
 
@@ -894,12 +896,12 @@ def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base:
 
 @contextmanager
 def _proof_git_env() -> Iterator[None]:
-    """Give each git child that `run_command` starts in the block `PROOF_GIT_ENV` (replacement objects off).
+    """Give each git child that `run_command` starts in the block `PROOF_GIT_ENV` (no replacements, no grafts).
 
-    `refs/replace` sits in the repository a card's worktree shares, and the implementer writes there, so a
-    proof that reads GitHub's main by sha must not read it through a replacement. Only the children get the
-    variable, in their own `env=`; `os.environ` stays as it is. A runner that does not start its git
-    commands through `run_command` does not get it.
+    `refs/replace` and `info/grafts` sit in the repository a card's worktree shares, and the implementer
+    writes there, so a proof that reads GitHub's main by sha must not read it through a replacement or a
+    graft. Only the children get the variables, in their own `env=`; `os.environ` stays as it is. A runner
+    that does not start its git commands through `run_command` does not get them.
     """
     token = _proof_env.set(PROOF_GIT_ENV)
     try:
