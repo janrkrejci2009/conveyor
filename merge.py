@@ -902,6 +902,10 @@ def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
     return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
 
 
+# Codes that move a request to failed/ without a comment on the card.
+NO_NOTICE_CODES = frozenset({"mirror-failed"})
+
+
 def _notice(runner: Runner, entry: Entry, code: str) -> bool:
     """Comment on the card that the queue stopped, with the fixed text of `code`. Never raises."""
     text = f"merge queue stopped: {code} \u2014 {REASONS[code]}"
@@ -990,10 +994,10 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return Outcome("", path.stem, "reject", "rejected", reason)
 
     def write_failed(failed_entry: Entry, code: str, reason: str) -> None:
-        """The one place that writes failed/ for a readable entry: it comments on the card first."""
+        """The one place that writes failed/ for a readable entry: it comments on the card first, except for NO_NOTICE_CODES."""
         extra: dict[str, Any] = {"code": code, "reason": reason, "failed_at": _stamp(clock)}
         if not dry_run:
-            extra["commented"] = _notice(runner, failed_entry, code)
+            extra["commented"] = False if code in NO_NOTICE_CODES else _notice(runner, failed_entry, code)
         finish(failed_entry, FAILED, extra)
 
     def fail_now(code: str, reason: str, decision: str, stderr: str = "") -> Outcome:
