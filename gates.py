@@ -449,6 +449,6 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git) -> str:
         if not tests:
             return _refuse("the brief has no TESTS field, so there is no commit of the Architect's tests to keep. Post "
                            f"a kanban_comment for the Architect that says so and call {BLOCK}.")
-        return tests_refusal(git, card.workspace, tests, head)
+        return tests_refusal(git, card.workspace, tests, head, local_main=True)
     except Exception:
         return _refuse("conveyor could not check the handoff. Call kanban_request_review again.")

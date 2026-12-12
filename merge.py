@@ -6,6 +6,7 @@ hook runs on the caller's thread with no timeout and no retry.
 
 from __future__ import annotations
 
+import contextvars
 import fcntl
 import json
 import os
@@ -78,6 +79,10 @@ REASONS = {
     "ci-query-failed": "a GitHub read of the pull request, the protection or the checks failed",
     "wrong-base": "the pull request does not target main",
     "pr-closed": "the pull request was closed without a merge",
+    "tests-changed": "the Architect's tests differ at the approved head from the tests commit and from main on GitHub",
+    "tests-unproven": "the card's workspace is missing or is not a git repository, so the Architect's tests were not checked",
+    "main-read-failed": "the read of main on GitHub failed or came back in a shape conveyor does not know",
+    "main-fetch-failed": "the commit of main or of the approved head could not be fetched from GitHub",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -89,6 +94,7 @@ def relay_reason(reviewer: str, sha: str, following: str) -> str:
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
+_GITHUB_SHA = re.compile(r"[0-9a-f]{40}")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SECRET = re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 
@@ -219,9 +225,32 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# The environment the merge proof adds to each of its git children. It rides in a context variable, so it
+# reaches the git commands that `run_command` starts on the proof's own thread and context, and never
+# `os.environ`: the merge queue runs on a thread of the dispatcher, which starts processes of its own.
+# Replacement objects off, and the grafts file moved to a path no one can create (a file under
+# `/dev/null`), so neither `refs/replace` nor `info/grafts` of the shared repository rewrites main.
+PROOF_GIT_ENV: Mapping[str, str] = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null/conveyor-no-grafts"}
+_proof_env: contextvars.ContextVar[Optional[Mapping[str, str]]] = contextvars.ContextVar("conveyor_proof_env",
+                                                                                         default=None)
+
+
+def _child_env(argv: Sequence[str]) -> Optional[dict[str, str]]:
+    """The environment of one child: this process's plus the proof's, for a git child of the proof; else None."""
+    extra = _proof_env.get()
+    if not extra or not argv or argv[0] != "git":
+        return None
+    return {**os.environ, **extra}
+
+
 def run_command(argv: Sequence[str], stdin: Optional[str] = None) -> CommandResult:
+    options: dict[str, Any] = {}
+    env = _child_env(argv)
+    if env is not None:
+        options["env"] = env
     try:
-        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False, input=stdin)
+        done = subprocess.run(list(argv), capture_output=True, text=True, timeout=600, check=False, input=stdin,
+                              **options)
     except FileNotFoundError:
         return CommandResult(127, "", f"command not found: {argv[0]}")
     except subprocess.TimeoutExpired:
@@ -895,7 +924,76 @@ def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base:
         return "error"
 
 
+@contextmanager
+def _proof_git_env() -> Iterator[None]:
+    """Give each git child that `run_command` starts in the block `PROOF_GIT_ENV` (no replacements, no grafts).
+
+    `refs/replace` and `info/grafts` sit in the repository a card's worktree shares, and the implementer
+    writes there, so a proof that reads GitHub's main by sha must not read it through a replacement or a
+    graft. Only the children get the variables, in their own `env=`; `os.environ` stays as it is. A runner
+    that does not start its git commands through `run_command` does not get them.
+    """
+    token = _proof_env.set(PROOF_GIT_ENV)
+    try:
+        yield
+    finally:
+        _proof_env.reset(token)
+
+
+def _proof_raw(argv: Sequence[str], stdin: bytes = b"") -> Any:
+    """The `raw` of the proof: `gates.run_bytes` with `PROOF_GIT_ENV` in the child's environment.
+
+    The command check is the gate's own (`gates._allowed`): only `merge-file --object-id -p <T> <B> <M>`
+    and `hash-object --stdin` run; any other command, or one that cannot start, gives exit -1.
+    """
+    from . import gates
+
+    if gates._allowed(argv) is None:
+        return gates.BytesResult(-1, b"")
+    try:
+        done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False,
+                              env={**os.environ, **PROOF_GIT_ENV})
+    except (OSError, subprocess.SubprocessError):
+        return gates.BytesResult(-1, b"")
+    return gates.BytesResult(done.returncode, done.stdout)
+
+
+def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
+    """The sha of `main` of the pull request's repository, read on GitHub, or None when the read is unusable."""
+    result = runner(["gh", "api", f"repos/{owner}/{name}/commits/main"])
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None
+    sha = data.get("sha") if isinstance(data, dict) else None
+    return sha if isinstance(sha, str) and _GITHUB_SHA.fullmatch(sha) else None
+
+
+def _has_commit(runner: Runner, workspace: str, sha: str) -> bool:
+    return runner(["git", "-C", workspace, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
+
+
+def _fetch_missing(runner: Runner, workspace: str, owner: str, name: str, shas: Sequence[str]) -> Optional[int]:
+    """Fetch each missing commit by sha from the repository's GitHub URL, writing no ref and no FETCH_HEAD.
+
+    Returns None when every commit is present afterwards, else the exit code (0 when the fetch ran but
+    left the commit missing).
+    """
+    for sha in dict.fromkeys(shas):
+        if _has_commit(runner, workspace, sha):
+            continue
+        fetched = runner(["git", "-C", workspace, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                          f"https://github.com/{owner}/{name}.git", sha])
+        if fetched.returncode != 0 or not _has_commit(runner, workspace, sha):
+            return fetched.returncode
+    return None
+
+
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
+    from . import gates  # imported here: gates needs Card from this module
+
     base = queue_dir(root)
 
     def finish(entry: Entry, state: str, extra: Mapping[str, Any]) -> None:
@@ -949,12 +1047,19 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         return Outcome(entry.board, entry.task_id, "skip", "dry-run" if dry_run else "removed", decision.reason, entry.attempts)
     if decision.outcome == "reject":
         return fail_now(decision.code, decision.reason, "reject")
+    tests = gates.brief_field(card.body, "TESTS")
     if dry_run:
-        return Outcome(entry.board, entry.task_id, "merge", "dry-run",
-                       " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)", entry.attempts)
+        line = " ".join(gh_command(decision, settings.method)) + "; ci: not checked (dry-run)"
+        if tests:
+            line += "; tests: not checked (dry-run)"
+        return Outcome(entry.board, entry.task_id, "merge", "dry-run", line, entry.attempts)
 
-    def record_merge(view: View, *, reconciled: bool, ci_policy: str = "") -> Outcome:
+    def record_merge(view: View, *, reconciled: bool, tests_check: str = "", ci_policy: str = "") -> Outcome:
         done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
+        if not tests:
+            done["tests_check"] = "no-tests-field"
+        elif tests_check:
+            done["tests_check"] = tests_check
         if reconciled:
             done["reconciled"] = True
         if ci_policy:
@@ -973,6 +1078,25 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("head-changed", REASONS["head-changed"], "reject")
         if view.base != BASE_BRANCH:
             return fail_now("wrong-base", REASONS["wrong-base"], "reject")
+        return None
+
+    def prove_tests(repo: str) -> Optional[Outcome]:
+        """The Architect's tests against main as GitHub holds it now. None when proven, else the outcome."""
+        owner, name = repo.split("/", 1)
+        main = _github_main(runner, owner, name)
+        if main is None:
+            return retry("main-read-failed", None, "")
+        workspace = card.workspace
+        if (not workspace or not os.path.isdir(workspace)
+                or runner(["git", "-C", workspace, "rev-parse", "--git-dir"]).returncode != 0):
+            return fail_now("tests-unproven", REASONS["tests-unproven"], "reject")
+        missing = _fetch_missing(runner, workspace, owner, name, [main, decision.sha])
+        if missing is not None:
+            return retry("main-fetch-failed", missing or None, "")
+        refusal = gates.tests_refusal(runner, workspace, tests, decision.sha, main=main, raw=_proof_raw)
+        if refusal:
+            runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, refusal])
+            return fail_now("tests-changed", REASONS["tests-changed"], "reject")
         return None
 
     found = PR_URL.match(decision.url)
@@ -1021,6 +1145,13 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("secret-found", REASONS["secret-found"], "reject", scan_text)
         if scan_verdict == "scan-failed":
             return retry("scan-failed", scan_code, scan_text)
+    proved = ""
+    if tests:
+        with _proof_git_env():
+            refused = prove_tests(repo)
+        if refused:
+            return refused
+        proved = "proven"
     result = runner(gh_command(decision, settings.method))
     if result.returncode != 0:
         if HEAD_CHANGED in result.stderr.lower():
@@ -1038,7 +1169,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     wrong = head_or_base_wrong(view)
     if wrong:
         return wrong
-    return record_merge(view, reconciled=False, ci_policy="unprotected" if unprotected else "")
+    return record_merge(view, reconciled=False, tests_check=proved, ci_policy="unprotected" if unprotected else "")
 
 
 def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_command, clock: Clock = _utc_now,

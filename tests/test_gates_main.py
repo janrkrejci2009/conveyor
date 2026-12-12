@@ -1,3 +1,4 @@
+# Frozen again on top of the merge with main 3ec61bb+ (card t_ef11557e).
 """Acceptance tests of "Testes congelados com a main 1/2".
 
 The TESTS gate keeps accepting only the Architect's tests as they were, except for the change that
@@ -597,21 +598,10 @@ def test_15_an_error_on_one_file_keeps_the_refusal_of_another(world):
     assert "could not compute" in message and f"git checkout {world.tests} -- <path>" in message
 
 
-# 16. Card 1 does not turn the exception on in production: the handoff keeps the old rule.
+# 16. Without options the gate keeps the old rule (card 2/2 turns the exception on in the handoff and the merge).
 
 def test_16_without_options_the_gate_keeps_the_old_rule(world):
     m = world.on_main({F: main_bottom()})
     world.publish(m)
     head = world.merge(m)
     assert gates.tests_refusal(runner, str(world.path), world.tests, head) == old_message(world, head, F)
-
-
-def test_16_the_handoff_keeps_the_old_rule(world):
-    m = world.on_main({F: main_bottom()})
-    world.publish(m)
-    head = world.merge(m)
-    body = f"GOAL: x\nACCEPTANCE:\n- one\nTESTS: {world.tests}\nVERIFY: x\n"
-    card = merge.Card(runs=(), task_id="t_1", status="running", workspace=str(world.path), body=body)
-    proof = {"criterion": "one", "command": "true", "exit_code": 0, "output": "ok"}
-    args = {"metadata": {"head_sha": head, "pr": "https://github.com/acme/shop/pull/7", "acceptance": [proof]}}
-    assert gates.handoff_refusal(args, show=lambda: card, git=runner) == old_message(world, head, F)
