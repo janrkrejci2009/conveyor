@@ -16,8 +16,8 @@ def text(name):
     return (ROOT / name).read_text(encoding="utf-8")
 
 
-def test_the_setting_is_named_in_the_readme_the_merge_doc_and_the_changelog():
-    for name in ("README.md", "docs/merge.md", "CHANGELOG.md"):
+def test_the_setting_is_named_in_the_install_doc_the_merge_doc_and_the_changelog():
+    for name in ("docs/install.md", "docs/merge.md", "CHANGELOG.md"):
         assert "merge_unprotected_repos" in text(name), name
 
 

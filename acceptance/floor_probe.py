@@ -559,7 +559,7 @@ class Probe:
         from hermes_cli import kanban_db_connect as kbc
         task = self.state["implementer_run"]
         profile = self.home / "profiles" / IMPLEMENTER
-        metadata = {"head_sha": self.fixture["head"],
+        metadata = {"head_sha": self.fixture["head"], "pr": "https://github.com/acme/shop/pull/1",
                     "acceptance": [{"criterion": CRITERION, "command": "true", "exit_code": 0, "output": "ok"}]}
         args = {"task_id": task.id, "summary": "synthetic handoff", "metadata": metadata}
         chain_file = self.home / "plugin-data" / "conveyor" / "chains" / f"{BOARD}--{task.id}.json"

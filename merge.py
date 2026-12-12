@@ -42,8 +42,27 @@ REVIEW_REQUESTED = "review_requested"
 CHANGES_REQUESTED = "changes_requested"
 RELAY_PREFIX = "conveyor: approved by"
 
-# Entry files store only these fixed texts, never the command's stderr.
+# Entry files and the card notice carry only these fixed texts, never the command's stderr or a received value.
 REASONS = {
+    "card-mismatch": "the card Kanban showed is not the queued card",
+    "not-done": "the card is not done",
+    "no-completed-run": "the card has no completed run",
+    "run-mismatch": "the queued run is not the last completed run of the card",
+    "no-worker-evidence": "the last completed run was not executed by a dispatched worker",
+    "not-reviewer": "the profile that completed the card does not have review as its one role",
+    "not-approved": "the last completion is not an approval",
+    "approved-sha-missing": "the approval has no approved_head_sha",
+    "approved-sha-malformed": "the approved_head_sha of the approval is not a 40-character hex string",
+    "no-handoff": "no implementer handoff carries conveyor_required",
+    "handoff-after-approval": "the implementer's handoff came after the approval",
+    "chain-incomplete": ("the approvals do not show every reviewer of the required chain approving the handed-off "
+                         "commit in order"),
+    "head-sha-malformed": "the head_sha of the implementer's handoff is not a 40-character hex string",
+    "sha-mismatch": "the approved commit differs from the handed-off commit",
+    "no-pr": "the implementer's handoff has no pull request in metadata.pr",
+    "bad-pr-url": "the pull request of the implementer's handoff is not a GitHub pull request URL",
+    "repo-not-allowed": "the repository of the pull request is not in merge_repos",
+    "plan-review": "the card has no valid plan review",
     "gh-failed": "gh pr merge failed",
     "gh-timeout": "gh pr merge timed out",
     "view-failed": "gh pr view failed after the merge call",
@@ -74,7 +93,7 @@ def relay_reason(reviewer: str, sha: str, following: str) -> str:
     return f"{RELAY_PREFIX} {reviewer} at {sha}; the implementer hands the card to {following}"
 
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-_PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
+PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)$")
 _GITHUB_SHA = re.compile(r"[0-9a-f]{40}")
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SECRET = re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
@@ -447,7 +466,7 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
 
     if card.task_id != task_id:
         return reject("card-mismatch", "task.id differs from the queued task id")
-    if not any(_text(run.metadata.get("pr")) for run in card.runs):
+    if not any(_text(run.metadata.get("pr")) for run in card.runs) and required_handoff(card.runs) is None:
         return Decision("skip", "the card has no pull request")
     if card.status != "done":
         return reject("not-done", "task.status is not `done`")
@@ -484,7 +503,9 @@ def decide(card: Card, settings: MergeSettings, roles: Callable[[str], Sequence[
     if not _chain_complete(last.metadata.get(CHAIN_PROOF), required, last.profile) \
             or not _relayed(card, required, approval_index):
         return reject("chain-incomplete", CHAIN_INCOMPLETE)
-    found = _PR_URL.match(url)
+    if not url:
+        return reject("no-pr", REASONS["no-pr"])
+    found = PR_URL.match(url)
     if not found:
         return reject("bad-pr-url", "pr is not a https://github.com/<owner>/<repo>/pull/<number> URL")
     repo = f"{found.group(1)}/{found.group(2)}"
@@ -864,7 +885,7 @@ def _parse_stamp(text: str) -> Optional[datetime]:
 
 def _delete_branch(runner: Runner, url: str, view: View) -> bool:
     """Never raises and never changes the merge outcome."""
-    found = _PR_URL.match(url)
+    found = PR_URL.match(url)
     segments = view.head.split("/")
     if not found or not view.head or not view.same_repo or view.head == view.base:
         return False
@@ -882,11 +903,20 @@ def _comment(runner: Runner, entry: Entry, url: str, view: View) -> bool:
     return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
 
 
-def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str) -> str:
+def _notice(runner: Runner, entry: Entry, code: str) -> bool:
+    """Comment on the card that the queue stopped, with the fixed text of `code`. Never raises."""
+    text = f"merge queue stopped: {code} \u2014 {REASONS[code]}"
+    try:
+        return runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, text]).returncode == 0
+    except Exception:
+        return False
+
+
+def _sync_checkout(runner: Runner, entry: Entry, workspace: str, url: str, base: str, root: Path) -> str:
     """Move the local checkout to the merged base. Returns the status it records; never raises."""
     try:
-        found = _PR_URL.match(url)
-        result = checkout.sync(lambda argv: runner(argv), workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base)
+        found = PR_URL.match(url)
+        result = checkout.sync(workspace, f"{found.group(1)}/{found.group(2)}" if found else "", base, root=root)
         if result.detail and not result.ok:
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, result.detail])
         return result.status
@@ -980,8 +1010,15 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         finish(broken, FAILED, {"code": "unreadable-entry", "reason": reason, "failed_at": _stamp(clock)})
         return Outcome("", path.stem, "reject", "rejected", reason)
 
+    def write_failed(failed_entry: Entry, code: str, reason: str) -> None:
+        """The one place that writes failed/ for a readable entry: it comments on the card first."""
+        extra: dict[str, Any] = {"code": code, "reason": reason, "failed_at": _stamp(clock)}
+        if not dry_run:
+            extra["commented"] = _notice(runner, failed_entry, code)
+        finish(failed_entry, FAILED, extra)
+
     def fail_now(code: str, reason: str, decision: str, stderr: str = "") -> Outcome:
-        finish(entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+        write_failed(entry, code, reason)
         action = "dry-run" if dry_run else "rejected"
         return Outcome(entry.board, entry.task_id, decision, action, reason, entry.attempts, clean_error(stderr))
 
@@ -990,7 +1027,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         shown = clean_error(stderr)
         if failed_entry.attempts >= settings.max_attempts:
             reason = REASONS[code] + (f" with exit code {exit_code}" if exit_code is not None else "")
-            finish(failed_entry, FAILED, {"code": code, "reason": reason, "failed_at": _stamp(clock)})
+            write_failed(failed_entry, code, reason)
             return Outcome(entry.board, entry.task_id, "merge", "failed", code, failed_entry.attempts, shown)
         if not dry_run:
             _write_atomic(path, _entry_data(failed_entry))
@@ -1032,7 +1069,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         done["branch_deleted"] = settings.delete_branch and _delete_branch(runner, decision.url, view)
         done["commented"] = _comment(runner, entry, decision.url, view)
         if card.workspace and view.base:
-            done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base)
+            done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base, root)
         finish(entry, DONE, done)
         return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
@@ -1062,7 +1099,7 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return fail_now("tests-changed", REASONS["tests-changed"], "reject")
         return None
 
-    found = _PR_URL.match(decision.url)
+    found = PR_URL.match(decision.url)
     repo = f"{found.group(1)}/{found.group(2)}" if found else ""
     before = _view(runner, decision.url)
     if before.status == "view-failed" or not (before.state and before.head_sha and before.base):

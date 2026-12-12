@@ -375,7 +375,7 @@ def test_7_an_already_merged_pull_request_is_reconciled_without_the_proof(world,
 def handoff(repo, head):
     card = merge.Card(runs=(), task_id="t_1", status="running", workspace=str(repo.ws), body=body(repo.tests))
     proof = {"criterion": "one", "command": "true", "exit_code": 0, "output": "ok"}
-    args = {"metadata": {"head_sha": head, "acceptance": [proof]}}
+    args = {"metadata": {"head_sha": head, "acceptance": [proof], "pr": "https://github.com/acme/shop/pull/7"}}
     return gates.handoff_refusal(args, show=lambda: card, git=merge.run_command)
 
 

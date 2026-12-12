@@ -151,10 +151,20 @@ def test_3_every_git_child_of_the_proof_gets_the_option(world, tmp_path, monkeyp
     assert any(repo.tests in " ".join(argv) for argv, _ in proof)
     missing = [" ".join(argv) for argv, env in proof if env is None or env.get(NAME) != "1"]
     assert missing == []
+    # The checkout's own git children (safegit) build a minimal environment of their own, which carries the option
+    # by design; only a child that got it from the proof's environment (no safegit config) is a leak.
     outside = [" ".join(argv) for kind, argv, env in log[:marks[0]] + log[marks[1] + 1:]
-               if kind == "git" and env is not None and NAME in env]
+               if kind == "git" and env is not None and NAME in env and "GIT_CONFIG_COUNT" not in env]
     assert outside == []
     assert probe() == "-"
+
+
+def test_3_a_git_child_outside_the_proof_gets_no_environment_of_its_own():
+    assert merge._child_env(["git", "status"]) is None
+    with merge._proof_git_env():
+        assert merge._child_env(["git", "status"])[NAME] == "1"
+        assert merge._child_env(["gh", "api", "x"]) is None
+    assert merge._child_env(["git", "status"]) is None
 
 
 # 4. The proof's byte runner keeps the gate's check of the two allowed binary commands.

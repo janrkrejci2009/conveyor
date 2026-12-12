@@ -188,8 +188,8 @@ def test_the_role_skills_tell_the_worker_to_cite_without_the_url(skill):
     assert SKILL_LINE in (ROOT / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
 
 
-def test_the_readme_discloses_the_rewrite():
-    section = (ROOT / "README.md").read_text(encoding="utf-8").split("## What conveyor does on your machine", 1)[1]
+def test_the_reference_doc_discloses_the_rewrite():
+    section = (ROOT / "docs" / "reference.md").read_text(encoding="utf-8").split("## What conveyor does on your machine", 1)[1]
     section = section.split("\n## ", 1)[0]
     assert DISCLOSURE in section
 

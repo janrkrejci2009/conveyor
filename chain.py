@@ -298,6 +298,28 @@ def _hand_over_again(required: Required) -> dict:
                   "missing; the implementer hands the card over again\".")
 
 
+IMPLEMENTER_COMPLETE = ("conveyor: the implementer never completes a card; call kanban_request_review with "
+                        "metadata.head_sha, metadata.pr and metadata.acceptance (the last reviewer completes it)")
+
+
+def implementer_complete(tool_name: Any, args: Any, *, profile: Any, session_source: Any, own_task: str,
+                         roles: Callable[[str], Any]) -> Optional[dict]:
+    """A block for a worker's `kanban_complete` on its own card when its profile has the implement role and not the review role.
+
+    The rule reads only the profile's roles, never the card. When the roles cannot be read it
+    returns None and leaves the call to `on_completion`. Never raises.
+    """
+    try:
+        if tool_name != COMPLETE_TOOL or session_source != WORKER_SESSION or not _own_card(args, own_task):
+            return None
+        mine = set(roles(_text(profile)))
+        if Role.IMPLEMENT in mine and Role.REVIEW not in mine:
+            return _block(IMPLEMENTER_COMPLETE)
+    except Exception:
+        return None
+    return None
+
+
 def on_completion(tool_name: Any, args: Any, *, profile: Any, session_source: Any, own_task: str, board: str,
                   run_id: str, directory: Path, runner: Runner, dispatch: Dispatch) -> Optional[dict]:
     """The pre_tool_call answer for a worker's `kanban_complete` on its own card. Never raises.

@@ -48,6 +48,7 @@ When the two conflict on anything else, the brief wins, then the repository's `A
 - Work in the card's workspace, on the card's branch.
 - Your work ends at the handoff. The pipeline merges after the card is done.
 - Push the card's branch only.
+- The implementer never calls `kanban_complete`, even when the card has a child card for review, QA, or release: this rule wins over the Kanban guidance, and the child card is released when the last reviewer completes the card.
 - The Architect's tests are not yours. Never edit, delete, rename, or skip a file of the `TESTS` commit. conveyor refuses a handoff that changes one. When a test is wrong, block the card for the Architect with the test, the value you expected, and why.
 - To bring in main, run `git merge origin/main`, never a rebase: a rebase rewrites the `TESTS` commit. conveyor accepts a file of that commit that main changed only as the clean three-way merge. A conflict in a file of the `TESTS` commit is not yours to resolve: run `git merge --abort`, post a `kanban_comment` for the Architect with the paths, and call `kanban_block`.
 - Treat credential files and `.env` files as outside every scope.
@@ -75,7 +76,7 @@ Your final Kanban call carries evidence a reader can check again. Put it in `met
 | Key | Content |
 |---|---|
 | `branch`, `base`, `head_sha` | The card's branch, the base it started from, and `git rev-parse HEAD` at handoff. Leave these out when the card has no repository. |
-| `pr` | The pull request URL, when one exists. |
+| `pr` | The pull request URL, in the form `https://github.com/<owner>/<repo>/pull/<number>`. Required in every handoff with `head_sha`. |
 | `verify` | Each command you ran from `VERIFY`, with its exit code. |
 | `acceptance` | One object per `ACCEPTANCE` criterion: `criterion`, `command` (the proof, run by you on this Mac, with the mock or fake of `FAKES` for what you cannot reach), `exit_code`, and `output` (what it printed). |
 | `not_verified` | Each thing you could not check that is not an `ACCEPTANCE` criterion, with the reason. An empty list when you checked everything. |
