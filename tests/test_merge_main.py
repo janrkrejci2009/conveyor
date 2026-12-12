@@ -1,21 +1,28 @@
-# Frozen again on top of the merge with main 3ec61bb+ (handoff metadata carries "pr").
-"""Acceptance tests of "Testes congelados com a main 2/2".
+# Migrated for "Git blindado na fila 3/3": the proof runs in the queue's mirror (`safegit`), not in the workspace.
+"""Acceptance tests of "Testes congelados com a main 2/2", migrated to the mirror ("Git blindado na fila 3/3").
 
 Before `gh pr merge`, a card with a TESTS field proves the Architect's tests against the main of the
 pull request's repository on GitHub (read with `gh api`), never against the local `origin` ref.
 The handoff turns on the three-way exception with `local_main=True` in the same commit.
 
-The fake runner answers gh, hermes and gitleaks and passes git to a throwaway repository under
-`tmp_path`; it swaps the GitHub URL of the repository for a local bare repository. No real data.
+The fake runner answers gh, hermes and gitleaks; a git command through it is an error. The proof's git runs
+through `safegit.run` in the queue's mirror: the `world` fixture wraps `safegit.run` in a spy (`world.spy`) and
+swaps `mirror.github_url` for a local bare repository and `safegit.NETWORK_PROTOCOL` for "file", as
+tests/test_checkout.py does. The code under test must look `safegit.run` up when it runs, not keep a copy.
+No real data.
 """
 
 import json
+import os
 import subprocess
 
 import pytest
 
-from conveyor import gates, merge
+from conveyor import gates, merge, mirror, safegit
 
+KNOWN_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+FULL_SHA = "[0-9a-f]{40}"
+CURRENT = {}
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
@@ -30,7 +37,40 @@ ACTIONS = 15368
 PROTECTION = json.dumps({"name": "main", "protected": True, "protection": {"required_status_checks": {
     "enforcement_level": "everyone", "checks": [{"context": "test", "app_id": ACTIONS}]}}})
 REVIEW_RUN = 9
-NEW_REASONS = ("tests-changed", "tests-unproven", "main-read-failed", "main-fetch-failed")
+NEW_REASONS = ("tests-changed", "main-read-failed", "mirror-failed")
+GONE_REASONS = ("tests-unproven", "main-fetch-failed")
+
+
+class Spy:
+    """Wraps `safegit.run`: records each call with its env, in the same list as the queue runner's calls.
+
+    `hook(argv, env)` may answer a `safegit.Result` (the call is faked), a list (that argv runs instead) or None.
+    """
+
+    def __init__(self, real):
+        self.real, self.log, self.hook = real, [], None
+
+    def __call__(self, argv, *, env, stdin=None, text=True):
+        argv = list(argv)
+        self.log.append(("safegit", argv, dict(env)))
+        step = self.hook(argv, env) if self.hook else None
+        if isinstance(step, safegit.Result):
+            return step
+        if isinstance(step, list):
+            argv = step
+        return self.real(argv, env=env, stdin=stdin, text=text)
+
+    def calls(self):
+        return [argv for kind, argv, _ in self.log if kind == "safegit"]
+
+
+def mirror_fetches(calls):
+    return [argv for argv in calls if len(argv) > 2 and argv[1].startswith("--git-dir=") and argv[2] == "fetch"]
+
+
+def fetched_shas(calls):
+    import re
+    return {part for argv in mirror_fetches(calls) for part in argv if re.fullmatch(FULL_SHA, part)}
 
 
 def git(cwd, *args):
@@ -139,19 +179,19 @@ def pr_view(state, head):
 class Fake:
     """gh, hermes and gitleaks answered here; git runs for real, with GITHUB swapped for the bare repository."""
 
-    def __init__(self, card, head, bare, main_read, *, before="OPEN", fetch=None):
+    def __init__(self, card, head, bare, main_read, *, before="OPEN"):
         self.card, self.head, self.bare, self.main_read = card, head, str(bare), main_read
-        self.before, self.fetch = before, fetch
+        self.before = before
         self.calls, self.views = [], 0
+        self.spy = CURRENT["spy"]
 
     def __call__(self, argv, stdin=None):
         argv = list(argv)
         self.calls.append(argv)
+        self.spy.log.append(("run", argv, None))
         ok = merge.CommandResult(0, "", "")
         if argv[0] == "git":
-            if "fetch" in argv and self.fetch is not None:
-                return self.fetch
-            return merge.run_command([self.bare if part == GITHUB else part for part in argv], stdin)
+            return merge.CommandResult(1, "", "git through the queue's runner")
         if argv[0] == "gitleaks":
             return ok
         if argv[0] == "hermes":
@@ -185,11 +225,21 @@ class Fake:
         found = [n for n, argv in enumerate(self.calls) if predicate(argv)]
         return found[0] if found else None
 
+    def tindex(self, predicate):
+        """Like `index`, over the queue runner's calls and the mirror's `safegit` calls in the order they ran."""
+        found = [n for n, (_, argv, _) in enumerate(self.spy.log) if predicate(argv)]
+        return found[0] if found else None
+
     def merges(self):
         return [argv for argv in self.calls if argv[:3] == ["gh", "pr", "merge"]]
 
+    def git(self):
+        """git commands that went through the queue's runner: none, the proof uses safegit."""
+        return [argv for argv in self.calls if argv[0] == "git"]
+
     def fetches(self):
-        return [argv for argv in self.calls if argv[0] == "git" and "fetch" in argv]
+        """The fetches of the mirror (`git --git-dir=<mirror> fetch ...`) the queue ran through safegit."""
+        return mirror_fetches(self.spy.calls())
 
 
 def sha_read(sha):
@@ -197,9 +247,21 @@ def sha_read(sha):
 
 
 @pytest.fixture
-def world(home):
+def world(home, tmp_path, monkeypatch):
     home.add("impl", auto_load=IMPLEMENT)
     home.add("rev", auto_load=REVIEW)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("PATH", KNOWN_PATH)
+    for name in [key for key in os.environ if key.startswith("GIT_")]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(mirror, "github_url", lambda owner, name: str(tmp_path / "github.git"))
+    monkeypatch.setattr(safegit, "NETWORK_PROTOCOL", "file")
+    spy = Spy(safegit.run)
+    monkeypatch.setattr(safegit, "run", spy)
+    CURRENT["spy"] = spy
+    home.spy = spy
     return home
 
 
@@ -234,16 +296,17 @@ def test_1_legitimate_main_is_read_on_github_proven_and_merged(world, tmp_path):
     outcome = run(world, fake)
     assert outcome.action == "merged"
     assert fake.merges() == [gh_merge(head)]
-    scan = fake.index(lambda a: a[0] == "gitleaks")
-    read = fake.index(lambda a: a == MAIN_READ)
-    proof = fake.index(lambda a: a[0] == "git" and repo.tests in " ".join(a))
-    done = fake.index(lambda a: a[:3] == ["gh", "pr", "merge"])
-    assert None not in (scan, read, proof, done)
-    assert scan < read < proof < done
-    assert fake.fetches() == []
+    scan = fake.tindex(lambda a: a[0] == "gitleaks")
+    read = fake.tindex(lambda a: a == MAIN_READ)
+    fetch = fake.tindex(lambda a: len(a) > 2 and a[2] == "fetch")
+    proof = fake.tindex(lambda a: a[0] == "git" and repo.tests in " ".join(a))
+    done = fake.tindex(lambda a: a[:3] == ["gh", "pr", "merge"])
+    assert None not in (scan, read, fetch, proof, done)
+    assert scan < read < fetch < proof < done
+    assert fake.git() == []
 
 
-def test_1_github_main_missing_locally_is_fetched_by_sha_without_writing_a_ref(world, tmp_path):
+def test_1_github_main_missing_locally_is_fetched_by_sha_into_the_mirror_only(world, tmp_path):
     repo = Repo(tmp_path)
     m, head = legit(repo)
     repo.push_github(m)
@@ -253,11 +316,9 @@ def test_1_github_main_missing_locally_is_fetched_by_sha_without_writing_a_ref(w
     fake = Fake(card_json(head, repo.ws, repo.tests), head, repo.bare, sha_read(newer))
     outcome = run(world, fake)
     assert outcome.action == "merged"
-    assert fake.fetches() == [["git", "-C", str(repo.ws), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                               GITHUB, newer]]
-    fetch = fake.index(lambda a: a[0] == "git" and "fetch" in a)
-    assert fetch < fake.index(lambda a: a[:3] == ["gh", "pr", "merge"])
-    assert repo.has(newer)
+    assert fetched_shas(world.spy.calls()) == {newer, head}
+    assert fake.tindex(lambda a: len(a) > 2 and a[2] == "fetch") < fake.tindex(lambda a: a[:3] == ["gh", "pr", "merge"])
+    assert not repo.has(newer)
     assert repo.refs() == refs
     assert not (repo.ws / ".git" / "FETCH_HEAD").exists()
 
@@ -304,35 +365,76 @@ def test_3_a_bad_main_read_is_retried(world, tmp_path, answer):
 
 # 4. A failed fetch, or a fetch that still leaves the commit missing, is retried.
 
-@pytest.mark.parametrize("fetch", [merge.CommandResult(128, "", "fatal: fetch stderr"),
-                                   merge.CommandResult(0, "", "")], ids=["fails", "fetches-nothing"])
-def test_4_a_main_that_cannot_be_fetched_is_retried(world, tmp_path, fetch):
+def is_fetch(argv):
+    return len(argv) > 2 and argv[1].startswith("--git-dir=") and argv[2] == "fetch"
+
+
+@pytest.mark.parametrize("kind", ["fails", "fetches-nothing", "head-missing"])
+def test_4_a_main_that_cannot_be_fetched_is_retried_as_mirror_failed(world, tmp_path, kind):
     repo = Repo(tmp_path)
     m, head = legit(repo)
     repo.push_github(m)
     newer = repo.github_only(m, {"README": "newer\n"})
-    fake = Fake(card_json(head, repo.ws, repo.tests), head, repo.bare, sha_read(newer), fetch=fetch)
+    fake = Fake(card_json(head, repo.ws, repo.tests), head, repo.bare, sha_read(newer))
+    if kind == "fails":
+        world.spy.hook = lambda argv, env: safegit.Result(128, "", "fatal: fetch stderr") if is_fetch(argv) else None
+    elif kind == "fetches-nothing":
+        world.spy.hook = lambda argv, env: safegit.Result(0, "", "") if is_fetch(argv) else None
+    else:
+        # git exits 0 but the approved head never reaches the mirror
+        world.spy.hook = lambda argv, env: [part for part in argv if part != head] if is_fetch(argv) else None
     outcome = run(world, fake)
-    assert (outcome.action, outcome.detail) == ("retry", "main-fetch-failed")
-    assert fake.merges() == []
-    assert saved(world.root, "pending")["last_error"] == "main-fetch-failed"
+    assert (outcome.action, outcome.detail) == ("retry", "mirror-failed")
+    assert fake.merges() == [] and fake.git() == []
+    assert saved(world.root, "pending")["last_error"] == "mirror-failed"
+    assert not [a for a in fake.calls if a[0] == "hermes" and "comment" in a]
 
 
-# 5. Without the card's workspace there is no proof and no merge.
+# 5. A card whose workspace is gone, is not a repository or has no path is proven in the mirror all the same.
 
-@pytest.mark.parametrize("kind", ["missing", "not-a-repo"])
-def test_5_no_workspace_rejects_as_tests_unproven(world, tmp_path, kind):
-    repo = Repo(tmp_path)
-    m, head = legit(repo)
+def forged_local_main(repo):
+    """GitHub's main `m` is honest; the head carries a changed test and a forged local origin/main covers it."""
+    m = repo.on_branch("main", repo.base, {F: lines({12: "line 12 main"})})
+    forged = repo.on_branch("forged", m, {F: lines({6: "line 06 forged", 12: "line 12 main"})})
+    head = repo.merge(forged)
+    repo.publish_local(forged)
     repo.push_github(m)
+    return m, head
+
+
+def workspace_of(tmp_path, kind):
+    if kind == "empty-path":
+        return ""
     workspace = tmp_path / "gone"
     if kind == "not-a-repo":
         workspace.mkdir()
-    fake = Fake(card_json(head, workspace, repo.tests), head, repo.bare, sha_read(m))
+    return workspace
+
+
+@pytest.mark.parametrize("kind", ["missing", "not-a-repo", "empty-path"])
+def test_5_a_card_without_a_workspace_is_proven_in_the_mirror_and_merges(world, tmp_path, kind):
+    repo = Repo(tmp_path)
+    m, head = legit(repo)
+    repo.push_github(m)
+    fake = Fake(card_json(head, workspace_of(tmp_path, kind), repo.tests), head, repo.bare, sha_read(m))
+    outcome = run(world, fake)
+    assert outcome.action == "merged"
+    assert fake.merges() == [gh_merge(head)]
+    assert fake.git() == [] and fetched_shas(world.spy.calls()) == {m, head}
+    assert saved(world.root, "done")["tests_check"] == "proven"
+
+
+@pytest.mark.parametrize("kind", ["missing", "not-a-repo", "empty-path"])
+def test_5_a_card_without_a_workspace_gets_the_same_refusal_as_one_with_it(world, tmp_path, kind):
+    repo = Repo(tmp_path)
+    m, head = forged_local_main(repo)
+    fake = Fake(card_json(head, workspace_of(tmp_path, kind), repo.tests), head, repo.bare, sha_read(m))
     outcome = run(world, fake)
     assert outcome.action == "rejected"
-    assert fake.merges() == [] and fake.fetches() == []
-    assert saved(world.root, "failed")["code"] == "tests-unproven"
+    assert fake.merges() == []
+    failed = saved(world.root, "failed")
+    assert (failed["code"], failed["reason"]) == ("tests-changed", merge.REASONS["tests-changed"])
+    assert any(F in a[-1] and repo.tests in a[-1] for a in fake.calls if a[0] == "hermes" and "comment" in a)
 
 
 # 6. A card without a TESTS field merges as today and says so in the done entry.
@@ -407,10 +509,12 @@ def test_9_no_fetch_before_the_merge_names_origin(world, tmp_path):
     run(world, fake)
     done = fake.index(lambda a: a[:3] == ["gh", "pr", "merge"])
     assert done is not None
-    fetches = [a for a in fake.calls[:done] if a[0] == "git" and "fetch" in a]
+    fetches = fake.fetches()
     assert fetches and all("origin" not in part for a in fetches for part in a)
 
 
 def test_9_the_new_reasons_are_fixed_texts():
     for code in NEW_REASONS:
         assert isinstance(merge.REASONS.get(code), str) and merge.REASONS[code]
+    for code in GONE_REASONS:
+        assert code not in merge.REASONS
