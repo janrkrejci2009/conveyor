@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import conveyor
-from conveyor import gates, merge
+from conveyor import gates, merge, safegit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_merge_main import MAIN_READ, Fake, Repo, card_json, legit, run, sha_read, world  # noqa: E402, F401
@@ -93,14 +93,18 @@ def test_1_the_check_finds_each_kind_of_write():
 
 # 2. A process the dispatcher starts while the proof runs does not get the option.
 
-@pytest.mark.parametrize("pause_at", [
-    pytest.param(lambda argv: argv == MAIN_READ, id="main-read"),
-    pytest.param(lambda argv: argv[0] == "git" and argv[-2:] == ["rev-parse", "--git-dir"], id="proof-git"),
-])
-def test_2_an_unrelated_child_never_sees_the_option_while_the_proof_runs(world, tmp_path, monkeypatch, pause_at):
+@pytest.mark.parametrize("where", ["main-read", "mirror-fetch"])
+def test_2_an_unrelated_child_never_sees_the_option_while_the_proof_runs(world, tmp_path, monkeypatch, where):
     monkeypatch.delenv(NAME, raising=False)
     repo, m, head = legit_world(tmp_path)
+    pause_at = (lambda argv: argv == MAIN_READ) if where == "main-read" else (lambda argv: False)
     fake = Paused(card_json(head, repo.ws, repo.tests), head, repo.bare, sha_read(m), pause_at=pause_at)
+    if where == "mirror-fetch":
+        def hold(argv, env):
+            if len(argv) > 2 and argv[1].startswith("--git-dir=") and argv[2] == "fetch" and not fake.reached.is_set():
+                fake.reached.set()
+                assert fake.release.wait(60), "the test never released the merge"
+        world.spy.hook = hold
     outcomes = []
     before = probe()
     thread = conveyor._spawn(lambda: outcomes.append(run(world, fake)))
@@ -145,12 +149,16 @@ def test_3_every_git_child_of_the_proof_gets_the_option(world, tmp_path, monkeyp
     marks = [n for n, (kind, what, _) in enumerate(log) if kind == "mark"]
     assert [log[n][1] for n in marks] == ["read", "merge"]
     proof = [(argv, env) for kind, argv, env in log[marks[0] + 1:marks[1]] if kind == "git"]
-    commands = [" ".join(argv[3:]) for argv, _ in proof]
-    for expected in ("rev-parse --git-dir", "cat-file -e", "merge-file --object-id -p", "hash-object --stdin"):
-        assert any(command.startswith(expected) for command in commands), expected
+    commands = [" ".join(argv) for argv, _ in proof]
+    for expected in ("--is-bare-repository", " fetch ", "cat-file -e", "merge-file --object-id -p", "hash-object --stdin"):
+        assert any(expected in command for command in commands), expected
     assert any(repo.tests in " ".join(argv) for argv, _ in proof)
     missing = [" ".join(argv) for argv, env in proof if env is None or env.get(NAME) != "1"]
     assert missing == []
+    # Every proof child runs in the safegit environment (minimal, with its own config), never in the parent's.
+    unsafe = [" ".join(argv) for argv, env in proof if "GIT_CONFIG_COUNT" not in env or "GH_TOKEN" in env]
+    assert unsafe == []
+    assert not [c for c in commands if str(repo.ws) in c]
     # The checkout's own git children (safegit) build a minimal environment of their own, which carries the option
     # by design; only a child that got it from the proof's environment (no safegit config) is a leak.
     outside = [" ".join(argv) for kind, argv, env in log[:marks[0]] + log[marks[1] + 1:]
@@ -179,6 +187,8 @@ def test_4_the_proofs_byte_runner_keeps_the_allowed_command_check(tmp_path, monk
         return real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setenv("GH_TOKEN", "made-up-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "made-up-token")
     ws = str(repo.ws)
     blob = "a" * 40
     refused = [
@@ -196,3 +206,6 @@ def test_4_the_proofs_byte_runner_keeps_the_allowed_command_check(tmp_path, monk
     expected = real_run(["git", "-C", ws, "hash-object", "--stdin"], input=b"made-up\n", capture_output=True)
     assert done == gates.BytesResult(0, expected.stdout)
     assert len(ran) == 1 and ran[0][1] is not None and ran[0][1].get(NAME) == "1"
+    # The byte runner's child gets the same minimal environment as the other git children of the proof.
+    assert ran[0][1] == safegit.env("none")
+    assert not {"GH_TOKEN", "GITHUB_TOKEN"} & set(ran[0][1])
