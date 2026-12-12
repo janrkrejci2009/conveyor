@@ -1,3 +1,4 @@
+# Frozen again on top of the merge with main 3ec61bb+ (card t_ef11557e).
 """Acceptance tests of "Testes congelados com a main 1/2".
 
 The TESTS gate keeps accepting only the Architect's tests as they were, except for the change that

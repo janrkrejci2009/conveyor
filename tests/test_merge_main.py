@@ -1,3 +1,4 @@
+# Frozen again on top of the merge with main 3ec61bb+ (handoff metadata carries "pr").
 """Acceptance tests of "Testes congelados com a main 2/2".
 
 Before `gh pr merge`, a card with a TESTS field proves the Architect's tests against the main of the
