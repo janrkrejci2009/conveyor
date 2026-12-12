@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
-from . import checkout, doctor
+from . import checkout, doctor, mirror, safegit
 
 PLUGIN = doctor.PLUGIN
 METHODS = ("squash", "merge", "rebase")
@@ -80,9 +80,8 @@ REASONS = {
     "wrong-base": "the pull request does not target main",
     "pr-closed": "the pull request was closed without a merge",
     "tests-changed": "the Architect's tests differ at the approved head from the tests commit and from main on GitHub",
-    "tests-unproven": "the card's workspace is missing or is not a git repository, so the Architect's tests were not checked",
     "main-read-failed": "the read of main on GitHub failed or came back in a shape conveyor does not know",
-    "main-fetch-failed": "the commit of main or of the approved head could not be fetched from GitHub",
+    "mirror-failed": "the queue's mirror could not be trusted or could not fetch the commit of main or of the approved head",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -941,7 +940,7 @@ def _proof_git_env() -> Iterator[None]:
 
 
 def _proof_raw(argv: Sequence[str], stdin: bytes = b"") -> Any:
-    """The `raw` of the proof: `gates.run_bytes` with `PROOF_GIT_ENV` in the child's environment.
+    """The `raw` of the proof: `gates.run_bytes` with the minimal environment of `safegit.env("none")`.
 
     The command check is the gate's own (`gates._allowed`): only `merge-file --object-id -p <T> <B> <M>`
     and `hash-object --stdin` run; any other command, or one that cannot start, gives exit -1.
@@ -952,7 +951,7 @@ def _proof_raw(argv: Sequence[str], stdin: bytes = b"") -> Any:
         return gates.BytesResult(-1, b"")
     try:
         done = subprocess.run(list(argv), input=stdin, capture_output=True, timeout=600, check=False,
-                              env={**os.environ, **PROOF_GIT_ENV})
+                              env=safegit.env("none"))
     except (OSError, subprocess.SubprocessError):
         return gates.BytesResult(-1, b"")
     return gates.BytesResult(done.returncode, done.stdout)
@@ -969,26 +968,6 @@ def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
         return None
     sha = data.get("sha") if isinstance(data, dict) else None
     return sha if isinstance(sha, str) and _GITHUB_SHA.fullmatch(sha) else None
-
-
-def _has_commit(runner: Runner, workspace: str, sha: str) -> bool:
-    return runner(["git", "-C", workspace, "cat-file", "-e", f"{sha}^{{commit}}"]).returncode == 0
-
-
-def _fetch_missing(runner: Runner, workspace: str, owner: str, name: str, shas: Sequence[str]) -> Optional[int]:
-    """Fetch each missing commit by sha from the repository's GitHub URL, writing no ref and no FETCH_HEAD.
-
-    Returns None when every commit is present afterwards, else the exit code (0 when the fetch ran but
-    left the commit missing).
-    """
-    for sha in dict.fromkeys(shas):
-        if _has_commit(runner, workspace, sha):
-            continue
-        fetched = runner(["git", "-C", workspace, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                          f"https://github.com/{owner}/{name}.git", sha])
-        if fetched.returncode != 0 or not _has_commit(runner, workspace, sha):
-            return fetched.returncode
-    return None
 
 
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
@@ -1086,14 +1065,26 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         main = _github_main(runner, owner, name)
         if main is None:
             return retry("main-read-failed", None, "")
-        workspace = card.workspace
-        if (not workspace or not os.path.isdir(workspace)
-                or runner(["git", "-C", workspace, "rev-parse", "--git-dir"]).returncode != 0):
-            return fail_now("tests-unproven", REASONS["tests-unproven"], "reject")
-        missing = _fetch_missing(runner, workspace, owner, name, [main, decision.sha])
-        if missing is not None:
-            return retry("main-fetch-failed", missing or None, "")
-        refusal = gates.tests_refusal(runner, workspace, tests, decision.sha, main=main, raw=_proof_raw)
+        head = decision.sha
+        if not (_GITHUB_SHA.fullmatch(main) and _GITHUB_SHA.fullmatch(head)):
+            return retry("mirror-failed", None, "")
+        place = mirror.ensure(safegit.run, root, owner, name)
+        if place is None:
+            return retry("mirror-failed", None, "")
+        shas = list(dict.fromkeys([main, head]))
+        fetched = mirror.fetch(safegit.run, place, owner, name, shas)
+        if fetched != 0:
+            return retry("mirror-failed", fetched, "")
+        for sha in shas:
+            held = safegit.run(["git", f"--git-dir={place}", "cat-file", "-e", f"{sha}^{{commit}}"],
+                               env=safegit.env("none"))
+            if held.returncode != 0:
+                return retry("mirror-failed", None, "")
+
+        def mirror_git(argv: Sequence[str]) -> Any:
+            return safegit.run(argv, env=safegit.env("none"))
+
+        refusal = gates.tests_refusal(mirror_git, str(place), tests, head, main=main, raw=_proof_raw)
         if refusal:
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, refusal])
             return fail_now("tests-changed", REASONS["tests-changed"], "reject")

@@ -146,6 +146,16 @@ Limits of this path:
 - `ci_probe` reads the default way, with two reads, even for a listed repository, so it does not show the result of the exception path.
 - The exception reads `branches/main` and never the rules. A ruleset on `main` that requires a check is not read on this path, so list only a repository whose `main` has no rules, as on the free plan.
 
+## The Architect's tests
+
+A card with a `TESTS` field is proved against the Architect's tests before `gh pr merge`, after the secret scan. The queue reads the sha of `main` on GitHub (`gh api repos/<owner>/<repo>/commits/main`) and never trusts a local `origin/main`, which the implementer can forge. It then fills the queue's mirror (`plugin-data/conveyor/mirrors/<owner>/<name>.git` under the queue's root, see [The local checkout](#the-local-checkout)) by sha: one fetch of two commits, `main` and the approved head, written as no ref and no `FETCH_HEAD`. Both shas must be 40 lowercase hex characters before any git command runs. The queue checks that both commits are in the mirror, and only then compares the Architect's tests (the clean three-way merge of a file that `main` changed is accepted). Every git command of the proof runs on the mirror with the minimal environment of `safegit` (no token, no hooks, no fsmonitor, no replacement objects, no grafts, protocols off). Nothing runs in the card's workspace or in the repository its worktree shares, so a card with no workspace is proved the same way.
+
+- `tests-changed`: a file of the Architect's tests differs at the approved head. A comment names the file on the card and the request is rejected.
+- `main-read-failed`: the read of `main` on GitHub failed or came back in an unknown shape. Retried.
+- `mirror-failed`: a sha is not 40 lowercase hex characters, the mirror cannot be trusted, the fetch failed, or a commit is missing from the mirror afterwards. Retried, with the exit code of the fetch when it is not zero, and with no comment on the card.
+
+A card without a `TESTS` field never touches the mirror and merges as before. `merge dry-run` and a pull request that is already merged skip the proof.
+
 ## Secret scan
 
 Before `gh pr merge`, the runner runs `gh pr diff <url> --patch` and gives its output to `gitleaks stdin --no-banner --redact --exit-code 2` on standard input. The patch lives in memory only. Nothing of it is written to a file. `--exit-code 2` makes gitleaks exit 2 for a leak, so the runner can tell a leak from a gitleaks error, which exits 1.
@@ -219,6 +229,9 @@ Entry files hold only these fixed codes, plus the `gh` exit code for `gh-failed`
 | `not-merged` | The merge call succeeded but the state was not `MERGED`. Rejected, auto-merge disabled. |
 | `view-failed` | `gh pr view` failed or printed unreadable output after the merge call. Rejected. |
 | `unreadable-entry` | The queue file is not valid. Rejected. |
+| `tests-changed` | A file of the Architect's tests differs at the approved head from the tests commit and from `main` on GitHub. Rejected, with a comment on the card. |
+| `main-read-failed` | The read of `main` on GitHub failed or came back in a shape conveyor does not know. Retried. |
+| `mirror-failed` | The queue's mirror could not be trusted, or could not fetch `main` and the approved head by sha, or a sha is not 40 lowercase hex characters. Retried. |
 | `chain-incomplete` | The last completed run's `metadata.conveyor_chain` does not show every reviewer of the chain that the implementer's handoff requires approving the handed-off commit, in order, the last one being the completing profile. Rejected. |
 | `no-handoff` | No review request carries `conveyor_required` from a profile outside the chain it names. A card with no `review_chain` and no named reviewer, or one handed over before conveyor wrote that key, has none. Rejected. |
 | `no-pr` | The implementer's handoff carries `conveyor_required` but no `metadata.pr`. Rejected, with no `gh` call. A `pr` that is present but is not a GitHub pull request URL is `bad-pr-url`. |
