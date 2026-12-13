@@ -117,6 +117,7 @@ On your machine:
 - It keeps its state in `<hermes root>/plugin-data/conveyor/`, where `<hermes root>` is the Hermes home without a trailing `profiles/<name>`, so every profile reads the same files.
 - Its only network access is `gh` and `git fetch`, from the merge queue, with the `gh` login already on the machine.
 - In a worker session, its hooks read the card read-only before each handoff and completion, and refuse the call when the read fails.
+- In a worker session of a profile with the `implement` or `review` role, a repeated `kanban_block` on the worker's own card does not send that card to `triage`, where nothing in the factory takes a card out: conveyor blocks it with `needs_input` or `capability` instead. [docs/reference.md](docs/reference.md#what-conveyor-does-on-your-machine) says how.
 
 [docs/reference.md](docs/reference.md#what-conveyor-does-on-your-machine) lists every file, command and hook, and [docs/limits.md](docs/limits.md) lists what version 0.1 does not cover.
 
