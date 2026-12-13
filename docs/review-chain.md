@@ -75,7 +75,7 @@ The rules:
 - No reviewer can replace the chain through conveyor: a profile with the review role, a profile in the pinned chain, and a profile whose role cannot be read cannot request review.
 - A return from any reviewer reaches the original implementer, because only the implementer ever calls `kanban_request_review`.
 - The implementer's relay run reads an approval that is already recorded, because the approval is written before the card goes back.
-- Every hook of a worker on its own card reads the card in process, from the board's SQLite file opened read-only, and never through the terminal: a card that cannot be read stops the call, and the worker repeats it.
+- A hook of a worker on its own card that needs the card (the handoff, the return, the completion, and the plan review when it applies) reads the card in process, from the board's SQLite file opened read-only, and never through the terminal: a card that cannot be read stops the call, and the worker repeats it. A call that needs no card, such as a `kanban_comment` by a reviewer outside a plan review, goes through without that read.
 - A completion fails closed: a missing or mismatched chain file, or a completing profile outside the required chain, stops the completion. The merge queue repeats the check against the handoff run and the return runs, so a completion that passed without conveyor is still not merged.
 
 The active-run check reads the card in process, in the shape of the Hermes `show --json` output. That read has no `current_run_id`, so conveyor treats the worker's run (from `HERMES_KANBAN_RUN_ID`) as active when the `runs` list has that id with no `ended_at`. Hermes keeps exactly the active run open.
