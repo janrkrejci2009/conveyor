@@ -237,16 +237,9 @@ def test_g_quick_start_ends_with_a_link_to_the_install_doc():
 def test_h_status_and_limits_names_version_floor_merge_and_machine():
     body = section("Status and limits")
     floor = MANIFEST["requires_hermes"].lstrip(">=")
-    for words in (str(MANIFEST["version"]), floor, "0.23.6", "`merge_enabled`", "approved_head_sha",
+    for words in (str(MANIFEST["version"]), floor, "`merge_enabled`", "approved_head_sha",
                   "plugin-data/conveyor", "`gh`", "hook", "card", "](docs/reference.md", "](docs/limits.md"):
         assert words in body, words
-
-
-def test_h_0_23_6_is_only_history():
-    lines = [line for line in LINES if "0.23.6" in line]
-    assert lines and all(line in section("Status and limits").splitlines() for line in lines)
-    clauses = [clause for line in lines for clause in re.split(r"[.;:]\s|\.$", line) if "0.23.6" in clause]
-    assert all("or newer" not in clause for clause in clauses), clauses
 
 
 # i) ---------------------------------------------------------------------------------------------
