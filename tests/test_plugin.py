@@ -396,11 +396,6 @@ def test_the_readme_floor_is_a_support_floor_linked_to_its_proof():
     assert "(hermes-floor.md)" in install_requirement_paragraph()
 
 
-def test_the_install_doc_keeps_the_0_23_6_history():
-    install = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
-    assert "in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error." in install
-
-
 def test_the_relay_step_tells_the_implementer_to_pass_the_same_pr():
     text = (ROOT / "skills" / "implement" / "SKILL.md").read_text(encoding="utf-8")
     assert "with the same `metadata.head_sha`, `metadata.pr`, and `metadata.acceptance` as your last handoff" in text

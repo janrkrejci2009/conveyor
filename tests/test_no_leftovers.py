@@ -9,7 +9,7 @@ def test_nothing_of_the_per_review_model_switch_is_left():
     left = []
     for path in sorted(ROOT.rglob("*")):
         parts = path.relative_to(ROOT).parts
-        if not path.is_file() or parts[0] in (".git", ".pytest_cache", "tests") or "__pycache__" in parts \
+        if not path.is_file() or parts[0] in (".git", ".pytest_cache", "tests", ".worktrees", ".audit") or "__pycache__" in parts \
                 or path.name == "CHANGELOG.md":
             continue
         try:

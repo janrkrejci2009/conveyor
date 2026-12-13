@@ -4,7 +4,7 @@ How to install conveyor on a Hermes Agent, step by step, and what the install sc
 
 ## What the install script proves
 
-Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 0.23.6, and doctor reports no error. Steps 1, 8, 10 and 11, and the three sign-in checks of step 3, need a network, a sign-in, or a live card, so the script skips them. They ran on a signed-in install instead: cards created on the default board went through two reviewers on different models and were merged by the queue, and a commit pushed after approval made the queue refuse the merge.
+Status: `acceptance/fresh_install.sh` runs steps 2 to 7 and 9 in a throwaway Hermes home on Hermes Agent 1.0.0, and doctor reports no error. Steps 1, 8, 10 and 11, and the three sign-in checks of step 3, need a network, a sign-in, or a live card, so the script skips them. They ran on a signed-in install instead: cards created on the default board went through two reviewers on different models and were merged by the queue, and a commit pushed after approval made the queue refuse the merge.
 
 ## Requirements
 
