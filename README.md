@@ -108,7 +108,7 @@ The full install, with the sign-in check, the output of each step and the option
 
 ## Status and limits
 
-Version 0.1.0 is the first version and is not published yet. It needs Hermes Agent 1.0.0 or newer. `acceptance/fresh_install.sh` first proved install steps 2 to 7 and 9 on Hermes Agent 0.23.6, an older release kept here as history only. Cards on a signed-in install went through two reviewers on different models and were merged by the queue, and a commit pushed after approval made the queue refuse the merge.
+Version 0.1.0 is the first version and is not published yet. It needs Hermes Agent 1.0.0 or newer. `acceptance/fresh_install.sh` proved install steps 2 to 7 and 9 on Hermes Agent 1.0.0, with doctor reporting no error. Cards on a signed-in install went through two reviewers on different models and were merged by the queue, and a commit pushed after approval made the queue refuse the merge.
 
 conveyor merges only when you set `merge_enabled` and list the repository. Otherwise the last reviewer records `approved_head_sha`, and you merge that commit yourself.
 
@@ -117,6 +117,7 @@ On your machine:
 - It keeps its state in `<hermes root>/plugin-data/conveyor/`, where `<hermes root>` is the Hermes home without a trailing `profiles/<name>`, so every profile reads the same files.
 - Its only network access is `gh` and `git fetch`, from the merge queue, with the `gh` login already on the machine.
 - In a worker session, its hooks read the card read-only before each handoff and completion, and refuse the call when the read fails.
+- In a worker session of a profile with the `implement` or `review` role, a repeated `kanban_block` on the worker's own card does not send that card to `triage`, where nothing in the factory takes a card out: conveyor blocks it with `needs_input` or `capability` instead. [docs/reference.md](docs/reference.md#what-conveyor-does-on-your-machine) says how.
 
 [docs/reference.md](docs/reference.md#what-conveyor-does-on-your-machine) lists every file, command and hook, and [docs/limits.md](docs/limits.md) lists what version 0.1 does not cover.
 
