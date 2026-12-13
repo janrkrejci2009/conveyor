@@ -38,6 +38,7 @@ hermes config set plugins.entries.conveyor.settings.plan_review '{"reviewer": "p
 - `reviewer` is the profile that runs both rounds.
 - `author_family` is the family of the model that writes the plan: `anthropic`, `openai` or `google`. The rounds must run on a model of another family.
 - An absent key changes nothing. An invalid value refuses every card of the profile.
+- `hermes conveyor doctor` reads the `plan_review` key of the profile but does not check it: it reports no finding for an invalid value, so the first sign of one is a refused card.
 
 Turn it on only after the cards already in flight for that profile finish. From then on, a card without the `PLAN REVIEW` line and without receipts is barred.
 
