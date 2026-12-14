@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -58,6 +59,8 @@ class ProfileFacts:
     families: Any = None
     judge_families: Any = None
     lineage: Any = None
+    fallback_providers: Any = None
+    auxiliary: Any = None
 
 
 def qualified(skill: str) -> str:
@@ -236,6 +239,8 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         families=settings["families"] if isinstance(settings, dict) and "families" in settings else None,
         judge_families=settings["judge_families"] if isinstance(settings, dict) and "judge_families" in settings else None,
         lineage=settings["lineage"] if isinstance(settings, dict) and "lineage" in settings else None,
+        fallback_providers=_section(config, "fallback_providers"),
+        auxiliary=_section(config, "auxiliary"),
     )
 
 
@@ -274,12 +279,159 @@ class Report:
         return not any(finding.level is Level.ERROR for finding in self.findings)
 
 
+# --- The family rule for the implementer's lineage ---------------------------------------------------
+
+SAFE_PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+UNSET_PROVIDERS = frozenset({"", "auto", "main"})
+
+
+def _lineage_parts(facts: ProfileFacts) -> tuple[list[str], str]:
+    """(profiles, plan reviewer name) of the `lineage` setting. Anything not well formed counts as absent."""
+    lineage = facts.lineage if isinstance(facts.lineage, dict) else {}
+    listed = lineage.get("profiles")
+    profiles = [item.strip() for item in listed if isinstance(item, str) and item.strip()] if isinstance(listed, list) else []
+    reviewer = lineage.get("plan_reviewer")
+    if not (isinstance(reviewer, str) and reviewer.strip()) and isinstance(facts.plan_review, dict):
+        reviewer = facts.plan_review.get("reviewer")
+    return profiles, reviewer.strip() if isinstance(reviewer, str) else ""
+
+
+def lineage_names(facts: ProfileFacts) -> list[str]:
+    """Every profile the lineage check reads for this implementer: the listed ones and the plan reviewer."""
+    if facts.lineage is None:
+        return []
+    profiles, reviewer = _lineage_parts(facts)
+    return profiles + ([reviewer] if reviewer else [])
+
+
+def _label(name: str) -> str:
+    return name if SAFE_PROFILE.fullmatch(name) else "(invalid profile name)"
+
+
+def _attempts(facts: ProfileFacts) -> tuple[list[tuple[Any, Any]], list[tuple[Any, Any]], bool]:
+    """((provider, model) of model.default, those of fallback and auxiliary, a malformed entry was found)."""
+    main = [(facts.provider, facts.model)]
+    extra: list[tuple[Any, Any]] = []
+    malformed = False
+    fallbacks = facts.fallback_providers
+    if fallbacks is not None and not isinstance(fallbacks, list):
+        malformed = True
+    for entry in fallbacks if isinstance(fallbacks, list) else []:
+        if isinstance(entry, dict):
+            extra.append((entry.get("provider"), entry.get("model")))
+        else:
+            malformed = True
+    tasks = facts.auxiliary
+    if tasks is not None and not isinstance(tasks, dict):
+        malformed = True
+    for entry in tasks.values() if isinstance(tasks, dict) else []:
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            malformed = True
+            continue
+        provider, model = entry.get("provider"), entry.get("model")
+        unset_provider = provider is None or (isinstance(provider, str) and provider.strip().lower() in UNSET_PROVIDERS)
+        unset_model = model is None or (isinstance(model, str) and not model.strip())
+        if not (unset_provider and unset_model):
+            extra.append((provider, model))
+    return main, extra, malformed
+
+
+def check_lineage(facts: ProfileFacts, members: Mapping[str, ProfileFacts]) -> list[Finding]:
+    """Findings for the family rule of an implementer profile. `members` maps each name of `lineage_names`.
+
+    Without `lineage` there is nothing to check. Messages hold profile names and codes, never a setting value.
+    """
+    from .plan_review import DEFAULT_FAMILIES, Refused, family
+
+    if facts.lineage is None:
+        return []
+    found: list[Finding] = []
+    seen: set[tuple[str, str]] = set()
+
+    def error(code: str, who: str, message: str) -> None:
+        if (code, who.lower()) not in seen:
+            seen.add((code, who.lower()))
+            found.append(Finding(Level.ERROR, code, message))
+
+    try:
+        family("", "", facts.families)
+    except Refused:
+        return [Finding(Level.ERROR, "families-invalida",
+                        "The families setting is not a mapping of family names to providers and model_prefixes lists, "
+                        "so no family can be told. Fix `plugins.entries.conveyor.settings.families`.")]
+    names = set(facts.families if isinstance(facts.families, dict) else DEFAULT_FAMILIES)
+    judges = facts.judge_families
+    if judges is not None and not (isinstance(judges, list) and all(isinstance(item, str) and item in names for item in judges)):
+        return [Finding(Level.ERROR, "judge-families-invalida",
+                        "The judge_families setting is not a list of names that are keys of the families setting. "
+                        "Fix `plugins.entries.conveyor.settings.judge_families`.")]
+
+    def read(name: str) -> Optional[ProfileFacts]:
+        member = members.get(name)
+        if member is None or not member.config_found:
+            error("linhagem-sem-config", name,
+                  f"The lineage names profile `{_label(name)}`, and no profile with that name has a config.yaml.")
+            return None
+        return member
+
+    own = family(facts.provider, facts.model, facts.families)
+    if not own:
+        return [Finding(Level.ERROR, "familia-desconhecida",
+                        f"The model of this profile, `{_label(facts.name)}`, belongs to no family of the families setting, "
+                        "so the lineage cannot be checked.")]
+
+    profiles, reviewer = _lineage_parts(facts)
+    for name in profiles:
+        member = read(name)
+        if member is None:
+            continue
+        main, extra, malformed = _attempts(member)
+        kinds = [family(provider, model, facts.families) for provider, model in main + extra]
+        if malformed or not all(kinds):
+            error("familia-desconhecida", name,
+                  f"The model, fallback_providers or auxiliary of profile `{_label(name)}` has an entry that belongs to no family of the families setting.")
+            continue
+        if kinds[0] != own:
+            error("linhagem-familias-diferentes", name,
+                  f"The model of lineage profile `{_label(name)}` is in another family than the implementer's. The lineage runs in one family.")
+        if any(kind != own for kind in kinds[1:]):
+            error("fallback-fora-da-familia", name,
+                  f"fallback_providers or auxiliary of lineage profile `{_label(name)}` has an entry outside the lineage family. Remove it, or leave the list empty.")
+
+    if not reviewer:
+        found.append(Finding(Level.WARNING, "plan-reviewer-nao-definido",
+                             "No plan reviewer is set. Set `lineage.plan_reviewer`, or the reviewer of `plan_review`."))
+        return found
+    member = read(reviewer)
+    if member is None:
+        return found
+    kind = family(member.provider, member.model, facts.families)
+    if not kind:
+        error("familia-desconhecida", reviewer,
+              f"The model of plan reviewer `{_label(reviewer)}` belongs to no family of the families setting.")
+        return found
+    if kind not in (judges or []):
+        error("plan-reviewer-fora-de-judge", reviewer,
+              f"Plan reviewer `{_label(reviewer)}` is in a family that judge_families does not list.")
+    if kind == own:
+        error("plan-reviewer-na-linhagem", reviewer,
+              f"Plan reviewer `{_label(reviewer)}` is in the lineage family. It would judge its own family.")
+    return found
+
+
 def run(root: Path, names: list[str]) -> list[Report]:
     reports = []
     for name in names or role_profiles(root):
         facts = read_profile(root, name)
         reviewers = [read_profile(root, entry) for entry in facts.review_chain]
-        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(check_profile(facts, reviewers))))
+        findings = check_profile(facts, reviewers)
+        if facts.config_found and roles_of(facts) == [Role.IMPLEMENT]:
+            members = {entry: read_profile(root, entry) if SAFE_PROFILE.fullmatch(entry) else ProfileFacts(name=entry, config_found=False)
+                       for entry in lineage_names(facts)}
+            findings += check_lineage(facts, members)
+        reports.append(Report(name, tuple(role.value for role in roles_of(facts)), tuple(findings)))
     return reports
 
 
