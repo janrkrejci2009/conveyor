@@ -483,22 +483,28 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return _refuse(NO_PR)
         if not PR_URL.match(pr):
             return _refuse(BAD_PR)
-        refusal = proof_refusal(metadata, 0)
-        if refusal:
-            return refusal
+        mode = modes.modo(v31, PIECE)
+        if not (mode == modes.ON and metadata.get("acceptance") == []):
+            # With the piece on, an empty list waits for the card: the refusal then names the criteria and the 0 proofs.
+            refusal = proof_refusal(metadata, 0)
+            if refusal:
+                return refusal
         card = show()
         if card is None:
             return _refuse("conveyor could not read the card, so it did not check the handoff. Call "
                            "kanban_request_review again.")
-        mode = modes.modo(v31, PIECE)
+        raw = card.raw_body or card.body  # the v2 count reads the body unstripped: a stripped indent would hide a header
         expected = criteria(card.body)
         if mode == modes.ON:
             try:
-                expected = criteria_v2(card.body)
+                expected = criteria_v2(raw)
             except secao.CriterioIlegivel:
                 return _unreadable_refusal()
+            proofs = metadata.get("acceptance")
+            if expected and isinstance(proofs, list) and not proofs:
+                return _count_refusal(len(expected), 0)
         elif mode == modes.SHADOW:
-            _shadow(root, v31, card, head, metadata, card.body)
+            _shadow(root, v31, card, head, metadata, raw)
         refusal = proof_refusal(metadata, len(expected), expected)
         if refusal:
             return refusal

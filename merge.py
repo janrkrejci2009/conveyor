@@ -137,6 +137,7 @@ class Card:
     events: tuple[Event, ...] = ()
     workspace: str = ""
     body: str = ""
+    raw_body: str = ""  # the body as the card holds it, not stripped; the ACCEPTANCE v2 count reads it
 
 
 @dataclass(frozen=True)
@@ -380,7 +381,7 @@ def parse_card(text: str) -> Card:
                    for item in data.get("events") or [] if isinstance(item, dict))
     task = data.get("task") if isinstance(data.get("task"), dict) else {}
     return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events, _text(task.get("workspace_path")),
-                _text(task.get("body")))
+                _text(task.get("body")), task.get("body") if isinstance(task.get("body"), str) else "")
 
 
 def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
@@ -996,11 +997,12 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
         required = required_handoff(card.runs)
         proofs = card.runs[required.index].metadata.get("acceptance") if required else None
         proved = len(proofs) if isinstance(proofs, list) else 0
-        if not card.body.strip():
+        body = card.raw_body or card.body
+        if not body.strip():
             found.append("leitura-falhou" if shadow else "acceptance-ilegivel")
         else:
             try:
-                items = gates.criteria_v2(card.body)
+                items = gates.criteria_v2(body)
             except gates.secao.CriterioIlegivel:
                 items = []
             if not items:
@@ -1008,7 +1010,7 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
             else:
                 if proved != len(items):
                     found.append("acceptance-diverge")
-                if shadow and len(gates.criteria(card.body)) != len(items):
+                if shadow and len(gates.criteria(body)) != len(items):
                     found.append("contagem-v1-v2")
     except Exception:
         found = ["leitura-falhou" if shadow else "acceptance-ilegivel"]

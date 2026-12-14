@@ -79,3 +79,34 @@ def test_handoff_shadow_never_refuses_for_a_missing_acceptance_section(repo, tmp
     body = "GOAL: g\nSCOPE: s\nFAKES: none\nTESTS: abc1234\nVERIFY: v\n"
     assert gate.call(repo, body, 1, "shadow", tmp_path)[0] == ""
     assert [line["codigo"] for line in gate.shadow_lines(tmp_path)] == ["acceptance-diverge"]
+
+
+INDENTED_HEADER = "    ACCEPTANCE:\n- synthetic criterion\nFAKES: None\nVERIFY: v\n"
+
+
+def test_merge_on_an_indented_header_at_the_start_of_the_body_is_unreadable_not_green(world):
+    outcome, fake = mg.run(world, INDENTED_HEADER, 1, "on")
+    mg.refused(world, outcome, fake, "acceptance-ilegivel", mg.ILEGIVEL)
+
+
+def test_merge_shadow_an_indented_header_at_the_start_of_the_body_writes_a_line_and_merges(world):
+    outcome, _ = mg.run(world, INDENTED_HEADER, 1, "shadow")
+    assert outcome.action == "merged"
+    assert [line["codigo"] for line in mg.shadow_lines(world.root)] == ["acceptance-ilegivel"]
+
+
+def test_handoff_on_an_indented_header_at_the_start_of_the_body_is_refused(repo, tmp_path):
+    body = INDENTED_HEADER.replace("VERIFY: v", "TESTS: abc1234\nVERIFY: v")
+    message, _ = gate.call(repo, body, 1, "on", tmp_path)
+    assert message.startswith("conveyor:") and "ACCEPTANCE" in message
+
+
+def test_handoff_on_an_empty_proof_list_names_the_criteria_and_the_zero_proofs(repo, tmp_path):
+    message, _ = gate.call(repo, gate.brief(gate.PLAIN2), 0, "on", tmp_path)
+    assert message.startswith("conveyor:") and "2 ACCEPTANCE criteria" in message and "proves 0" in message
+
+
+@pytest.mark.parametrize("mode", [None, "off", "shadow"])
+def test_handoff_without_the_piece_on_keeps_the_no_proof_refusal_for_an_empty_list(repo, tmp_path, mode):
+    message, _ = gate.call(repo, gate.brief(gate.PLAIN2), 0, mode, tmp_path)
+    assert message.startswith("conveyor:") and "no proof" in message
