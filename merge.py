@@ -85,6 +85,8 @@ REASONS = {
     "toca-github": "The pull request changes the workflows folder of GitHub; a human decides.",
     "workflow-diferente": "The workflows folder of the pull request is not the one of main; a human decides.",
     "leitura-falhou": "The guard could not read the commits of the pull request in the mirror, or the answer cannot be trusted.",
+    "toca-superficie": "The pull request changes the frozen test setup after the Architect's tests commit; a human decides.",
+    "toca-verificador": "The pull request changes the criteria verifier script; a human decides.",
     "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
     "acceptance-ilegivel": "O ACCEPTANCE do card não pôde ser lido com segurança.",
 }
@@ -1056,11 +1058,11 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
 
 
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool,
-            guard_cache: Optional[dict[tuple[str, str, str], str]] = None) -> Outcome:
+            guard_cache: Optional[dict[tuple[str, ...], str]] = None) -> Outcome:
     from . import gates  # imported here: gates needs Card from this module
 
     base = queue_dir(root)
-    cache = guard_cache if guard_cache is not None else {}  # (repo, head, main) -> answer of guard.inspect, one pass
+    cache = guard_cache if guard_cache is not None else {}  # (repo, head, main, tests, card) -> answer, one pass
 
     def finish(entry: Entry, state: str, extra: Mapping[str, Any]) -> None:
         if dry_run:
@@ -1192,15 +1194,20 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             main = _github_main(runner, owner, name)
             if main is None:
                 return unreadable("main-read-failed", None)
-            answer = cache.get((repo.lower(), head, main))
+            key = (repo.lower(), head, main, tests, entry.task_id if tests else "")  # the manifest is per card
+            answer = cache.get(key)
             if answer is None:
                 synced = _sync_mirror(root, owner, name, main, head)
                 if synced.place is None:
                     return unreadable(synced.error, synced.exit_code)
-                answer = guard.inspect(synced.place, head, main)
+                answer = guard.inspect(synced.place, head, main, tests=tests, card=entry.task_id)
                 if answer != guard.UNREADABLE:
-                    cache[(repo.lower(), head, main)] = answer
+                    cache[key] = answer
         if not answer:
+            return None
+        if answer == guard.NO_MANIFEST:  # not a refusal: the merge goes on
+            if shadow:
+                noted(answer)
             return None
         if shadow:
             noted(answer)
@@ -1292,7 +1299,7 @@ def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_comma
     with _exclusive(base):
         pending = base / PENDING
         paths = sorted(pending.glob("*.json")) if pending.is_dir() else []
-        guard_cache: dict[tuple[str, str, str], str] = {}  # one pass reads the mirror once for the same head and main
+        guard_cache: dict[tuple[str, ...], str] = {}  # one pass reads the mirror once for the same head and main
         return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run,
                         guard_cache=guard_cache)
                 for path in paths]
