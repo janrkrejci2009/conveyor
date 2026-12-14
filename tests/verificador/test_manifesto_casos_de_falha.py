@@ -400,9 +400,32 @@ def test_superficie_nao_escapa_por_quebra_de_linha_e_respeita_a_raiz(caminho):
     assert m.na_superficie(caminho) is esperado
 
 
-@pytest.mark.parametrize("caminho", ["sub/pytest.ini", "sub/pyproject.toml", "sub/tox.ini", "sub/setup.cfg"])
-def test_arquivo_de_configuracao_em_subpasta_nao_e_superficie(caminho):
-    assert carregar("manifesto").na_superficie(caminho) is False
+@pytest.mark.parametrize("caminho", ["sub/pytest.ini", "pkg/pyproject.toml", "a/b/tox.ini", "sub/setup.cfg", "sub/.coveragerc",
+                                     "sub/.pytest.ini"])
+def test_arquivo_de_configuracao_em_subpasta_e_superficie(caminho):
+    m = carregar("manifesto")
+    assert m.na_superficie(caminho) is True
+    assert m.congelavel(caminho) is True
+
+
+@pytest.mark.parametrize("caminho", ["PYTEST.INI", "Conftest.py", "pyte\u017ft.ini", "SiteCustomize.py", ".GITHUB/w.yml",
+                                     "Sub/Tox.INI", "a/B.PTH", "X.Dist-Info/M", ".CRITERIO/c.json"])
+def test_superficie_ignora_maiuscula_e_minuscula(caminho):
+    m = carregar("manifesto")
+    assert m.na_superficie(caminho) is True
+    assert m.congelavel(caminho) is True
+
+
+@pytest.mark.parametrize("caminho", ["Tests/x.json", "TESTS/apoio.py", "a/Test_Foo.py", "a/FOO_TEST.PY", "Pkg/test_\u017f.py"])
+def test_tests_e_arquivos_de_teste_ignoram_maiuscula_e_minuscula(caminho):
+    m = carregar("manifesto")
+    assert m.congelavel(caminho) is True
+
+
+@pytest.mark.parametrize("caminho", ["src/produto.py", "pytest.ini.bak", "contests/x.py", "testsuite/x.json", "docs/readme.md"])
+def test_dobrar_nao_amplia_a_superficie(caminho):
+    m = carregar("manifesto")
+    assert m.congelavel(caminho) is False
 
 
 def test_a_lista_publica_da_superficie_e_a_da_d3():
@@ -411,3 +434,14 @@ def test_a_lista_publica_da_superficie_e_a_da_d3():
                     "sitecustomize.py", "usercustomize.py", "x.pth", "a.dist-info/M", "a.egg-info/P", "x.egg-link",
                     "entry_points.txt", ".criterio/c.json", ".github/w.yml"):
         assert any(m._glob(p).match(amostra) for p in m.SUPERFICIE_PADRAO), amostra
+
+
+def test_fsmonitor_do_repositorio_nao_roda_um_comando(gs, tmp_path):
+    repo = repo_pequeno(tmp_path)
+    sinal = tmp_path / "sinal-fsmonitor"
+    gancho = tmp_path / "gancho.sh"
+    gancho.write_text("#!/bin/sh\ntouch '%s'\n" % sinal)
+    gancho.chmod(0o755)
+    subprocess.run(["git", "-C", str(repo), "config", "core.fsmonitor", str(gancho)], check=True)
+    gs.git(str(repo), "status", "--porcelain")
+    assert not sinal.exists()

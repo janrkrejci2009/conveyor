@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import Dict, List, NoReturn, Optional, Set, Tuple
 
 _AQUI = os.path.dirname(os.path.realpath(__file__))
@@ -46,10 +47,12 @@ COMANDO_PADRAO = ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p
 PRAZO_COLETA = 300
 _CARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
-# Padrões em glob (`**/` = qualquer pasta, `*` = sem barra). Pasta e arquivos de configuração do pytest valem na raiz;
-# o que o Python ou o pytest carregam por nome ou por metadado vale em qualquer pasta.
+# Padrões em glob (`**/` = qualquer pasta, `*` = sem barra). A comparação ignora maiúscula e minúscula (o disco do Mac
+# também ignora: `PYTEST.INI` e `pyteſt.ini` abrem o `pytest.ini`). A config do pytest vale em qualquer pasta, porque o
+# pytest usa a da subpasta quando recebe nodeids; só `.criterio/**` e `.github/**` valem na raiz.
 SUPERFICIE_PADRAO = [
-    "conftest.py", "**/conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", ".coveragerc",
+    "conftest.py", "**/conftest.py", "pytest.ini", "**/pytest.ini", ".pytest.ini", "**/.pytest.ini", "tox.ini",
+    "**/tox.ini", "setup.cfg", "**/setup.cfg", "pyproject.toml", "**/pyproject.toml", ".coveragerc", "**/.coveragerc",
     "sitecustomize.py", "**/sitecustomize.py", "usercustomize.py", "**/usercustomize.py", "**/*.pth",
     "**/*.dist-info/**", "**/*.egg-info/**", "**/*.egg-link", "**/entry_points.txt", ".criterio/**", ".github/**",
 ]
@@ -57,7 +60,13 @@ PADROES_DE_TESTE = ["**/test_*.py", "**/*_test.py"]
 PADROES_TESTS = ["tests/**"]
 
 
+def _dobrar(texto: str) -> str:
+    """Forma de comparação: NFD e casefold (o `ſ` vira `s`, o `K` do Kelvin vira `k`)."""
+    return unicodedata.normalize("NFD", texto).casefold()
+
+
 def _glob(padrao: str) -> "re.Pattern[str]":
+    padrao = _dobrar(padrao)
     saida, i = "", 0
     while i < len(padrao):
         if padrao.startswith("**/", i):
@@ -82,17 +91,19 @@ _TESTS = [_glob(p) for p in PADROES_TESTS]
 
 def na_superficie(caminho: str) -> bool:
     """O caminho está na SUPERFICIE_PADRAO (config do pytest, conftest, sitecustomize, .pth, dist-info, .github...)."""
+    caminho = _dobrar(caminho)
     return any(r.match(caminho) for r in _SUPERFICIE)
 
 
 def e_arquivo_de_teste(caminho: str) -> bool:
     """`test_*.py` ou `*_test.py` em qualquer pasta."""
+    caminho = _dobrar(caminho)
     return any(r.match(caminho) for r in _TESTES)
 
 
 def congelavel(caminho: str) -> bool:
     """Pode entrar no manifesto: superfície, arquivo de teste ou qualquer coisa em `tests/`."""
-    return na_superficie(caminho) or e_arquivo_de_teste(caminho) or any(r.match(caminho) for r in _TESTS)
+    return na_superficie(caminho) or e_arquivo_de_teste(caminho) or any(r.match(_dobrar(caminho)) for r in _TESTS)
 
 
 # ---------------------------------------------------------------- recusa e erro

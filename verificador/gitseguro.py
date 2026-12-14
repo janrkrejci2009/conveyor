@@ -54,7 +54,7 @@ def git(repo: str, *args: str, check: bool = True, stdin: Optional[bytes] = None
     GitFalhou também com `check=False`: resultado desconhecido nunca vira um CompletedProcess.
     """
     nome = str(args[0]) if args else ""
-    cmd = ["git", "--no-replace-objects", "-C", str(repo), "--literal-pathspecs"] + [str(a) for a in args]
+    cmd = ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-C", str(repo), "--literal-pathspecs"] + [str(a) for a in args]
     try:
         feito = subprocess.run(cmd, input=stdin, capture_output=True, env=_ambiente(), timeout=PRAZO_GIT)
     except subprocess.TimeoutExpired:
