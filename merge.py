@@ -109,6 +109,7 @@ class MergeSettings:
     required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     ci_wait_minutes: int = DEFAULT_CI_WAIT_MINUTES
     unprotected_repos: tuple[str, ...] = ()
+    v31: Any = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +321,7 @@ def settings_from(get: Callable[..., Any]) -> MergeSettings:
         required_checks=_required_checks(get("merge_required_checks", default={})),
         ci_wait_minutes=wait,
         unprotected_repos=_unprotected_repos(get("merge_unprotected_repos", default=[])),
+        v31=get("v31", default=None),
     )
 
 
