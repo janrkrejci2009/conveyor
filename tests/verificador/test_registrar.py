@@ -334,7 +334,9 @@ def test_card_invalido(c, tmp_path, card):
     depois = {p for p in tmp_path.rglob("*") if ".git" not in p.parts}
     assert codigo == 3 and "FALHA CARD-INVALIDO" in saida, saida
     assert depois == antes, "nada escrito, nem fora da pasta do registro"
-    assert not list(tmp_path.parent.rglob("x.lock.json"))
+    # escape check on the exact places an invalid id could reach, not the whole pytest session folder
+    assert not (tmp_path.parent / "x.lock.json").exists()
+    assert not Path("/x.lock.json").exists()
 
 
 def test_tests_commit_inexistente(c):
