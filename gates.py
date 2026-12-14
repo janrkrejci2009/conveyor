@@ -196,7 +196,7 @@ def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Opti
     refusal = _tests_rule(git, workspace, tests, head, main=main, local_main=local_main, raw=raw)
     if refusal or surface is None:
         return refusal
-    return _surface_check(git, workspace, tests, head, main, local_main, surface)
+    return _surface_check(git, raw or run_bytes, workspace, tests, head, main, local_main, surface)
 
 
 def _tests_rule(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str], local_main: bool,
@@ -484,7 +484,7 @@ def _manifest_of(card: str) -> str:
     return f".criterio/{card}.json"
 
 
-def _surface_check(git: Git, workspace: str, tests: str, head: str, main: Optional[str], local_main: bool,
+def _surface_check(git: Git, raw: Raw, workspace: str, tests: str, head: str, main: Optional[str], local_main: bool,
                    surface: Any) -> str:
     """The surface rule D3 for a head that passed the rule of the files of T. Never raises.
 
@@ -507,7 +507,7 @@ def _surface_check(git: Git, workspace: str, tests: str, head: str, main: Option
 
     card = given.get("card")
     try:
-        found = _surface_findings(git, workspace, tests, head, main, local_main, card)
+        found = _surface_findings(git, raw, workspace, tests, head, main, local_main, card)
     except Exception as error:
         tell(UNREADABLE)
         if shadow:
@@ -527,9 +527,13 @@ def _surface_check(git: Git, workspace: str, tests: str, head: str, main: Option
     return _surface_refusal(found, head, card)
 
 
-def _surface_findings(git: Git, workspace: str, tests: str, head: str, main: Optional[str], local_main: bool,
-                      card: Any) -> Optional[_SurfaceFound]:
-    """The surface paths the head changes outside the manifest of T, or None when T has no manifest."""
+def _surface_findings(git: Git, raw: Raw, workspace: str, tests: str, head: str, main: Optional[str],
+                      local_main: bool, card: Any) -> Optional[_SurfaceFound]:
+    """The surface paths the head changes outside the manifest of T, or None when T has no manifest.
+
+    A listed path is kept when its blob at the head is the blob of T or, as in the rule of the files of T, the clean
+    three-way merge of T, its parent B and the main M the head holds (`_judge`): a clean `git merge origin/main`.
+    """
     if not isinstance(card, str) or not CARD_ID.fullmatch(card):
         raise _SurfaceUnreadable("the card id")
     if not isinstance(head, str) or not head or head.startswith("-"):
@@ -571,6 +575,7 @@ def _surface_findings(git: Git, workspace: str, tests: str, head: str, main: Opt
         raise _SurfaceUnreadable("the paths your commit changes")
     on_surface = _surface_patterns()
     outside, edited = [], []
+    merged = _SurfaceMerged(git, raw, workspace, base, sha, tip, remote)
     for name in sorted({name for name in moved.stdout.split("\0") if name}):
         if not on_surface(name):
             continue
@@ -581,9 +586,46 @@ def _surface_findings(git: Git, workspace: str, tests: str, head: str, main: Opt
             same = _entry(git, base, tip, name) == _entry(git, base, sha, name)
         except _Unreadable:
             raise _SurfaceUnreadable("the files of the surface") from None
-        if not same:
+        if not same and not merged.holds(name):
             edited.append(name)
     return _SurfaceFound(sha, merge_base, outside, edited)
+
+
+class _SurfaceMerged:
+    """Whether a listed path of the head is the clean three-way merge of T, B and the main M the head holds.
+
+    B and M are read once, on the first path that needs them, with the helpers of the rule of the files of T. With no
+    single parent B or no supported topology (`_held_main` gives None) there is no merge to accept: only the blob of T.
+    """
+
+    def __init__(self, git: Git, raw: Raw, workspace: str, base: list, sha: str, tip: str, remote: str) -> None:
+        self.git, self.raw, self.workspace, self.base = git, raw, workspace, base
+        self.sha, self.tip, self.remote = sha, tip, remote
+        self.read, self.parent, self.held = False, None, None
+
+    def _commits(self) -> None:
+        if self.read:
+            return
+        parents = self.git([*self.base, "rev-list", "--parents", "-n", "1", self.sha])
+        if parents.returncode != 0 or not isinstance(parents.stdout, str) or not parents.stdout.split():
+            raise _SurfaceUnreadable("the parents of the TESTS commit")
+        above = parents.stdout.split()[1:]
+        if len(above) == 1:
+            self.parent = above[0]
+            try:
+                self.held = _held_main(self.git, self.base, self.sha, self.parent, self.tip, self.remote, _Seen())
+            except _Unreadable:
+                raise _SurfaceUnreadable("how your commit and main are related") from None
+        self.read = True
+
+    def holds(self, path: str) -> bool:
+        self._commits()
+        if self.parent is None or self.held is None:
+            return False
+        kind = _judge(self.git, self.raw, self.workspace, self.base, path, self.parent, self.sha, self.held, self.tip)
+        if kind == "error":
+            raise _SurfaceUnreadable("the three-way merge of the files of the surface")
+        return kind == "ok"
 
 
 def _surface_commit(git: Git, base: list, rev: str, what: str) -> str:

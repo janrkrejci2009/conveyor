@@ -15,9 +15,9 @@ import pytest
 from conveyor import gates, merge
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_gates_main import GIT_ENV, git, runner  # noqa: E402
+from test_gates_main import GIT_ENV, F, git, lines, runner  # noqa: E402
 from test_gates_three_way_surface import (  # noqa: E402
-    BRIEF, CARD, DROP_ONE, PIECE, TOX, SWorld, handoff, refused, shadow_lines, verdict)
+    BRIEF, CARD, DROP_ONE, PIECE, TOX, TOX_T, SWorld, handoff, manifest_path, refused, shadow_lines, verdict)
 
 
 @pytest.fixture
@@ -273,3 +273,113 @@ def test_a_card_with_no_tests_field_keeps_today_s_refusal(world, tmp_path, mode)
 def test_the_handoff_in_shadow_with_no_root_writes_nothing_and_does_not_refuse(world):
     head = world.head_with({"conftest.py": DROP_ONE})
     assert verdict(world, head, "shadow", None) == ""
+
+
+# A surface file that T freezes and that main also changes: the clean three-way merge of T, its parent B and the main M
+# the head holds is accepted, as the old rule accepts it; an edit after that merge is not.
+
+def pyproject(changes=None):
+    """Thirteen lines, so changes two lines apart merge cleanly; `changes` maps a line number (1-13) to its text."""
+    text = {1: "[project]", 2: 'name = "demo"', 7: "dependencies = []"}
+    text.update(changes or {})
+    return "\n".join(text.get(n, f"# l{n:02d}") for n in range(1, 14)) + "\n"
+
+
+class DependencyWorld(SWorld):
+    """main: B (pyproject.toml of thirteen lines). card: T adds a dependency to pyproject.toml and lists it, then W."""
+
+    def __init__(self, path):
+        self.path, self.nl, self.card = path, "\n", CARD
+        path.mkdir(parents=True, exist_ok=True)
+        git(path, "init", "-q", "-b", "main")
+        self.write("README", "base\n")
+        self.write(F, lines())
+        self.write("pyproject.toml", pyproject())
+        self.base = self.commit_all("base")
+        git(path, "checkout", "-q", "-b", "card")
+        self.write(F, lines({1: "line 01 architect"}))
+        self.write(TOX, TOX_T)
+        self.write("pyproject.toml", pyproject({7: 'dependencies = ["example-lib"]'}))
+        listed = {name: {"modo": "100644", "sha256": "0" * 64} for name in (F, TOX, "pyproject.toml")}
+        self.write(manifest_path(), json.dumps({"versao": 1, "card": CARD, "arquivos": listed}) + "\n")
+        self.tests = self.commit_all("acceptance tests")
+        self.publish(self.base)
+        self.write("src/app.py", "print('app')\n")
+        self.work = self.commit_all("implementation")
+
+    def main_moves_pyproject(self):
+        """main changes another line of pyproject.toml; the card merges it cleanly. Returns (main, head)."""
+        m = self.on_main({"pyproject.toml": pyproject({1: "[project]  # main", 13: "# l13 main"})})
+        self.publish(m)
+        head = self.merge(m)
+        assert self.blob(head, "pyproject.toml") not in (self.blob(self.tests, "pyproject.toml"),
+                                                         self.blob(m, "pyproject.toml"))
+        return m, head
+
+
+@pytest.fixture
+def dependency(tmp_path):
+    return DependencyWorld(tmp_path / "repo")
+
+
+def test_a_clean_merge_of_main_into_a_surface_file_t_freezes_is_accepted(dependency):
+    _, head = dependency.main_moves_pyproject()
+    assert gates.tests_refusal(runner, str(dependency.path), dependency.tests, head, local_main=True) == ""
+    assert check(dependency, head) == ""
+
+
+def test_a_clean_merge_of_main_into_a_surface_file_t_freezes_leaves_no_shadow_line(dependency):
+    _, head = dependency.main_moves_pyproject()
+    codes = []
+    assert check(dependency, head, mode="shadow", report=codes.append) == ""
+    assert codes == []
+
+
+def test_the_clean_merge_through_the_real_handoff_with_the_piece_on_is_accepted(dependency, tmp_path):
+    _, head = dependency.main_moves_pyproject()
+    root = tmp_path / "root"
+    assert verdict(dependency, head, "on", root) == ""
+    assert verdict(dependency, head, "shadow", root) == "" and shadow_lines(root) == []
+
+
+def test_an_edit_after_the_clean_merge_of_a_surface_file_t_freezes_is_refused(dependency):
+    dependency.main_moves_pyproject()
+    head = dependency.head_with({"pyproject.toml": pyproject({1: "[project]  # main", 7: "dependencies = []",
+                                                              13: "# l13 main"})})
+    assert refused(check(dependency, head), "pyproject.toml")
+    assert refused(check(dependency, head, mode="shadow"), "pyproject.toml")
+
+
+def test_an_edit_after_the_clean_merge_of_a_listed_file_t_does_not_change_is_refused_as_edited(tmp_path):
+    """Only the surface rule watches this file (T does not change it), so the refusal is `superficie-editada`."""
+    world = listing_pyproject(tmp_path)
+    m = world.on_main({"pyproject.toml": "[project]\nname = \"demo\"\nversion = \"2\"\n"})
+    world.publish(m)
+    merged = world.merge(m)
+    assert check(world, merged) == ""
+    head = world.head_with({"pyproject.toml": "[project]\nname = \"demo\"\nversion = \"3\"\n"})
+    message = check(world, head)
+    assert refused(message, "pyproject.toml") and "differ from the TESTS commit: pyproject.toml" in message
+    codes = []
+    assert check(world, head, mode="shadow", report=codes.append) == ""
+    assert codes == ["superficie-editada"]
+
+
+def test_a_failed_three_way_read_of_a_listed_file_is_a_failed_read_and_never_ok(tmp_path):
+    world = listing_pyproject(tmp_path)
+    m = world.on_main({"pyproject.toml": "[project]\nname = \"demo\"\nversion = \"2\"\n"})
+    world.publish(m)
+    world.merge(m)
+    head = world.head_with({"pyproject.toml": "[project]\nname = \"demo\"\nversion = \"3\"\n"})
+
+    def broken(argv, stdin=b""):
+        return types.SimpleNamespace(returncode=255, stdout=b"", stderr=b"")
+
+    codes = []
+    surface = {"card": CARD, "mode": "shadow", "report": codes.append}
+    assert gates.tests_refusal(runner, str(world.path), world.tests, head, local_main=True, raw=broken,
+                               surface=surface) == ""
+    assert codes == ["leitura-falhou"]
+    message = gates.tests_refusal(runner, str(world.path), world.tests, head, local_main=True, raw=broken,
+                                  surface={"card": CARD, "mode": "on"})
+    assert message.startswith("conveyor:") and "could not read" in message
