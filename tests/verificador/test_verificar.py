@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_a2fa5fcf (recommitted without helper_lock.py, which main already has).
 """Card 4/9 (Critério v31): `verificar --repo --head --main --lock [--corpo-do-card] [--sem-rodar]`. Testes de aceite do Architect.
 
 Saída: uma linha `FALHA <CODIGO>: <detalhe>` por problema, ou uma linha `OK ...`. Exit: 0 ok; 1 integridade do critério violada;
