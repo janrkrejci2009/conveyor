@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 from . import modes
@@ -181,13 +182,25 @@ class _Seen:
 
 
 def tests_refusal(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str] = None,
-                  local_main: bool = False, raw: Optional[Raw] = None) -> str:
+                  local_main: bool = False, raw: Optional[Raw] = None, surface: Optional[dict] = None) -> str:
     """The refusal when a file of the Architect's tests commit differs at `head`, or \"\".
 
     Without `main` and `local_main` a file must be exactly as in the tests commit T. With them, a file
     that main changed may also be the clean three-way merge of T, its parent B and the main M that
     `head` holds: `main=<sha>` names the main, `local_main=True` reads `refs/remotes/origin/main`.
+
+    `surface` (None: today's rule) also checks the frozen test surface against the manifest of T, after the rule
+    above passes: `{"card": <task id>, "mode": "on" | "shadow", "report": <optional callable(code)>}`. "on" refuses;
+    "shadow" never refuses and calls `report(code)` once for each code it finds (see `_surface_check`).
     """
+    refusal = _tests_rule(git, workspace, tests, head, main=main, local_main=local_main, raw=raw)
+    if refusal or surface is None:
+        return refusal
+    return _surface_check(git, workspace, tests, head, main, local_main, surface)
+
+
+def _tests_rule(git: Git, workspace: str, tests: str, head: str, *, main: Optional[str], local_main: bool,
+                raw: Optional[Raw]) -> str:
     named = SHA.search(tests.replace("`", " ").lower())
     if not named:
         return _refuse(f"the TESTS field of the brief ({tests or 'empty'}) names no commit. Post a kanban_comment "
@@ -430,6 +443,216 @@ def _mixed_refusal(sha: str, parent: str, held: str, head: str, groups: dict) ->
     return _refuse(" ".join(parts))
 
 
+SURFACE_PIECE = "handoff_surface"
+NO_MANIFEST, OUTSIDE, EDITED, UNREADABLE = ("sem-manifesto", "superficie-fora-do-manifesto", "superficie-editada",
+                                            "leitura-falhou")
+CARD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+SURFACE_WORDS = ("the frozen test surface (pytest configuration, conftest files, Python start-up hooks, installed "
+                 "package metadata, .criterio and .github: the paths of verificador.manifesto.SUPERFICIE_PADRAO)")
+
+
+class _SurfaceUnreadable(Exception):
+    """A read the surface check needs failed. `what` names the thing, never its content."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(what)
+        self.what = what
+
+
+class _SurfaceFound(NamedTuple):
+    tests: str
+    merge_base: str
+    outside: list
+    edited: list
+
+
+def _surface_patterns() -> Callable[[str], bool]:
+    """`verificador.manifesto.na_superficie`, imported on first use. The import leaves `sys.path` as it was."""
+    saved = list(sys.path)
+    try:
+        from .verificador import manifesto
+    finally:
+        sys.path[:] = saved
+    return manifesto.na_superficie
+
+
+def _printable(text: str) -> str:
+    return "".join(char if char.isprintable() else f"\\u{ord(char):04x}" for char in text)
+
+
+def _manifest_of(card: str) -> str:
+    return f".criterio/{card}.json"
+
+
+def _surface_check(git: Git, workspace: str, tests: str, head: str, main: Optional[str], local_main: bool,
+                   surface: Any) -> str:
+    """The surface rule D3 for a head that passed the rule of the files of T. Never raises.
+
+    Shadow codes: `sem-manifesto` (T has no `.criterio/<card>.json`: accepted in every mode), `superficie-fora-do-
+    manifesto`, `superficie-editada`, `leitura-falhou` (no retry; in mode on, a refusal).
+    """
+    given = surface if isinstance(surface, dict) else {}
+    mode = given.get("mode")
+    if mode == modes.OFF:
+        return ""
+    shadow = mode == modes.SHADOW  # any other mode is on: a guard that cannot read its mode does not open
+    report = given.get("report")
+
+    def tell(code: str) -> None:
+        if shadow and callable(report):
+            try:
+                report(code)
+            except Exception:
+                pass
+
+    card = given.get("card")
+    try:
+        found = _surface_findings(git, workspace, tests, head, main, local_main, card)
+    except Exception as error:
+        tell(UNREADABLE)
+        if shadow:
+            return ""
+        return _surface_unreadable_refusal(error.what if isinstance(error, _SurfaceUnreadable) else "the history",
+                                           head, card)
+    if found is None:
+        tell(NO_MANIFEST)
+        return ""
+    if shadow:
+        for code, paths in ((OUTSIDE, found.outside), (EDITED, found.edited)):
+            if paths:
+                tell(code)
+        return ""
+    if not found.outside and not found.edited:
+        return ""
+    return _surface_refusal(found, head, card)
+
+
+def _surface_findings(git: Git, workspace: str, tests: str, head: str, main: Optional[str], local_main: bool,
+                      card: Any) -> Optional[_SurfaceFound]:
+    """The surface paths the head changes outside the manifest of T, or None when T has no manifest."""
+    if not isinstance(card, str) or not CARD_ID.fullmatch(card):
+        raise _SurfaceUnreadable("the card id")
+    if not isinstance(head, str) or not head or head.startswith("-"):
+        raise _SurfaceUnreadable("your commit")
+    base = ["git", "-C", workspace, "--literal-pathspecs"]
+    named = SHA.search(tests.replace("`", " ").lower()) if isinstance(tests, str) else None
+    if not named:
+        raise _SurfaceUnreadable("the TESTS commit")
+    sha = _surface_commit(git, base, named.group(0), "the TESTS commit")
+    tip = _surface_commit(git, base, head, "your commit")
+    path = _manifest_of(card)
+    try:
+        entry = _entry(git, base, sha, path)
+    except _Unreadable:
+        raise _SurfaceUnreadable("the manifest") from None
+    if entry is None:
+        return None
+    if not _regular(entry):
+        raise _SurfaceUnreadable("the manifest")
+    shown = git([*base, "show", "--no-textconv", f"{sha}:{path}"])  # one read, no retry
+    if shown.returncode != 0 or not isinstance(shown.stdout, str):
+        raise _SurfaceUnreadable("the manifest")
+    try:
+        data = json.loads(shown.stdout)
+    except ValueError:
+        raise _SurfaceUnreadable("the manifest") from None
+    listed = data.get("arquivos") if isinstance(data, dict) else None
+    if not isinstance(listed, dict) or not listed:
+        raise _SurfaceUnreadable("the manifest")
+    frozen = {name for name in listed if isinstance(name, str)} | {path}
+    remote = _surface_main(git, base, main, local_main)
+    bases = git([*base, "merge-base", tip, remote])
+    merge_base = bases.stdout.strip() if bases.returncode == 0 and isinstance(bases.stdout, str) else ""
+    if not FULL_SHA.fullmatch(merge_base):
+        raise _SurfaceUnreadable("the merge base of your commit and main")
+    moved = git([*base, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
+                 "--ignore-submodules=none", "-z", merge_base, tip, "--"])
+    if moved.returncode != 0:
+        raise _SurfaceUnreadable("the paths your commit changes")
+    on_surface = _surface_patterns()
+    outside, edited = [], []
+    for name in sorted({name for name in moved.stdout.split("\0") if name}):
+        if not on_surface(name):
+            continue
+        if name not in frozen:
+            outside.append(name)
+            continue
+        try:
+            same = _entry(git, base, tip, name) == _entry(git, base, sha, name)
+        except _Unreadable:
+            raise _SurfaceUnreadable("the files of the surface") from None
+        if not same:
+            edited.append(name)
+    return _SurfaceFound(sha, merge_base, outside, edited)
+
+
+def _surface_commit(git: Git, base: list, rev: str, what: str) -> str:
+    found = git([*base, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"])
+    sha = found.stdout.strip() if found.returncode == 0 and isinstance(found.stdout, str) else ""
+    if not FULL_SHA.fullmatch(sha):
+        raise _SurfaceUnreadable(what)
+    return sha
+
+
+def _surface_main(git: Git, base: list, main: Optional[str], local_main: bool) -> str:
+    if main is not None:
+        given = main.strip().lower() if isinstance(main, str) else ""
+        if not FULL_SHA.fullmatch(given):
+            raise _SurfaceUnreadable("the main commit")
+        return _surface_commit(git, base, given, "the main commit")
+    if not local_main:
+        raise _SurfaceUnreadable("main")
+    found = git([*base, "rev-parse", "--verify", "--quiet", MAIN_REF])
+    sha = found.stdout.strip() if found.returncode == 0 and isinstance(found.stdout, str) else ""
+    if not FULL_SHA.fullmatch(sha):
+        raise _SurfaceUnreadable("refs/remotes/origin/main")
+    return sha
+
+
+def _surface_refusal(found: _SurfaceFound, head: str, card: Any) -> str:
+    sha, merge_base = found.tests, found.merge_base
+    parts = [f"your commit {_printable(head)} changes {SURFACE_WORDS} beyond what the Architect froze in the "
+             f"manifest {_manifest_of(card)} of the TESTS commit {sha}."]
+    room = LISTED_FILES
+    if found.outside:
+        listed = _shown([_printable(name) for name in found.outside], room)
+        room = max(room - len(found.outside), 0)
+        parts.append(f"Paths the manifest does not list: {listed}. Undo each change: give a path back the content it "
+                     f"has at {merge_base} (the merge base of your commit and main) with `git checkout {merge_base} -- "
+                     "<path>`, or remove a path you added with `git rm <path>`, commit, and call kanban_request_review "
+                     "again.")
+    if found.edited:
+        listed = _shown([_printable(name) for name in found.edited], room)
+        parts.append(f"Paths the manifest lists that differ from the TESTS commit: {listed}. Restore them with "
+                     f"`git checkout {sha} -- <path>`, commit, and call kanban_request_review again.")
+    parts.append("If the card needs a change of the surface (a new dependency in pyproject.toml, a conftest), do not "
+                 "make it: post a kanban_comment for the Architect with the paths and call "
+                 f"{BLOCK}, so the Architect puts it in the TESTS commit and its manifest.")
+    return _refuse(" ".join(parts))
+
+
+def _surface_unreadable_refusal(what: str, head: Any, card: Any) -> str:
+    manifest = _manifest_of(card) if isinstance(card, str) and CARD_ID.fullmatch(card) else "of the card"
+    shown = _printable(head) if isinstance(head, str) else "unknown"
+    return _refuse(f"conveyor could not read {what}, so it could not check {SURFACE_WORDS} of your commit {shown} "
+                   f"against the manifest {manifest} of the TESTS commit. Call kanban_request_review again. If this "
+                   f"repeats, post a kanban_comment for the Architect that says so and call {BLOCK}.")
+
+
+def _surface_report(root: Any, v31: Any, card: str, head: str) -> Callable[[str], None]:
+    """The shadow writer of the piece `handoff_surface`: one line (peca, card, codigo, sha = head). Never raises."""
+
+    def report(code: str) -> None:
+        if root is None:
+            return
+        try:
+            modes.registrar(root, v31, SURFACE_PIECE, card, code, head)
+        except Exception:
+            return
+
+    return report
+
+
 def _unreadable_refusal() -> str:
     return _refuse("the ACCEPTANCE section of the brief cannot be read without guessing (two ACCEPTANCE headers, or a "
                    "body that is not text), so conveyor cannot count the criteria. Post a kanban_comment for the "
@@ -519,9 +742,16 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
         if mode == modes.ON and len(metadata["acceptance"]) != len(expected):
             return _count_refusal(len(expected), len(metadata["acceptance"]))
         tests = brief_field(card.body, "TESTS")
+        surface_mode = modes.modo(v31, SURFACE_PIECE)
+        report = _surface_report(root, v31, card.task_id, head)
         if not tests:
+            if surface_mode == modes.SHADOW:
+                report(NO_MANIFEST)
             return _refuse("the brief has no TESTS field, so there is no commit of the Architect's tests to keep. Post "
                            f"a kanban_comment for the Architect that says so and call {BLOCK}.")
-        return tests_refusal(git, card.workspace, tests, head, local_main=True, raw=raw)
+        surface = None
+        if surface_mode != modes.OFF:
+            surface = {"card": card.task_id, "mode": surface_mode, "report": report}
+        return tests_refusal(git, card.workspace, tests, head, local_main=True, raw=raw, surface=surface)
     except Exception:
         return _refuse("conveyor could not check the handoff. Call kanban_request_review again.")
