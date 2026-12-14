@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_d892e0fa (recommitted without helper_lock.py, which main already has).
 """Card 5/9 (Critério v31): o aval assinado da revisão de plano (`emitir-aval`, `pacote-digest`) e verificador/conteudo.py.
 
 Contrato dos subcomandos:
