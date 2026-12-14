@@ -123,6 +123,7 @@ def test_falha_no_meio_remove_so_o_que_a_chamada_criou(amb, config, tmp_path, mo
     with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
         amb.criar_venv(config[1], str(existente))
     assert existente.is_dir()          # a pasta vazia do chamador continua (a chamada não a criou)
+    assert list(existente.iterdir()) == []      # e continua VAZIA: nada do venv parcial fica
 
 
 def test_mensagem_de_falha_so_tem_metadados(amb, config, tmp_path, monkeypatch):
@@ -213,28 +214,120 @@ def test_env_ignora_pythonpath_que_nao_e_texto(amb, tmp_path):
 
 
 # ---- sonda sem resposta ou lista inválida: nunca "sem achados"
-def test_sonda_sem_resposta_e_falha_visivel(amb, config, py, tmp_path):
+def test_sonda_sem_resposta_e_recusa_visivel(amb, config, py, tmp_path):
     env = amb.env_pytest(str(tmp_path), {}, py)
     inexistente = str(tmp_path / "nao-existe")
-    assert amb.conferir(py, config[1], config[0], inexistente, env) == ["AMBIENTE-SONDA-SEM-RESPOSTA"]
-    assert amb.conferir_sombreamento(py, inexistente, env) == ["AMBIENTE-SONDA-SEM-RESPOSTA"]
-    assert amb.conferir(str(tmp_path / "sem-python"), config[1], config[0], str(tmp_path), env) == [
-        "AMBIENTE-SONDA-SEM-RESPOSTA"]
+    assert amb.conferir(py, config[1], config[0], inexistente, env) == ["AMBIENTE-NAO-CRIOU"]
+    assert amb.conferir_sombreamento(py, inexistente, env) == ["AMBIENTE-PYTEST-SOMBREADO"]
+    assert amb.conferir(str(tmp_path / "sem-python"), config[1], config[0], str(tmp_path), env) == ["AMBIENTE-NAO-CRIOU"]
+    assert amb.conferir_sombreamento(str(tmp_path / "sem-python"), str(tmp_path), env) == ["AMBIENTE-PYTEST-SOMBREADO"]
 
 
-def test_sonda_com_saida_que_nao_e_json_e_falha_visivel(amb, config, py, tmp_path):
-    work = tmp_path / "work"
-    (work / "src").mkdir(parents=True)
-    (work / "src" / "sitecustomize.py").write_text(f"print('{MARCADOR}')\n", encoding="utf-8")
-    env = amb.env_pytest(str(tmp_path), {"PYTHONPATH": "src"}, py)
-    codigos = amb.conferir(py, config[1], config[0], str(work), env)
-    assert codigos and all(re.fullmatch(r"AMBIENTE-[A-Z0-9-]+", c) for c in codigos)
-
-
-def test_conferir_com_lista_invalida_recusa(amb, config, py, tmp_path):
+@pytest.mark.parametrize("corpo", [
+    # JSON "bom" mas saída diferente de zero: a resposta não vale
+    "import json, sys; print(json.dumps({'fora': False, 'dists': [], 'eps': [], 'ativos': [], 'sitecustomize': '',"
+    " 'usercustomize': '', 'venv': [], 'prefix': ''})); sys.exit(3)",
+    "print('nao e json')",
+    "print('[]')",
+    "print('{}')",
+    "",
+])
+def test_resposta_invalida_da_sonda_nunca_vira_ok(amb, config, py, tmp_path, monkeypatch, corpo):
+    monkeypatch.setattr(amb, "SONDA", corpo)
+    monkeypatch.setattr(amb, "SONDA_SOMBRA", corpo)
     env = amb.env_pytest(str(tmp_path), {}, py)
-    lista = lista_com(tmp_path, "pytest==8.4.2\n")
-    assert amb.conferir(py, lista, config[0], str(tmp_path), env) == ["AMBIENTE-NAO-CRIOU"]
+    assert amb.conferir_sombreamento(py, str(tmp_path), env) == ["AMBIENTE-PYTEST-SOMBREADO"]
+    codigos = amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    assert codigos and "AMBIENTE-NAO-CRIOU" in codigos
+
+
+# ---- a conferência nunca executa arquivo do projeto, nem para recusá-lo
+def test_conferencia_nao_executa_codigo_do_projeto(amb, config, py, tmp_path):
+    efeitos = tmp_path / "efeitos"
+    efeitos.mkdir()
+
+    def marca(nome):
+        return f"open({str(efeitos / nome)!r}, 'w').close()\n"
+
+    work = tmp_path / "work"
+    arquivos = {
+        "src/sitecustomize.py": marca("sitecustomize-src"),
+        "src/usercustomize.py": marca("usercustomize-src"),
+        "src/ligacao.pth": "import os; open(" + repr(str(efeitos / "pth")) + ", 'w').close()\n",
+        "sitecustomize.py": marca("sitecustomize-raiz"),
+        "pytest.py": marca("pytest-raiz"),
+        "src/pluggy.py": marca("pluggy-src"),
+        "_pytest/__init__.py": marca("_pytest-raiz"),
+        "evilplug.py": marca("evilplug"),
+        "evil-1.0.dist-info/METADATA": "Metadata-Version: 2.1\nName: evil\nVersion: 1.0\n",
+        "evil-1.0.dist-info/entry_points.txt": "[pytest11]\nevil = evilplug\n",
+    }
+    for nome, texto in arquivos.items():
+        destino = work / nome
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(texto, encoding="utf-8")
+    env = amb.env_pytest(str(tmp_path / "home"), {"PYTHONPATH": "src"}, py)
+    codigos = amb.conferir(py, config[1], config[0], str(work), env)
+    sombra = amb.conferir_sombreamento(py, str(work), env)
+    for esperado in ("AMBIENTE-SITECUSTOMIZE", "AMBIENTE-DIST-ESTRANHA", "AMBIENTE-PLUGIN-FORA-DA-LISTA",
+                     "AMBIENTE-PYTEST-SOMBREADO"):
+        assert esperado in codigos, codigos
+    assert sombra == ["AMBIENTE-PYTEST-SOMBREADO"]
+    assert sorted(x.name for x in efeitos.iterdir()) == [], "a conferência executou arquivo do projeto"
+
+
+def test_sitecustomize_so_na_raiz_nao_roda_na_partida_e_nao_e_achado(amb, config, py, tmp_path):
+    # o `site` não enxerga o cwd em `python -m pytest`: sem PYTHONPATH, o sitecustomize da raiz não executa na partida
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "sitecustomize.py").write_text("raise SystemExit(9)\n", encoding="utf-8")
+    env = amb.env_pytest(str(tmp_path / "home"), {}, py)
+    assert "AMBIENTE-SITECUSTOMIZE" not in amb.conferir(py, config[1], config[0], str(work), env)
+
+
+# ---- o venv tem de ser exatamente a lista: versão, ausência e sobra
+def _dist_info(py, nome):
+    site = next(Path(py).parent.parent.glob("lib/python*/site-packages"))
+    return next(site.glob(nome + "-*.dist-info"))
+
+
+def test_versao_diferente_da_fixada_e_recusada(amb, config, py, tmp_path):
+    metadata = _dist_info(py, "iniconfig") / "METADATA"
+    original = metadata.read_bytes()
+    try:
+        metadata.write_bytes(re.sub(rb"(?m)^Version: .*$", b"Version: 9.9.9", original))
+        env = amb.env_pytest(str(tmp_path), {}, py)
+        assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    finally:
+        metadata.write_bytes(original)
+    env = amb.env_pytest(str(tmp_path), {}, py)
+    assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
+def test_dependencia_ausente_do_venv_e_recusada(amb, config, py, tmp_path):
+    info = _dist_info(py, "pluggy")
+    guardado = tmp_path / "guardado"
+    shutil.move(str(info), str(guardado))
+    try:
+        env = amb.env_pytest(str(tmp_path / "home"), {}, py)
+        assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    finally:
+        shutil.move(str(guardado), str(info))
+    env = amb.env_pytest(str(tmp_path / "home"), {}, py)
+    assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
+def test_requisito_de_marcador_inativo_nao_e_exigido_e_o_ativo_e(amb, config, py, tmp_path):
+    # o inventário esperado vem dos requisitos ATIVOS neste Python (marcadores avaliados pelo packaging do venv)
+    lista = tmp_path / "lista.txt"
+    lista.write_text(Path(config[1]).read_text(encoding="utf-8")
+                     + "\nnunca-instalado==1.0 ; python_version < \"2.0\" \\\n    --hash=sha256:" + "b" * 64 + "\n",
+                     encoding="utf-8")
+    env = amb.env_pytest(str(tmp_path), {}, py)
+    assert amb.conferir(py, str(lista), config[0], str(tmp_path), env) == []
+    lista.write_text(Path(config[1]).read_text(encoding="utf-8")
+                     + "\nnunca-instalado==1.0 \\\n    --hash=sha256:" + "b" * 64 + "\n", encoding="utf-8")
+    assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, str(lista), config[0], str(tmp_path), env)
 
 
 def test_dist_a_mais_no_venv_fora_da_lista_e_achado(amb, config, py, tmp_path):
@@ -244,9 +337,32 @@ def test_dist_a_mais_no_venv_fora_da_lista_e_achado(amb, config, py, tmp_path):
     try:
         (extra / "METADATA").write_text("Metadata-Version: 2.1\nName: intruso\nVersion: 1.0\n", encoding="utf-8")
         env = amb.env_pytest(str(tmp_path), {}, py)
-        assert "AMBIENTE-DIST-FORA-DA-LISTA" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+        assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
     finally:
         shutil.rmtree(extra)
+
+
+# ---- falha temporária: o destino volta ao estado de entrada e a nova tentativa funciona
+def test_nova_tentativa_no_mesmo_destino_vazio_depois_de_falha(amb, config, tmp_path, monkeypatch):
+    destino = tmp_path / "v"
+    destino.mkdir()
+    vazio = tmp_path / "vazio"
+    vazio.mkdir()
+    monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(vazio))
+    with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
+        amb.criar_venv(config[1], str(destino))
+    assert destino.is_dir() and list(destino.iterdir()) == []
+    monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(WHEELHOUSE))
+    py = amb.criar_venv(config[1], str(destino))
+    assert Path(py).is_file()
+    env = amb.env_pytest(str(tmp_path / "home"), {}, py)
+    assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
+def test_conferir_com_lista_invalida_recusa(amb, config, py, tmp_path):
+    env = amb.env_pytest(str(tmp_path), {}, py)
+    lista = lista_com(tmp_path, "pytest==8.4.2\n")
+    assert amb.conferir(py, lista, config[0], str(tmp_path), env) == ["AMBIENTE-NAO-CRIOU"]
 
 
 def test_dist_sem_metadata_na_raiz_e_estranha_sem_derrubar_a_sonda(amb, config, py, tmp_path):

@@ -9,10 +9,11 @@ pytest carrega. O ambiente é:
   2. `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`: nenhum plugin por entry point `pytest11` carrega sozinho; os permitidos entram
      por `-p` explícito; sempre `-p no:cacheprovider`;
   3. ambiente de processo por LISTA DE PERMISSÃO (PATH, HOME/TMPDIR, LANG, o que o manifesto pede e a lista aceita);
-  4. conferência (`conferir`): no MESMO ambiente e diretório da execução, com o cwd no sys.path como em `python -m pytest`,
-     toda distribuição visível ao `importlib.metadata` tem de estar no venv e na lista, os entry points `pytest11` têm de
-     ser exatamente os permitidos, `sitecustomize`/`usercustomize` não podem vir de fora do venv/stdlib, nenhum módulo do
-     pytest pode ser sombreado por arquivo do projeto e não pode haver `.pytest.ini` na raiz.
+  4. conferência (`conferir`): sonda ISOLADA (`-I -B`; nenhum arquivo do projeto executa antes da recusa) que simula o sys.path
+     da execução (cwd + PYTHONPATH, como em `python -m pytest`): os pacotes do venv têm de ser exatamente os requisitos ativos
+     da lista, nas versões fixadas; distribuição de fora do venv, entry points `pytest11` fora dos permitidos,
+     `sitecustomize`/`usercustomize` de fora do venv/stdlib, módulo do pytest sombreado por arquivo do projeto e
+     `.pytest.ini` na raiz são recusados. Sonda que falha nunca vira "sem achados".
 
 Os códigos de falha são fixos e não carregam texto do projeto (o runner os imprime em log público): nenhuma saída de
 pip nem da sonda é repassada.
@@ -44,52 +45,75 @@ PRAZO_VENV = 300
 PRAZO_PIP = 900
 PRAZO_SONDA = 120
 
-SONDA = r"""
-import json, os, re, sys, sysconfig, importlib.metadata as md
-sys.path.insert(0, os.getcwd())     # como `python -m pytest` (cwd ABSOLUTO no sys.path); o '' do `-c` o Python 3.9 nem lista
+# As sondas rodam com `-I -B` (isolado: sem PYTHONPATH, sem cwd, sem site do usuário, sem .pyc): o `site` do interpretador só
+# enxerga o venv e a stdlib, então NENHUM arquivo do projeto (sitecustomize, .pth, módulo sombra) é executado antes de
+# a sonda o recusar. O sys.path da execução real é SIMULADO aqui (cwd + PYTHONPATH + o caminho do venv) e os módulos
+# são procurados pelos localizadores de caminho (find_spec de nível raiz não executa o arquivo achado).
+_PREAMBULO = r"""
+import importlib.machinery as maq, json, os, re, sys, sysconfig
+cwd = os.getcwd()
+bruto = os.environ.get("PYTHONPATH", "")
+no_pythonpath = [os.path.abspath(p) if p else cwd for p in bruto.split(os.pathsep)] if bruto else []
+largada = no_pythonpath + [p for p in sys.path if p]     # sys.path quando o `site` roda (cwd ainda não entrou)
+execucao = [cwd] + largada                                # sys.path[0] = cwd, como em `python -m pytest`
 venv = {os.path.realpath(p) for k in ("purelib", "platlib") for p in [sysconfig.get_paths()[k]]}
-dists, eps = [], []
-for d in md.distributions():
+def dentro(caminho):
+    real = os.path.realpath(caminho)
+    return any(real == raiz or real.startswith(raiz + os.sep) for raiz in venv)
+def origem(nome, caminho):
+    spec = maq.PathFinder.find_spec(nome, caminho)
+    if spec is None:
+        return None
+    if spec.origin:
+        return spec.origin
+    return next(iter(spec.submodule_search_locations or []), "")
+"""
+
+SONDA = _PREAMBULO + r"""
+import importlib.metadata as md
+from packaging.markers import Marker
+from packaging.version import Version
+def norma(v):
+    try:
+        return str(Version(v))
+    except Exception:
+        return str(v)
+ativos = [[n, norma(v)] for n, v, m in json.loads(sys.argv[1]) if not m or Marker(m).evaluate()]
+dists, eps, vistos = [], [], set()
+for d in md.distributions(path=execucao):
     try:
         base = os.path.realpath(str(d.locate_file("")))
         meta = d.metadata
         nome = re.sub(r"[-_.]+", "-", ((meta["Name"] if meta is not None else "") or "").lower())
-        versao = d.version
+        versao = norma(d.version)
         pontos = list(d.entry_points)
     except Exception:
         dists.append(["", "", False])
         continue
+    if (nome, versao, base) in vistos:
+        continue
+    vistos.add((nome, versao, base))
     dists.append([nome, versao, base in venv])
     for ep in pontos:
         if ep.group == "pytest11":
             eps.append([ep.name, ep.value])
 def de_onde(mod):
-    m = sys.modules.get(mod)
-    return os.path.realpath(getattr(m, "__file__", "") or "") if m else ""
-print(json.dumps({"dists": dists, "eps": eps, "sitecustomize": de_onde("sitecustomize"),
+    achado = origem(mod, largada)
+    return os.path.realpath(achado) if achado else ""
+print(json.dumps({"dists": dists, "eps": eps, "ativos": ativos, "sitecustomize": de_onde("sitecustomize"),
                   "usercustomize": de_onde("usercustomize"), "venv": sorted(venv),
                   "prefix": os.path.realpath(sys.prefix)}))
 """
 
-SONDA_SOMBRA = r"""
-import importlib.util, json, os, sys, sysconfig
-sys.path.insert(0, os.getcwd())     # como `python -m pytest`; PYTHONPATH já está no sys.path desde a partida
-venv = [os.path.realpath(sysconfig.get_paths()[k]) for k in ("purelib", "platlib")]
-def dentro(caminho):
-    real = os.path.realpath(caminho)
-    return any(real == raiz or real.startswith(raiz + os.sep) for raiz in venv)
+SONDA_SOMBRA = _PREAMBULO + r"""
 fora = False
 for nome in json.loads(sys.argv[1]):
     try:
-        spec = importlib.util.find_spec(nome)
+        achado = origem(nome, execucao)
     except Exception:
         fora = True
         continue
-    if spec is None:
-        continue
-    locais = [spec.origin] if spec.origin else []
-    locais += list(spec.submodule_search_locations or [])
-    if not locais or not all(dentro(x) for x in locais):
+    if achado is not None and not (achado and dentro(achado)):
         fora = True
 print(json.dumps({"fora": fora}))
 """
@@ -121,14 +145,15 @@ def carregar_config(requisitos: Optional[str] = None) -> Tuple[dict, str]:
 _REQUISITO = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9._!+]+)\s*(;[^\n]*?)?\s*((?:--hash=sha256:[0-9a-f]{64}\s*)+)$")
 
 
-def _requisitos_da_lista(requisitos: str) -> Dict[str, str]:
-    """Nome normalizado -> versão. Cada requisito tem de ser `nome==versão [; marcador]` com ao menos um --hash=sha256.
+def _itens_da_lista(requisitos: str) -> List[Tuple[str, str, str]]:
+    """(nome normalizado, versão, marcador ou "") de cada requisito. Cada requisito tem de ser `nome==versão [; marcador]`
+    com ao menos um --hash=sha256.
 
     Qualquer outra linha (opção como --index-url, -r, requisito sem hash ou sem `==`) levanta ValueError.
     """
     with open(requisitos, encoding="utf-8") as arq:
         texto = arq.read()
-    achados: Dict[str, str] = {}
+    itens: List[Tuple[str, str, str]] = []
     for linha in re.sub(r"\\[ \t]*\r?\n", " ", texto).splitlines():
         linha = linha.strip()
         if not linha or linha.startswith("#"):
@@ -138,10 +163,16 @@ def _requisitos_da_lista(requisitos: str) -> Dict[str, str]:
         achado = _REQUISITO.match(linha) if corte > 0 else None
         if achado is None:
             raise ValueError("linha de requisito invalida")
-        achados[re.sub(r"[-_.]+", "-", achado.group(1).lower())] = achado.group(2)
-    if not achados:
+        marcador = (achado.group(3) or "").lstrip(";").strip()
+        itens.append((re.sub(r"[-_.]+", "-", achado.group(1).lower()), achado.group(2), marcador))
+    if not itens:
         raise ValueError("lista vazia")
-    return achados
+    return itens
+
+
+def _requisitos_da_lista(requisitos: str) -> Dict[str, str]:
+    """Nome normalizado -> versão (levanta ValueError se a lista não é válida)."""
+    return {nome: versao for nome, versao, _ in _itens_da_lista(requisitos)}
 
 
 def nomes_da_lista(requisitos: str) -> Dict[str, str]:
@@ -155,11 +186,31 @@ def _nao_criou(etapa: str, status: Optional[int] = None) -> RuntimeError:
     return RuntimeError("AMBIENTE-NAO-CRIOU (etapa: " + etapa + extra + ")")
 
 
+def _desfazer(destino: str, criado_por_nos: bool) -> None:
+    """Deixa `destino` como a chamada o encontrou: some se ela o criou; volta a vazio se já existia (e estava vazio)."""
+    if os.path.islink(destino) or not os.path.isdir(destino):
+        return
+    if criado_por_nos:
+        shutil.rmtree(destino, ignore_errors=True)
+        return
+    for nome in os.listdir(destino):       # a pasta estava vazia na entrada: tudo o que há aqui foi criado por esta chamada
+        caminho = os.path.join(destino, nome)
+        if os.path.isdir(caminho) and not os.path.islink(caminho):
+            shutil.rmtree(caminho, ignore_errors=True)
+        else:
+            try:
+                os.unlink(caminho)
+            except OSError:
+                pass
+
+
 def criar_venv(requisitos: str, destino: str) -> str:
     """Cria um venv NOVO em `destino` com a lista fixada e devolve o python dele.
 
     Qualquer falha (lista sem hash ou inválida, hash errado, roda ausente, pip, venv, prazo) levanta
     RuntimeError("AMBIENTE-NAO-CRIOU ..."). `destino` que já existe e não está vazio é recusado e nunca é apagado.
+    Se a instalação falha, `destino` volta ao estado de entrada (some, se foi criado aqui; fica vazio, se já existia vazio):
+    uma nova tentativa com o mesmo destino é possível.
     """
     try:
         _requisitos_da_lista(requisitos)
@@ -194,9 +245,8 @@ def criar_venv(requisitos: str, destino: str) -> str:
             raise _nao_criou("pip", feito.returncode)
         if not os.path.isfile(py):
             raise _nao_criou("venv")
-    except RuntimeError:
-        if criado_por_nos and os.path.isdir(destino) and not os.path.islink(destino):
-            shutil.rmtree(destino, ignore_errors=True)      # só o que esta chamada criou
+    except BaseException:
+        _desfazer(destino, criado_por_nos)
         raise
     finally:
         shutil.rmtree(home, ignore_errors=True)
@@ -269,10 +319,13 @@ def comando_pytest(py: str, cfg: dict, comando_manifesto: Optional[List[str]] = 
     return cmd
 
 
-def _rodar_sonda(py: str, codigo: str, cwd: str, env: Dict[str, str], argumentos: Optional[List[str]] = None) -> Optional[dict]:
+def _rodar_sonda(py: str, codigo: str, cwd: str, env: Dict[str, str], argumentos: List[str]) -> Optional[dict]:
+    """Roda a sonda isolada (-I -B) e devolve o JSON dela; saída diferente de zero ou resposta inválida = None."""
     try:
-        feito = subprocess.run([py, "-c", codigo] + (argumentos or []), cwd=cwd, env=env, capture_output=True,
+        feito = subprocess.run([py, "-I", "-B", "-c", codigo] + argumentos, cwd=cwd, env=env, capture_output=True,
                                text=True, timeout=PRAZO_SONDA)
+        if feito.returncode != 0:
+            return None
         visto = json.loads(feito.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
@@ -280,40 +333,51 @@ def _rodar_sonda(py: str, codigo: str, cwd: str, env: Dict[str, str], argumentos
 
 
 def conferir_sombreamento(py: str, cwd: str, env: Dict[str, str]) -> List[str]:
-    """["AMBIENTE-PYTEST-SOMBREADO"] se algum módulo do pytest resolve para fora do venv (cwd e PYTHONPATH no sys.path)."""
+    """[] ou ["AMBIENTE-PYTEST-SOMBREADO"]: algum módulo do pytest resolve para fora do venv (cwd e PYTHONPATH no sys.path).
+
+    Sonda que falha ou responde errado também devolve ["AMBIENTE-PYTEST-SOMBREADO"]: sem prova de que nada sombreia,
+    o ambiente é recusado (nunca [] por falta de resposta).
+    """
     visto = _rodar_sonda(py, SONDA_SOMBRA, cwd, env, [json.dumps(list(MODULOS_DO_AMBIENTE))])
-    if visto is None or not isinstance(visto.get("fora"), bool):
-        return ["AMBIENTE-SONDA-SEM-RESPOSTA"]
-    return ["AMBIENTE-PYTEST-SOMBREADO"] if visto["fora"] else []
+    if visto is None or not isinstance(visto.get("fora"), bool) or visto["fora"]:
+        return ["AMBIENTE-PYTEST-SOMBREADO"]
+    return []
+
+
+def _inventario_confere(visto: dict, ignorar: set) -> bool:
+    """Os pacotes do venv são exatamente os requisitos ATIVOS da lista neste interpretador, nas versões fixadas."""
+    ativos = {}
+    for nome, versao in visto["ativos"]:
+        ativos[str(nome)] = str(versao)
+    achados = []
+    for nome, versao, no_venv in visto["dists"]:
+        if no_venv and (nome in ativos or nome not in ignorar):
+            achados.append((str(nome), str(versao)))
+    return sorted(achados) == sorted(ativos.items())
 
 
 def conferir(py: str, requisitos: str, cfg: dict, cwd: str, env: Dict[str, str]) -> List[str]:
     """Códigos FIXOS (sem texto do projeto) dos problemas do ambiente, ORDENADOS; lista vazia = o ambiente é o da lista.
 
-    O PYTHONPATH do manifesto aponta para o src do projeto: um sitecustomize.py nele já executa código do projeto
-    ANTES de a sonda o enxergar; por isso a sonda o acusa pelo caminho de onde veio.
+    A sonda roda isolada (`-I -B`) e simula o sys.path da execução (cwd + PYTHONPATH do manifesto): nenhum sitecustomize,
+    .pth ou módulo do projeto executa antes da recusa; o arquivo é acusado pelo caminho onde o localizador o acha.
+    Distribuição fora do venv (do projeto) = AMBIENTE-DIST-ESTRANHA. Pacotes do venv diferentes dos requisitos ativos da
+    lista (a mais, a menos ou em outra versão) ou sonda sem resposta = AMBIENTE-NAO-CRIOU: o venv não é o da lista.
     """
     problemas: List[str] = []
     try:
-        lista = _requisitos_da_lista(requisitos)
+        itens = _itens_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         return ["AMBIENTE-NAO-CRIOU"]
-    visto = _rodar_sonda(py, SONDA, cwd, env)
+    visto = _rodar_sonda(py, SONDA, cwd, env, [json.dumps(itens)])
     if visto is None:
-        return ["AMBIENTE-SONDA-SEM-RESPOSTA"]
+        return ["AMBIENTE-NAO-CRIOU"]
     try:
         ignorar = set(cfg.get("ignorar_dists_do_venv", []))
-        nomes_vistos = set()
-        for nome, _versao, no_venv in visto["dists"]:
-            if not no_venv:
-                problemas.append("AMBIENTE-DIST-ESTRANHA")          # dist-info/egg-info fora do venv (do projeto, do cwd)
-            elif nome not in lista and nome not in ignorar:
-                problemas.append("AMBIENTE-DIST-FORA-DA-LISTA")
-            if no_venv:
-                nomes_vistos.add(nome)
-        for obrigatorio in ("pytest", "pluggy", "iniconfig", "packaging"):
-            if obrigatorio in lista and obrigatorio not in nomes_vistos:
-                problemas.append("AMBIENTE-DIST-FALTANDO")
+        if any(not no_venv for _nome, _versao, no_venv in visto["dists"]):
+            problemas.append("AMBIENTE-DIST-ESTRANHA")          # dist-info/egg-info fora do venv (do projeto, do cwd)
+        if not _inventario_confere(visto, ignorar):
+            problemas.append("AMBIENTE-NAO-CRIOU")
         permitidos = sorted(x for x in cfg.get("entry_points_pytest11", []))
         achados = sorted(str(n) + "=" + str(v) for n, v in visto["eps"])
         if achados != permitidos:
@@ -326,7 +390,7 @@ def conferir(py: str, requisitos: str, cfg: dict, cwd: str, env: Dict[str, str])
             if caminho and not caminho.startswith(prefixos + (stdlib, "/etc/python")):
                 problemas.append("AMBIENTE-SITECUSTOMIZE")
     except (KeyError, TypeError, ValueError):
-        return ["AMBIENTE-SONDA-SEM-RESPOSTA"]
+        return ["AMBIENTE-NAO-CRIOU"]
     problemas += conferir_sombreamento(py, cwd, env)
     if os.path.lexists(os.path.join(cwd, ".pytest.ini")):
         problemas.append("AMBIENTE-CONFIG-OCULTA")
