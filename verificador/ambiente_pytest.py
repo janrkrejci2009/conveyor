@@ -21,8 +21,8 @@ pip nem da sonda é repassada.
 Limite conhecido: produto que registra plugin no momento do import roda no mesmo processo do pytest e nenhuma sonda
 daqui o prova; isso fica para a caixa-preta.
 
-Variável CRITERIO_WHEELHOUSE: só em teste; faz o pip instalar offline de uma pasta de rodas (--no-index --find-links).
-O `--require-hashes` vale sempre.
+A instalação é sempre OFFLINE (`--no-index --find-links`): as rodas vêm da pasta local `rodas/` ao lado deste módulo; sem
+rodas, `criar_venv` recusa. Variável CRITERIO_WHEELHOUSE: só em teste; troca essa pasta. O `--require-hashes` vale sempre.
 """
 from __future__ import annotations
 
@@ -100,9 +100,21 @@ for d in md.distributions(path=execucao):
 def de_onde(mod):
     achado = origem(mod, largada)
     return os.path.realpath(achado) if achado else ""
+def presente(mod):
+    # o módulo existe como arquivo (módulo ou pacote com __init__) dentro do venv; pasta sem __init__ não conta
+    spec = maq.PathFinder.find_spec(mod, sorted(venv))
+    return bool(spec is not None and spec.origin and os.path.isfile(spec.origin) and dentro(spec.origin))
+faltam = []
+for mod in json.loads(sys.argv[2]):
+    try:
+        if not presente(mod):
+            faltam.append(mod)
+    except Exception:
+        faltam.append(mod)
 print(json.dumps({"dists": dists, "eps": eps, "ativos": ativos, "sitecustomize": de_onde("sitecustomize"),
-                  "usercustomize": de_onde("usercustomize"), "venv": sorted(venv),
-                  "prefix": os.path.realpath(sys.prefix)}))
+                  "usercustomize": de_onde("usercustomize"), "venv": sorted(venv), "faltam": faltam,
+                  "prefix": os.path.realpath(sys.prefix), "stdlib": os.path.realpath(sysconfig.get_paths()["stdlib"]),
+                  "versao": "%d.%d" % sys.version_info[:2]}))
 """
 
 SONDA_SOMBRA = _PREAMBULO + r"""
@@ -186,40 +198,49 @@ def _nao_criou(etapa: str, status: Optional[int] = None) -> RuntimeError:
     return RuntimeError("AMBIENTE-NAO-CRIOU (etapa: " + etapa + extra + ")")
 
 
-def _desfazer(destino: str, criado_por_nos: bool) -> None:
-    """Deixa `destino` como a chamada o encontrou: some se ela o criou; volta a vazio se já existia (e estava vazio)."""
-    if os.path.islink(destino) or not os.path.isdir(destino):
-        return
-    if criado_por_nos:
-        shutil.rmtree(destino, ignore_errors=True)
-        return
-    for nome in os.listdir(destino):       # a pasta estava vazia na entrada: tudo o que há aqui foi criado por esta chamada
-        caminho = os.path.join(destino, nome)
-        if os.path.isdir(caminho) and not os.path.islink(caminho):
-            shutil.rmtree(caminho, ignore_errors=True)
-        else:
-            try:
-                os.unlink(caminho)
-            except OSError:
-                pass
+RODAS_PADRAO = os.path.join(AQUI, "rodas")
+
+
+def _pasta_de_rodas() -> str:
+    """Fonte LOCAL das rodas: CRITERIO_WHEELHOUSE (só em teste) ou `rodas/` ao lado deste módulo. Nunca o índice."""
+    casa = os.environ.get("CRITERIO_WHEELHOUSE", "") or RODAS_PADRAO
+    if not os.path.isdir(casa):
+        raise _nao_criou("rodas")
+    try:
+        if not any(nome.endswith(".whl") for nome in os.listdir(casa)):
+            raise _nao_criou("rodas")
+    except OSError:
+        raise _nao_criou("rodas")
+    return casa
+
+
+def _reservar(destino: str) -> None:
+    """Cria `destino` de forma EXCLUSIVA (só a conta dona). Já existindo (pasta, arquivo ou link), recusa sem tocar nele."""
+    try:
+        os.makedirs(os.path.dirname(destino), exist_ok=True)
+        os.mkdir(destino, 0o700)
+    except OSError:
+        raise _nao_criou("destino")
 
 
 def criar_venv(requisitos: str, destino: str) -> str:
     """Cria um venv NOVO em `destino` com a lista fixada e devolve o python dele.
 
     Qualquer falha (lista sem hash ou inválida, hash errado, roda ausente, pip, venv, prazo) levanta
-    RuntimeError("AMBIENTE-NAO-CRIOU ..."). `destino` que já existe e não está vazio é recusado e nunca é apagado.
-    Se a instalação falha, `destino` volta ao estado de entrada (some, se foi criado aqui; fica vazio, se já existia vazio):
-    uma nova tentativa com o mesmo destino é possível.
+    RuntimeError("AMBIENTE-NAO-CRIOU ..."). A instalação é OFFLINE: `--no-index --find-links <pasta local de rodas>`
+    (`rodas/` ao lado do módulo; CRITERIO_WHEELHOUSE a substitui, só em teste), com `--require-hashes --no-deps
+    --only-binary :all:`; sem rodas locais a chamada recusa antes de criar qualquer coisa.
+
+    `destino` tem de NÃO existir: a chamada o cria de forma exclusiva e só ela o apaga, se a instalação falhar. Destino
+    que já existe (mesmo vazio, arquivo ou link) é recusado sem ser tocado: nada que o chamador tenha lá é apagado.
     """
     try:
         _requisitos_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         raise _nao_criou("lista")
+    casa = _pasta_de_rodas()
     destino = os.path.abspath(destino)
-    if os.path.lexists(destino) and (os.path.islink(destino) or not os.path.isdir(destino) or os.listdir(destino)):
-        raise _nao_criou("destino")
-    criado_por_nos = not os.path.lexists(destino)
+    _reservar(destino)                    # a partir daqui o destino é nosso: foi criado por esta chamada
     home = tempfile.mkdtemp(prefix="criterio-pip-")
     env = {"PATH": PATH_FIXO, "HOME": home, "TMPDIR": home, "LC_ALL": "C.UTF-8", "PIP_CONFIG_FILE": os.devnull,
            "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
@@ -233,10 +254,7 @@ def criar_venv(requisitos: str, destino: str) -> str:
         if feito.returncode != 0:
             raise _nao_criou("venv", feito.returncode)
         cmd = [py, "-m", "pip", "install", "--quiet", "--require-hashes", "--no-deps", "--only-binary", ":all:",
-               "-r", requisitos]
-        casa = os.environ.get("CRITERIO_WHEELHOUSE", "")      # só para testes offline; fora deles vai ao índice, com hash
-        if casa:
-            cmd += ["--no-index", "--find-links", casa]
+               "--no-index", "--find-links", casa, "-r", requisitos]
         try:
             feito = subprocess.run(cmd, capture_output=True, env=env, timeout=PRAZO_PIP)
         except (OSError, subprocess.SubprocessError):
@@ -246,7 +264,8 @@ def criar_venv(requisitos: str, destino: str) -> str:
         if not os.path.isfile(py):
             raise _nao_criou("venv")
     except BaseException:
-        _desfazer(destino, criado_por_nos)
+        if os.path.isdir(destino) and not os.path.islink(destino):
+            shutil.rmtree(destino, ignore_errors=True)      # criado por esta chamada, nunca de outra pessoa
         raise
     finally:
         shutil.rmtree(home, ignore_errors=True)
@@ -344,6 +363,15 @@ def conferir_sombreamento(py: str, cwd: str, env: Dict[str, str]) -> List[str]:
     return []
 
 
+def _dentro(caminho: str, raiz: str) -> bool:
+    """`caminho` é a própria `raiz` ou está dentro dela, comparando COMPONENTES (`/a/v-x` não está dentro de `/a/v`)."""
+    try:
+        caminho, raiz = os.path.realpath(caminho), os.path.realpath(raiz)
+        return os.path.commonpath([caminho, raiz]) == raiz
+    except (ValueError, TypeError):
+        return False
+
+
 def _inventario_confere(visto: dict, ignorar: set) -> bool:
     """Os pacotes do venv são exatamente os requisitos ATIVOS da lista neste interpretador, nas versões fixadas."""
     ativos = {}
@@ -369,25 +397,25 @@ def conferir(py: str, requisitos: str, cfg: dict, cwd: str, env: Dict[str, str])
         itens = _itens_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         return ["AMBIENTE-NAO-CRIOU"]
-    visto = _rodar_sonda(py, SONDA, cwd, env, [json.dumps(itens)])
+    visto = _rodar_sonda(py, SONDA, cwd, env, [json.dumps(itens), json.dumps(list(MODULOS_DO_AMBIENTE))])
     if visto is None:
         return ["AMBIENTE-NAO-CRIOU"]
     try:
         ignorar = set(cfg.get("ignorar_dists_do_venv", []))
         if any(not no_venv for _nome, _versao, no_venv in visto["dists"]):
             problemas.append("AMBIENTE-DIST-ESTRANHA")          # dist-info/egg-info fora do venv (do projeto, do cwd)
-        if not _inventario_confere(visto, ignorar):
-            problemas.append("AMBIENTE-NAO-CRIOU")
+        faltam = visto["faltam"]
+        if not isinstance(faltam, list) or faltam or not _inventario_confere(visto, ignorar):
+            problemas.append("AMBIENTE-NAO-CRIOU")          # inventário errado ou módulo obrigatório ausente do venv
         permitidos = sorted(x for x in cfg.get("entry_points_pytest11", []))
         achados = sorted(str(n) + "=" + str(v) for n, v in visto["eps"])
         if achados != permitidos:
             problemas.append("AMBIENTE-PLUGIN-FORA-DA-LISTA")
-        prefixos = tuple(os.path.realpath(p) for p in list(visto["venv"]) + [visto["prefix"]])
-        stdlib = os.path.realpath(os.path.dirname(os.__file__))
+        confiaveis = [os.path.realpath(p) for p in list(visto["venv"]) + [visto["prefix"], visto["stdlib"]]]
+        confiaveis.append("/etc/python" + str(visto["versao"]))   # sitecustomize do sistema (Debian/Ubuntu; root)
         for chave in ("sitecustomize", "usercustomize"):
             caminho = visto[chave]
-            # /etc/python3.X/sitecustomize.py é do sistema (Debian/Ubuntu; root; o código do projeto não chega lá).
-            if caminho and not caminho.startswith(prefixos + (stdlib, "/etc/python")):
+            if caminho and not any(_dentro(caminho, raiz) for raiz in confiaveis):
                 problemas.append("AMBIENTE-SITECUSTOMIZE")
     except (KeyError, TypeError, ValueError):
         return ["AMBIENTE-NAO-CRIOU"]

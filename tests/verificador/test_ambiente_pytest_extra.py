@@ -113,17 +113,13 @@ def test_segunda_criacao_no_mesmo_destino_nao_apaga_o_primeiro(amb, config, py):
 def test_falha_no_meio_remove_so_o_que_a_chamada_criou(amb, config, tmp_path, monkeypatch):
     vazio = tmp_path / "vazio"
     vazio.mkdir()
+    (vazio / "nota.txt").write_text("nao e roda", encoding="utf-8")
     monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(vazio))
     novo = tmp_path / "novo"
     with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
         amb.criar_venv(config[1], str(novo))
     assert not novo.exists()
-    existente = tmp_path / "existente-vazia"
-    existente.mkdir()
-    with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
-        amb.criar_venv(config[1], str(existente))
-    assert existente.is_dir()          # a pasta vazia do chamador continua (a chamada não a criou)
-    assert list(existente.iterdir()) == []      # e continua VAZIA: nada do venv parcial fica
+    assert (vazio / "nota.txt").read_text(encoding="utf-8") == "nao e roda"
 
 
 def test_mensagem_de_falha_so_tem_metadados(amb, config, tmp_path, monkeypatch):
@@ -342,21 +338,152 @@ def test_dist_a_mais_no_venv_fora_da_lista_e_achado(amb, config, py, tmp_path):
         shutil.rmtree(extra)
 
 
-# ---- falha temporária: o destino volta ao estado de entrada e a nova tentativa funciona
-def test_nova_tentativa_no_mesmo_destino_vazio_depois_de_falha(amb, config, tmp_path, monkeypatch):
+# ---- destino que já existe: recusado sem tocar; falha temporária: some, e a nova tentativa funciona
+def test_destino_vazio_preexistente_e_recusado_sem_ser_tocado(amb, config, wheelhouse, tmp_path, monkeypatch):
     destino = tmp_path / "v"
     destino.mkdir()
+    chamadas = []
+    real = amb.subprocess.run
+
+    def espia(*args, **kwargs):
+        chamadas.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(amb.subprocess, "run", espia)
+    with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
+        amb.criar_venv(config[1], str(destino))
+    assert chamadas == [], "nenhum processo pode rodar antes de recusar o destino"
+    assert destino.is_dir() and list(destino.iterdir()) == []
+
+
+def test_arquivo_salvo_no_destino_durante_a_falha_nao_e_apagado(amb, config, tmp_path, monkeypatch):
+    # o chamador não pode ter o que é dele apagado: o destino nunca é reaproveitado, e quem aparece nele depois da
+    # reserva exclusiva só pode ser esta chamada. Aqui o destino já existe com uma anotação: tem de sobrar intacta.
+    destino = tmp_path / "v"
+    destino.mkdir()
+    (destino / "anotacao.txt").write_text("minha", encoding="utf-8")
     vazio = tmp_path / "vazio"
     vazio.mkdir()
+    (vazio / "x.whl").write_bytes(b"")
     monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(vazio))
     with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
         amb.criar_venv(config[1], str(destino))
-    assert destino.is_dir() and list(destino.iterdir()) == []
+    assert (destino / "anotacao.txt").read_text(encoding="utf-8") == "minha"
+
+
+def test_nova_tentativa_no_mesmo_destino_depois_de_falha(amb, config, tmp_path, monkeypatch):
+    destino = tmp_path / "v"
+    vazio = tmp_path / "vazio"
+    vazio.mkdir()
+    (vazio / "x.whl").write_bytes(b"")                  # há uma "roda", mas não as da lista: o pip falha no meio
+    monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(vazio))
+    with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
+        amb.criar_venv(config[1], str(destino))
+    assert not destino.exists()
     monkeypatch.setenv("CRITERIO_WHEELHOUSE", str(WHEELHOUSE))
     py = amb.criar_venv(config[1], str(destino))
     assert Path(py).is_file()
     env = amb.env_pytest(str(tmp_path / "home"), {}, py)
     assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
+# ---- instalação offline por padrão: --no-index e fonte local, nunca o índice
+def _espia_pip(amb, monkeypatch):
+    comandos = []
+    real = amb.subprocess.run
+
+    def espia(cmd, *args, **kwargs):
+        if "pip" in cmd:
+            comandos.append(list(cmd))
+            class Falhou:
+                returncode = 1
+                stdout = stderr = b""
+            return Falhou()
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(amb.subprocess, "run", espia)
+    return comandos
+
+
+def test_instalacao_padrao_e_offline_com_a_pasta_local_de_rodas(amb, config, tmp_path, monkeypatch):
+    rodas = tmp_path / "rodas"
+    rodas.mkdir()
+    (rodas / "x.whl").write_bytes(b"")
+    monkeypatch.delenv("CRITERIO_WHEELHOUSE", raising=False)
+    monkeypatch.setattr(amb, "RODAS_PADRAO", str(rodas))
+    comandos = _espia_pip(amb, monkeypatch)
+    with pytest.raises(RuntimeError, match="AMBIENTE-NAO-CRIOU"):
+        amb.criar_venv(config[1], str(tmp_path / "v"))
+    cmd = comandos[0]
+    for opcao in ("--require-hashes", "--no-deps", "--no-index"):
+        assert opcao in cmd
+    assert cmd[cmd.index("--only-binary") + 1] == ":all:"
+    assert cmd[cmd.index("--find-links") + 1] == str(rodas)
+
+
+@pytest.mark.parametrize("preparo", ["ausente", "vazia", "sem_roda"])
+def test_sem_rodas_locais_recusa_antes_de_criar_qualquer_coisa(amb, config, tmp_path, monkeypatch, preparo):
+    rodas = tmp_path / "rodas"
+    if preparo != "ausente":
+        rodas.mkdir()
+    if preparo == "sem_roda":
+        (rodas / "leia.txt").write_text("x", encoding="utf-8")
+    monkeypatch.delenv("CRITERIO_WHEELHOUSE", raising=False)
+    monkeypatch.setattr(amb, "RODAS_PADRAO", str(rodas))
+    comandos = _espia_pip(amb, monkeypatch)
+    with pytest.raises(RuntimeError, match=r"AMBIENTE-NAO-CRIOU \(etapa: rodas\)"):
+        amb.criar_venv(config[1], str(tmp_path / "v"))
+    assert comandos == [] and not (tmp_path / "v").exists()
+
+
+# ---- venv incompleto: módulo obrigatório ausente, mesmo com os metadados no lugar
+@pytest.mark.parametrize("modulo", ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments"])
+def test_modulo_obrigatorio_ausente_com_metadados_presentes_e_recusado(amb, config, py, tmp_path, modulo):
+    site = next(Path(py).parent.parent.glob("lib/python*/site-packages"))
+    pasta = site / modulo
+    guardada = site / (modulo + ".guardada")
+    pasta.rename(guardada)
+    try:
+        env = amb.env_pytest(str(tmp_path), {}, py)
+        assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    finally:
+        guardada.rename(pasta)
+    env = amb.env_pytest(str(tmp_path), {}, py)
+    assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
+def test_pacote_sem_init_no_venv_nao_conta_como_presente(amb, config, py, tmp_path):
+    site = next(Path(py).parent.parent.glob("lib/python*/site-packages"))
+    init = site / "iniconfig" / "__init__.py"
+    guardado = site / "iniconfig" / "__init__.py.guardado"
+    init.rename(guardado)
+    try:
+        env = amb.env_pytest(str(tmp_path), {}, py)
+        assert "AMBIENTE-NAO-CRIOU" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    finally:
+        guardado.rename(init)
+
+
+# ---- origem do sitecustomize: pertencimento por componentes, não por prefixo de texto
+def test_sitecustomize_em_pasta_de_nome_parecido_com_o_venv_e_recusado(amb, config, py, tmp_path):
+    venv = Path(py).parent.parent
+    vizinha = venv.parent / (venv.name + "-parecida")      # o nome começa igual ao do venv
+    vizinha.mkdir()
+    try:
+        (vizinha / "sitecustomize.py").write_text("x = 1\n", encoding="utf-8")
+        env = amb.env_pytest(str(tmp_path / "home"), {"PYTHONPATH": str(vizinha)}, py)
+        assert "AMBIENTE-SITECUSTOMIZE" in amb.conferir(py, config[1], config[0], str(tmp_path), env)
+    finally:
+        shutil.rmtree(vizinha)
+
+
+def test_dentro_compara_componentes(amb, tmp_path):
+    raiz = tmp_path / "v"
+    (raiz / "lib").mkdir(parents=True)
+    (tmp_path / "v-x").mkdir()
+    assert amb._dentro(str(raiz / "lib" / "a.py"), str(raiz))
+    assert amb._dentro(str(raiz), str(raiz))
+    assert not amb._dentro(str(tmp_path / "v-x" / "a.py"), str(raiz))
 
 
 def test_conferir_com_lista_invalida_recusa(amb, config, py, tmp_path):
