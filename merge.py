@@ -91,6 +91,7 @@ REASONS = {
     "commit-pula-ci": "The message of the approved commit asks GitHub to skip the checks; a human decides.",
     "toca-superficie": "The pull request changes the frozen test setup after the Architect's tests commit; a human decides.",
     "toca-verificador": "The pull request changes the criteria verifier script; a human decides.",
+    "base-moved": "A main andou depois da prova deste card; traga a main com git merge e repita as provas.",
     "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
     "acceptance-ilegivel": "O ACCEPTANCE do card não pôde ser lido com segurança.",
 }
@@ -1220,8 +1221,16 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
     return found[0] if found else ""
 
 
+# The piece `merge_base_moved` of `v31`: the tip of main on GitHub has to be an ancestor of the approved head, and one
+# repository gets one merge per pass (`run_queue` call).
+BASE_MOVED_PIECE = "merge_base_moved"
+BASE_MOVED = "base-moved"
+WAIT_MERGED = "repo-merged-this-pass"
+
+
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool,
-            guard_cache: Optional[dict[tuple[str, ...], str]] = None) -> Outcome:
+            guard_cache: Optional[dict[tuple[str, ...], str]] = None,
+            merged_repos: Optional[set[str]] = None) -> Outcome:
     from . import gates  # imported here: gates needs Card from this module
 
     base = queue_dir(root)
@@ -1305,6 +1314,8 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         if card.workspace and view.base:
             done["local_checkout"] = _sync_checkout(runner, entry, card.workspace, decision.url, view.base, root)
         finish(entry, DONE, done)
+        if not reconciled and merged_repos is not None:
+            merged_repos.add(repo.lower())  # a reconciled card was not merged by this pass
         return Outcome(entry.board, entry.task_id, "merge", "merged", decision.url, entry.attempts)
 
     def head_or_base_wrong(view: View) -> Optional[Outcome]:
@@ -1377,6 +1388,41 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             return None
         return fail_now(answer, REASONS[answer], "reject")
 
+    def base_moved_step(repo: str, view: View) -> Optional[Outcome]:
+        """The piece `merge_base_moved`: None to go on, else the outcome. Off, an unlisted repository and a fork read nothing."""
+        mode = modes.modo(settings.v31, BASE_MOVED_PIECE)
+        if mode == modes.OFF or repo.lower() not in settings.unprotected_repos or not view.same_repo:
+            return None
+        shadow = mode == modes.SHADOW
+        if not shadow and merged_repos is not None and repo.lower() in merged_repos:
+            return Outcome(entry.board, entry.task_id, "merge", "waiting", WAIT_MERGED, entry.attempts)
+        owner, name = repo.split("/", 1)
+
+        def unreadable(retry_code: str, exit_code: Optional[int]) -> Optional[Outcome]:
+            if shadow:
+                modes.registrar(root, settings.v31, BASE_MOVED_PIECE, entry.task_id, UNREADABLE, decision.sha)
+                return None
+            return retry(retry_code, exit_code, "")
+
+        head = decision.sha.lower()
+        with _proof_git_env():
+            main = _github_main(runner, owner, name)
+            if main is None:
+                return unreadable("main-read-failed", None)
+            synced = _sync_mirror(root, owner, name, main, head)
+            if synced.place is None:
+                return unreadable(synced.error, synced.exit_code)
+            asked = safegit.run(["git", f"--git-dir={synced.place}", "merge-base", "--is-ancestor", main, head],
+                                env=safegit.env("none"))
+        if asked.returncode == 0:
+            return None
+        if asked.returncode != 1:
+            return unreadable("mirror-failed", asked.returncode)
+        if shadow:
+            modes.registrar(root, settings.v31, BASE_MOVED_PIECE, entry.task_id, BASE_MOVED, decision.sha)
+            return None
+        return fail_now(BASE_MOVED, REASONS[BASE_MOVED], "reject")
+
     found = PR_URL.match(decision.url)
     repo = f"{found.group(1)}/{found.group(2)}" if found else ""
     before = _view(runner, decision.url)
@@ -1398,6 +1444,9 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     guarded = guard_step(repo, before)
     if guarded:
         return guarded
+    moved = base_moved_step(repo, before)
+    if moved:
+        return moved
     unprotected = False
     try:
         if repo.lower() in settings.unprotected_repos:
@@ -1466,8 +1515,9 @@ def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_comma
         pending = base / PENDING
         paths = sorted(pending.glob("*.json")) if pending.is_dir() else []
         guard_cache: dict[tuple[str, ...], str] = {}  # one pass reads the mirror once for the same head and main
+        merged_repos: set[str] = set()  # the repositories this pass merged for real (`merge_base_moved` waits on them)
         return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run,
-                        guard_cache=guard_cache)
+                        guard_cache=guard_cache, merged_repos=merged_repos)
                 for path in paths]
 
 
