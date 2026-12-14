@@ -1,0 +1,21 @@
+# Lista FIXADA de dependências do ambiente de teste (pytest e nada mais), com o hash sha256 de cada roda.
+# Instalada por ambiente_pytest.criar_venv com `pip install --require-hashes --no-deps --only-binary :all:`.
+# Valida para Python 3.9 a 3.14 (rodas py3-none-any; os marcadores pulam o que a versão não precisa).
+# Nenhum plugin de pytest (randomly, xdist, cov...) está aqui de propósito: entry point pytest11 permitido = nenhum.
+# Para trocar uma versão: nova lista com o hash de cada roda, revisada como qualquer mudança de código.
+exceptiongroup==1.3.2 ; python_version < "3.11" \
+    --hash=sha256:41c6a70dfec22050d3d8b43386b059a4dc0bca3f3d40a40971cb206fff1785af
+iniconfig==2.1.0 \
+    --hash=sha256:9deba5723312380e77435581c6bf4935c94cbfab9b1ed33ef8d238ea168eb760
+packaging==26.3 \
+    --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+pluggy==1.6.0 \
+    --hash=sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746
+pygments==2.21.0 \
+    --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9
+pytest==8.4.2 \
+    --hash=sha256:872f880de3fc3a5bdc88a11b39c9710c3497a547cfa9320bc3c5e62fbf272e79
+tomli==2.5.0 ; python_version < "3.11" \
+    --hash=sha256:32a7b79ac57a2e83670ce329ccf675798bc5a2094783a63676866b70503f2e2b
+typing-extensions==4.16.0 ; python_version < "3.13" \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
