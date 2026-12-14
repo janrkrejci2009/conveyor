@@ -9,6 +9,7 @@ The texts of the findings name only a piece or a key, never a value, a path or a
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -77,6 +78,36 @@ def validar(v31_bruto: Any) -> list[tuple[str, str]]:
     return found
 
 
+def _append_whole(descriptor: int, data: bytes) -> None:
+    """Write all of `data`, or raise OSError after taking back the partial tail it left in the file."""
+    start = os.fstat(descriptor).st_size
+    written = 0
+    try:
+        while written < len(data):
+            count = os.write(descriptor, data[written:])
+            if count <= 0:
+                raise OSError(errno.EIO, "short write")
+            written += count
+    except BaseException:
+        if written:
+            _undo_partial(descriptor, start, written)
+        raise
+
+
+def _undo_partial(descriptor: int, start: int, written: int) -> None:
+    """Cut the fragment back to where it began; when that is not possible, end it with a newline."""
+    try:
+        if os.fstat(descriptor).st_size == start + written:
+            os.ftruncate(descriptor, start)
+            return
+    except OSError:
+        pass
+    try:
+        os.write(descriptor, b"\n")
+    except OSError:
+        pass
+
+
 def registrar(root: Union[str, Path], v31_bruto: Any, peca: str, card: str, codigo: str, sha: str,
               *, dry_run: bool = False) -> bool:
     """Append one JSON line (peca, card, codigo, sha) to the shadow file when `peca` is in shadow.
@@ -102,7 +133,7 @@ def registrar(root: Union[str, Path], v31_bruto: Any, peca: str, card: str, codi
                              os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(descriptor, 0o600)
-            os.write(descriptor, line.encode("ascii"))
+            _append_whole(descriptor, line.encode("ascii"))
         finally:
             os.close(descriptor)
     except (OSError, ValueError, TypeError) as error:
