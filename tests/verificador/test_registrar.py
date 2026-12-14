@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_d6ead1e8 (recommitted without helper_lock.py, which main already has).
 """Card 6/9 (Critério v31): registrar o lock só-cria (`registrar`, verificador/registro.py). Testes de aceite do Architect.
 
   registrar --repo R --tests-commit T --card C --registro DIR --aval AVAL.json --assinantes ALLOWED_SIGNERS
