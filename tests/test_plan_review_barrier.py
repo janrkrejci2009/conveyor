@@ -43,7 +43,7 @@ def refusal(plugin, directory, receipts=None, cards=None, **changes):
 
 # --- family -----------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("provider, model", [("openai", "gpt-claude-mix"), ("google", "claude-gemini"), ("x", 5), (7, None)])
+@pytest.mark.parametrize("provider, model", [("anthropic", "gpt-claude-mix"), ("google", "claude-gemini"), ("x", 5), (7, None)])
 def test_a_text_that_names_two_families_or_is_not_text_has_no_family(plugin, provider, model):
     assert plugin.plan_review.family(provider, model) == ""
 
@@ -74,11 +74,11 @@ def test_a_malformed_receipt_or_round_card_is_refused(plugin, receipts_dir, name
     assert world.MARKER not in answer
 
 
-def test_the_rule_passes_a_second_gpt_attempt_and_a_google_one(plugin, receipts_dir):
+def test_the_rule_passes_a_second_gpt_attempt_and_refuses_a_google_author_without_families(plugin, receipts_dir):
     receipts = world.good_receipts()
     receipts[R2]["attempts"] = [["openai", "gpt-5.5"], ["openai-codex", "gpt-5.5"]]
     assert refusal(plugin, receipts_dir, receipts) == ""
-    assert refusal(plugin, receipts_dir, receipts, settings={"reviewer": "rev", "author_family": "google"}) == ""
+    assert refusal(plugin, receipts_dir, receipts, settings={"reviewer": "rev", "author_family": "google"}) != ""
 
 
 def test_the_rule_never_runs_a_command_for_a_missing_receipt(plugin, receipts_dir):

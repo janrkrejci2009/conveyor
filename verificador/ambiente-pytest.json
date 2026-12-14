@@ -1,0 +1,7 @@
+{
+ "versao": 1,
+ "requisitos": "requisitos-pytest.txt",
+ "plugins_p": [],
+ "entry_points_pytest11": [],
+ "ignorar_dists_do_venv": ["pip", "setuptools", "wheel", "pkg-resources", "distribute"]
+}

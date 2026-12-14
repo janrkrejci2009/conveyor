@@ -36,7 +36,7 @@ hermes config set plugins.entries.conveyor.settings.plan_review '{"reviewer": "p
 ```
 
 - `reviewer` is the profile that runs both rounds.
-- `author_family` is the family of the model that writes the plan: `anthropic`, `openai` or `google`. The rounds must run on a model of another family.
+- `author_family` is the family of the model that writes the plan. It must be a name in the `families` setting of the implementer's profile (`{name: {providers: [...], model_prefixes: [...]}}`); without `families`, the names are `anthropic` and `openai`, and a name such as `google` needs an override of `families`. A model belongs to a family when its provider is listed by that family only (exact match) and its name starts with one of that family's prefixes only; anything else has no family and is refused. The rounds must run on a model of another family. An invalid `families` setting refuses the card.
 - An absent key changes nothing. An invalid value refuses every card of the profile.
 - `hermes conveyor doctor` reads the `plan_review` key of the profile but does not check it: it reports no finding for an invalid value, so the first sign of one is a refused card.
 

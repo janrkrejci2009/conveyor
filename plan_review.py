@@ -330,39 +330,74 @@ def _discard(partial: Path) -> None:
 # --- The rule for an implementer card: two receipts that approve its exact body ---------------------
 
 PLAN_FIELD = "PLAN REVIEW"
-FAMILIES = ("anthropic", "openai", "google")
-_FAMILY_WORDS = (("anthropic", ("claude", "anthropic")),
-                 ("openai", ("gpt", "openai", "codex", "chatgpt")),
-                 ("google", ("gemini", "google")))
+DEFAULT_FAMILIES = {
+    "anthropic": {"providers": ["claude-subscription-directsdk-experimental", "anthropic"],
+                  "model_prefixes": ["claude-"]},
+    "openai": {"providers": ["openai-codex", "openai"], "model_prefixes": ["gpt-", "o1", "o3", "o4"]},
+}
+FAMILIES = tuple(DEFAULT_FAMILIES)
 
 Show = Callable[[str], Optional[str]]
 
 
-def _families(text: Any) -> set[str]:
-    low = text.lower() if isinstance(text, str) else ""
-    return {name for name, words in _FAMILY_WORDS if any(word in low for word in words)}
+def _name_list(value: Any) -> Optional[list[str]]:
+    if not isinstance(value, list) or not value:
+        return None
+    names = [item.strip().lower() if isinstance(item, str) else "" for item in value]
+    return names if all(names) else None
 
 
-def family(provider: Any, model: Any) -> str:
-    """The model family of an attempt: anthropic, openai or google, or "" when it is unknown or the two disagree."""
-    found = _families(provider) | _families(model)
-    return next(iter(found)) if len(found) == 1 else ""
+def _family_map(families: Any = None) -> dict[str, tuple[list[str], list[str]]]:
+    """The valid `families` setting as {name: (providers, model prefixes)}, in lowercase. None is the default.
+
+    Raises Refused for any other form. The message never holds a value of the setting.
+    """
+    if families is None:
+        families = DEFAULT_FAMILIES
+    invalid = _refuse("the families setting of the implementer profile is not a mapping of names to "
+                      "providers and model_prefixes lists.")
+    if not isinstance(families, dict) or not families:
+        raise invalid
+    found: dict[str, tuple[list[str], list[str]]] = {}
+    for name, entry in families.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
+            raise invalid
+        providers, prefixes = _name_list(entry.get("providers")), _name_list(entry.get("model_prefixes"))
+        if providers is None or prefixes is None:
+            raise invalid
+        found[name] = (providers, prefixes)
+    return found
+
+
+def family(provider: Any, model: Any, families: Any = None) -> str:
+    """The model family of an attempt, from the `families` map (None: the default), or "" when it is unknown.
+
+    The provider must be listed (exact, trimmed, lowercase) by exactly one family, the model must start with a
+    prefix of exactly one family, and both must be the same family. Raises Refused when the map is invalid.
+    """
+    mapping = _family_map(families)
+    low_provider = provider.strip().lower() if isinstance(provider, str) else ""
+    low_model = model.lower() if isinstance(model, str) else ""
+    by_provider = {name for name, (providers, _) in mapping.items() if low_provider in providers}
+    by_model = {name for name, (_, prefixes) in mapping.items() if any(low_model.startswith(p) for p in prefixes)}
+    return next(iter(by_provider)) if len(by_provider) == 1 and by_provider == by_model else ""
 
 
 def _is_int(value: Any, expected: int) -> bool:
     return type(value) is int and value == expected
 
 
-def _check_settings(settings: Any) -> tuple[str, str]:
-    """(reviewer, author family) of a valid `plan_review` setting. Raises Refused."""
+def _check_settings(settings: Any, families: Any = None) -> tuple[str, str]:
+    """(reviewer, author family) of a valid `plan_review` setting, with the `families` map. Raises Refused."""
+    known = _family_map(families)
     if not isinstance(settings, dict):
         raise _refuse("the plan_review setting of the profile is not a mapping.")
     reviewer = _text(settings.get("reviewer"))
     author = _text(settings.get("author_family"))
     if not reviewer:
         raise _refuse("the plan_review setting has no reviewer.")
-    if author not in FAMILIES:
-        raise _refuse(f"the plan_review setting has no known author_family ({', '.join(FAMILIES)}).")
+    if author not in known:
+        raise _refuse("the plan_review setting has no author_family that is a name in the families setting.")
     return reviewer, author
 
 
@@ -384,15 +419,15 @@ def _load_receipt(directory: Path, board: str, task: str) -> dict:
     return data
 
 
-def _check_attempts(receipt: dict, task: str, author: str) -> None:
+def _check_attempts(receipt: dict, task: str, author: str, families: Any = None) -> None:
     attempts = receipt.get("attempts")
     if not isinstance(attempts, list) or not attempts:
         raise _refuse(f"the receipt of round {task} records no model attempt.")
     for item in attempts:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             raise _refuse(f"the receipt of round {task} has a malformed model attempt.")
-        kind = family(item[0], item[1])
-        if kind not in FAMILIES:
+        kind = family(item[0], item[1], families)
+        if not kind:
             raise _refuse(f"the receipt of round {task} has a model attempt of an unknown family.")
         if kind == author:
             raise _refuse(f"the receipt of round {task} has a model attempt on the author's family.")
@@ -422,13 +457,14 @@ def _check_round_card(data: dict, receipt: dict, task: str, reviewer: str) -> No
         raise _refuse(f"round card {task} changed after its receipt.")
 
 
-def refusal(body: Any, *, task_id: str, board: str, show: Show, directory: Path, settings: Any) -> str:
+def refusal(body: Any, *, task_id: str, board: str, show: Show, directory: Path, settings: Any,
+            families: Any = None) -> str:
     """Why the card `task_id`, whose body is `body`, has no valid plan review; "" when it has one.
 
     Any error counts as a refusal. A message names a field and task ids, never text of a card.
     """
     try:
-        reviewer, author = _check_settings(settings)
+        reviewer, author = _check_settings(settings, families)
         text = body if isinstance(body, str) else ""
         first, second = _plan_ids(text, task_id)
         r1, r2 = _load_receipt(directory, board, first), _load_receipt(directory, board, second)
@@ -439,7 +475,7 @@ def refusal(body: Any, *, task_id: str, board: str, show: Show, directory: Path,
         for task, receipt in ((first, r1), (second, r2)):
             if _text(receipt.get("profile")) != reviewer:
                 raise _refuse(f"round {task} was not reviewed by the reviewer of the plan_review setting.")
-            _check_attempts(receipt, task, author)
+            _check_attempts(receipt, task, author, families)
         cards = {first: _round_card(show, first), second: _round_card(show, second)}
         if first not in _parents(cards[second]):
             raise _refuse(f"round {second} does not have round {first} as a parent.")
@@ -457,7 +493,7 @@ def refusal(body: Any, *, task_id: str, board: str, show: Show, directory: Path,
         return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
 
 
-def card_refusal(*, task_id: str, board: str, show: Show, directory: Path, settings: Any) -> str:
+def card_refusal(*, task_id: str, board: str, show: Show, directory: Path, settings: Any, families: Any = None) -> str:
     """`refusal` for a card that is read through `show`. An unreadable card or an error is a refusal."""
     try:
         if not SAFE_NAME.fullmatch(board or "") or not TASK_ID.fullmatch(task_id or ""):
@@ -467,7 +503,8 @@ def card_refusal(*, task_id: str, board: str, show: Show, directory: Path, setti
         card = data.get("task") if isinstance(data, dict) else None
         if not isinstance(card, dict) or _text(card.get("id")) != task_id or not isinstance(card.get("body"), str):
             return f"conveyor: plan review: could not read card {task_id}."
-        return refusal(card["body"], task_id=task_id, board=board, show=show, directory=directory, settings=settings)
+        return refusal(card["body"], task_id=task_id, board=board, show=show, directory=directory, settings=settings,
+                       families=families)
     except Exception as error:
         return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
 
