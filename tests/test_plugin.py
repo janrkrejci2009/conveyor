@@ -234,7 +234,8 @@ SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_repos": "list", "merge_method": "str", "merge_max_attempts": "int",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool",
                  "merge_required_checks": "dict", "merge_ci_wait_minutes": "int",
-                 "merge_unprotected_repos": "list", "plan_review": "dict"}
+                 "merge_unprotected_repos": "list", "plan_review": "dict",
+                 "v31": "dict", "families": "dict", "judge_families": "list", "lineage": "dict"}
 
 
 def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
@@ -252,10 +253,13 @@ def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
 
 
 def test_every_setting_the_code_reads_is_in_the_manifest():
+    # Every *.py of the package, outside tests/ and verificador/, so a new module (modes.py, guard.py) needs no edit here.
+    # Two forms read a setting: `get("x", default=` and `"x" in settings`.
     read = set()
-    for name in ("__init__.py", "chain.py", "merge.py"):
-        read |= set(re.findall(r'\bget(?:_config)?\("([a-z_]+)", default=', (ROOT / name).read_text(encoding="utf-8")))
-    read |= set(re.findall(r'"(plan_review)" in settings', (ROOT / "doctor.py").read_text(encoding="utf-8")))
+    for path in ROOT.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        read |= set(re.findall(r'\bget(?:_config)?\("([a-z_0-9]+)", default=', text))
+        read |= set(re.findall(r'"([a-z_0-9]+)" in settings\b', text))
     assert read == set(MANIFEST["config_schema"])
 
 

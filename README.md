@@ -35,6 +35,7 @@ flowchart LR
 ```
 
 The implementer hands the card over with the proof of every acceptance criterion, and conveyor refuses a handoff with a missing proof or a changed tests commit.
+With the piece `handoff_acceptance_v2` of the `v31` setting on, the handoff needs exactly one proof for each criterion of the v2 ACCEPTANCE section (an indented item and a `- CSV:` line count), and the merge queue refuses a different count ([docs/merge.md](docs/merge.md)); with the piece `handoff_surface` on, the handoff also refuses a change of the frozen test surface (pytest configuration, `conftest.py`, `pyproject.toml` and the other paths of `verificador.manifesto.SUPERFICIE_PADRAO`) that the manifest `.criterio/<card>.json` of the tests commit does not freeze with the same blob; a change that came from main, a clean three-way merge included, is accepted, and a tests commit with no manifest is accepted (in shadow, with the line `sem-manifesto`).
 Each reviewer runs the proofs again on its own model. A return sends the card back to the implementer, and a new commit starts the chain again at the first reviewer.
 The chain holds as many reviewers as you list; the drawing shows two. A third real return is not made: the card is blocked for whoever wrote the brief, to raise the model or rewrite the card.
 [docs/concepts.md](docs/concepts.md) follows a card from the brief to the merge, and [docs/review-chain.md](docs/review-chain.md) covers the chain.
