@@ -464,10 +464,13 @@ def _shadow(root: Any, v31: Any, card: Card, head: str, metadata: dict, body: st
         return
 
 
-def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None) -> str:
+def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None,
+                    raw: Optional[Raw] = None) -> str:
     """The refusal for the implementer's `kanban_request_review` of a code change, or \"\". Never raises.
 
     `v31` is the raw `v31` setting and `root` the Hermes root where the shadow is written (None: nothing is written).
+    `raw` runs the two read-only git commands of the three-way check (`run_bytes` when None); the worker's hook passes
+    the shielded one of the merge.
     """
     try:
         metadata = args.get("metadata") if isinstance(args, dict) else None
@@ -498,18 +501,18 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
         if card is None:
             return _refuse("conveyor could not read the card, so it did not check the handoff. Call "
                            "kanban_request_review again.")
-        raw = card.raw_body or card.body  # the v2 count reads the body unstripped: a stripped indent would hide a header
+        unstripped = card.raw_body or card.body  # the v2 count reads the body unstripped: a stripped indent would hide a header
         expected = criteria(card.body)
         if mode == modes.ON:
             try:
-                expected = criteria_v2(raw)
+                expected = criteria_v2(unstripped)
             except secao.CriterioIlegivel:
                 return _unreadable_refusal()
             proofs = metadata.get("acceptance")
             if expected and isinstance(proofs, list) and not proofs:
                 return _count_refusal(len(expected), 0)
         elif mode == modes.SHADOW:
-            _shadow(root, v31, card, head, metadata, raw)
+            _shadow(root, v31, card, head, metadata, unstripped)
         refusal = proof_refusal(metadata, len(expected), expected)
         if refusal:
             return refusal
@@ -519,6 +522,6 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
         if not tests:
             return _refuse("the brief has no TESTS field, so there is no commit of the Architect's tests to keep. Post "
                            f"a kanban_comment for the Architect that says so and call {BLOCK}.")
-        return tests_refusal(git, card.workspace, tests, head, local_main=True)
+        return tests_refusal(git, card.workspace, tests, head, local_main=True, raw=raw)
     except Exception:
         return _refuse("conveyor could not check the handoff. Call kanban_request_review again.")

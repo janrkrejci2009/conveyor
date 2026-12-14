@@ -288,8 +288,10 @@ def register(ctx: PluginContext) -> None:
         own = os.environ.get("HERMES_KANBAN_TASK", "")
         if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
             return None
-        message = gates.handoff_refusal(args, show=lambda: read_card(read), git=merge.run_command,
-                                        v31=ctx.get_config("v31", default=None), root=doctor.hermes_root())
+        with merge._proof_git_env():  # every git of the handoff, `merge.run_command` too, runs with no replacements or grafts
+            message = gates.handoff_refusal(args, show=lambda: read_card(read), git=merge.run_command,
+                                            v31=ctx.get_config("v31", default=None), root=doctor.hermes_root(),
+                                            raw=merge._proof_raw)
         return {"action": "block", "message": message} if message else None
 
     def chain_scope() -> dict:
