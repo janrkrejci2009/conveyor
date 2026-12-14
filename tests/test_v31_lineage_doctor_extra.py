@@ -137,3 +137,55 @@ def test_unknown_implementer_family_does_not_hide_an_unknown_listed_profile(home
     found = report(home)
     assert sorted(item.code for item in new(found)) == ["familia-desconhecida", "familia-desconhecida"]
     assert {"impl" in item.message or "arch" in item.message for item in new(found)} == {True}
+
+
+# --- (ii) compares with the implementer, (iii) with the profile's own model ----------------------------
+
+def _arch_in_openai(home, fallback_provider, fallback_model):
+    world(home)
+    edit(home, "arch", model={"default": "gpt-5-test", "provider": "openai-codex"},
+         fallback_providers=[{"provider": fallback_provider, "model": fallback_model}])
+
+
+def test_profile_in_another_family_with_a_fallback_in_the_implementer_family_gets_both_codes(home):
+    _arch_in_openai(home, ANTHROPIC_PROVIDER, "claude-opus-5-5")
+    assert new_codes(home) == ["fallback-fora-da-familia", "linhagem-familias-diferentes"]
+
+
+def test_profile_in_another_family_with_a_fallback_in_its_own_family_gets_only_the_family_code(home):
+    _arch_in_openai(home, "openai-codex", "gpt-5-test")
+    assert new_codes(home) == ["linhagem-familias-diferentes"]
+
+
+def test_profile_in_the_implementer_family_with_a_fallback_in_another_family_gets_only_the_fallback_code(home):
+    world(home)
+    edit(home, "arch", fallback_providers=[{"provider": "openai-codex", "model": "gpt-5-test"}])
+    assert new_codes(home) == ["fallback-fora-da-familia"]
+
+
+def test_fallback_outside_the_profile_family_is_found_when_the_implementer_family_is_unknown(home):
+    world(home)
+    edit(home, "impl", model={"default": "mystery-9", "provider": ANTHROPIC_PROVIDER})
+    edit(home, "arch", fallback_providers=[{"provider": "openai-codex", "model": "gpt-5-test"}])
+    assert new_codes(home) == ["fallback-fora-da-familia", "familia-desconhecida"]
+
+
+# --- precedence also when the unreadable profile is in the review_chain ---------------------------------
+
+def test_invalid_families_is_reported_when_a_review_chain_profile_cannot_be_read(home):
+    world(home, families="invalid", lineage=("rev",))
+    _break_yaml(home, "rev")
+    assert new_codes(home) == ["families-invalida"]
+
+
+def test_invalid_judge_families_is_reported_when_a_review_chain_profile_cannot_be_read(home):
+    world(home, judge=("nonexistent",), lineage=("rev",))
+    _break_yaml(home, "rev")
+    assert new_codes(home) == ["judge-families-invalida"]
+
+
+def test_review_chain_profile_that_cannot_be_read_still_fails_loudly_when_the_settings_are_valid(home):
+    world(home)
+    _break_yaml(home, "rev")
+    with pytest.raises(Exception):
+        report(home)

@@ -75,8 +75,10 @@ def roles_of(facts: ProfileFacts) -> list[Role]:
     return [role for role in Role if qualified(role.value) in facts.auto_load]
 
 
-def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -> list[Finding]:
-    """Findings for one profile. `reviewers` holds the facts of each review_chain entry, in order."""
+def check_profile(facts: ProfileFacts, reviewers: Sequence[Optional[ProfileFacts]] = ()) -> list[Finding]:
+    """Findings for one profile. `reviewers` holds the facts of each review_chain entry, in order.
+
+    An entry that is None is a profile whose config.yaml could not be read; it gets no review_chain finding."""
     if not facts.config_found:
         return [Finding(Level.ERROR, "no-config", "The profile has no config.yaml.")]
 
@@ -121,12 +123,12 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
     return findings
 
 
-def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
+def _check_same_model(facts: ProfileFacts, reviewers: Sequence[Optional[ProfileFacts]]) -> list[Finding]:
     if not facts.model:
         return []
     findings = []
     for entry, reviewer in zip(facts.review_chain, reviewers):
-        if reviewer.config_found and not same_profile(entry, facts.name) \
+        if reviewer is not None and reviewer.config_found and not same_profile(entry, facts.name) \
                 and (reviewer.model, reviewer.provider) == (facts.model, facts.provider):
             findings.append(Finding(Level.WARNING, "same-model-review",
                                     f"review_chain lists `{entry}`, which runs on the same model as this profile "
@@ -134,7 +136,7 @@ def _check_same_model(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) ->
     return findings
 
 
-def _check_review_chain(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) -> list[Finding]:
+def _check_review_chain(facts: ProfileFacts, reviewers: Sequence[Optional[ProfileFacts]]) -> list[Finding]:
     setting = f"plugins.entries.{PLUGIN}.settings.review_chain"
     if not facts.review_chain:
         return [Finding(Level.WARNING, "no-review-chain",
@@ -148,6 +150,8 @@ def _check_review_chain(facts: ProfileFacts, reviewers: Sequence[ProfileFacts]) 
         if same_profile(entry, facts.name):
             findings.append(Finding(Level.ERROR, "self-review",
                                     f"review_chain lists this profile, `{entry}`. Name a different profile, or the implementer reviews its own card."))
+            continue
+        if index < len(reviewers) and reviewers[index] is None:
             continue
         reviewer = reviewers[index] if index < len(reviewers) else None
         if reviewer is None or not reviewer.config_found:
@@ -409,14 +413,12 @@ def check_lineage(facts: ProfileFacts, members: Mapping[str, ProfileFacts]) -> l
                   f"The model, fallback_providers or auxiliary of profile `{_label(name)}` has an entry that belongs to no family of the families setting.")
             unknown.add(name.lower())
             continue
-        if not own:
-            continue
-        if kinds[0] != own:
+        if own and kinds[0] != own:
             error("linhagem-familias-diferentes", name,
                   f"The model of lineage profile `{_label(name)}` is in another family than the implementer's. The lineage runs in one family.")
-        if any(kind != own for kind in kinds[1:]):
+        if any(kind != kinds[0] for kind in kinds[1:]):
             error("fallback-fora-da-familia", name,
-                  f"fallback_providers or auxiliary of lineage profile `{_label(name)}` has an entry outside the lineage family. Remove it, or leave the list empty.")
+                  f"fallback_providers or auxiliary of lineage profile `{_label(name)}` has an entry outside the family of that profile's own model. Remove it, or leave the list empty.")
 
     if not reviewer:
         found.append(Finding(Level.WARNING, "plan-reviewer-nao-definido",
@@ -439,14 +441,30 @@ def check_lineage(facts: ProfileFacts, members: Mapping[str, ProfileFacts]) -> l
     return found
 
 
+def _read_reviewers(root: Path, facts: ProfileFacts, tolerate: bool) -> list[Optional[ProfileFacts]]:
+    """Facts of each review_chain entry. With `tolerate`, an unreadable config gives None instead of raising."""
+    found: list[Optional[ProfileFacts]] = []
+    for entry in facts.review_chain:
+        try:
+            found.append(read_profile(root, entry))
+        except Exception:
+            if not tolerate:
+                raise
+            found.append(None)
+    return found
+
+
 def run(root: Path, names: list[str]) -> list[Report]:
     reports = []
     for name in names or role_profiles(root):
         facts = read_profile(root, name)
-        reviewers = [read_profile(root, entry) for entry in facts.review_chain]
+        implementer = facts.config_found and roles_of(facts) == [Role.IMPLEMENT]
+        # An invalid families or judge_families setting needs no other profile, so it is found before any is read:
+        # a reviewer or lineage profile that cannot be read must not hide it.
+        invalid = settings_finding(facts) if implementer else None
+        reviewers = _read_reviewers(root, facts, tolerate=invalid is not None)
         findings = check_profile(facts, reviewers)
-        if facts.config_found and roles_of(facts) == [Role.IMPLEMENT]:
-            invalid = settings_finding(facts)
+        if implementer:
             if invalid is not None:
                 findings.append(invalid)
             else:
