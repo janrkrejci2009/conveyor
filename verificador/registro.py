@@ -1,7 +1,7 @@
 """Subcomando `registrar` (plano "Critério v31", card 6/9, decisões D5, D9 e D10). Só biblioteca padrão, Python >= 3.9.
 
   registrar --repo R --tests-commit T --card C --registro DIR --aval AVAL.json --assinantes ALLOWED_SIGNERS
-            [--ok-jan SIG] [--substitui ID] [--ocultos-json F] [--agora EPOCH]
+            [--ok-jan SIG] [--substitui ID] [--ocultos-json F] [--agora EPOCH] [--corpo-do-card F]
 
 Grava o lock do critério de um card no registro (pasta local, só-cria). Todo lock novo exige o aval da revisão de plano
 (`emitir-aval`), assinado pelo host (`ssh-keygen -Y verify -I host -n criterio-aval-plano`). O registrar confere o aval
@@ -29,9 +29,25 @@ ganha `substitui` (lista ordenada) só quando houve substituição. `--substitui
 `FALHA SUBSTITUTO-SEM-DEFEITUOSO` (saída 1); `--ok-jan` sem nenhum defeituoso ligado é `FALHA OK-SEM-SUBSTITUI` (saída 3).
 Lock ou marca ilegível no registro nunca vira "nada ligado": `ERRO: ...`, saída 3.
 
-Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE, SUBSTITUTO-*); 3 uso (CARD-INVALIDO,
+Portão do substituto disfarçado (card 8/9, `portao_substituto.py`), na mesma conferência e sem mudar o aval (D10): o
+objetivo do plano novo é `portao_substituto.objetivo_do_corpo` do `--corpo-do-card F` (linhas GOAL: + seção ACCEPTANCE,
+que tem de ter o hash do manifesto: senão `FALHA CRITERIO-ALTERADO`; corpo que não é texto UTF-8 ou com dois cabeçalhos
+ACCEPTANCE é `FALHA CRITERIO-ILEGIVEL`); sem a flag, é o `criterios_texto` do manifesto. Cada defeituoso do
+`pacote_substituto` (fechado em <= 30 dias) que não está quitado por descendência e tem o mesmo arquivo de teste, o mesmo
+ID de teste ou objetivo com sobreposição >= 0,6 (objetivo do defeituoso: `<id>.objetivo.txt`, senão o `criterios_texto`
+da marca), mais os ids da `declaracao_substituto.substitui_declarado` que estão no pacote, entra na UNIÃO com os ligados
+do 7/9 e exige o mesmo ok do Jan sobre a mesma mensagem. Sem ele, com o portão contribuindo:
+`FALHA SUBSTITUTO-DISFARCADO-SEM-OK-DO-JAN` (saída 1); só com os do 7/9 segue `FALHA SUBSTITUTO-SEM-OK-DO-JAN`. Com
+`--corpo-do-card`, `<card>.objetivo.txt` (o objetivo, só-cria, 0444) é gravado antes do aval; já existente vale só com
+conteúdo idêntico, senão `FALHA REGISTRO-CONFLITANTE`. O lock continua por último. `--corpo-do-card` com caminho vazio
+e objetivo acima de `portao_substituto.LIMITE_OBJETIVO` bytes (o limite com que o portão o lê de volta) são erro de uso
+(saída 3), antes de qualquer gravação: só a omissão da flag usa o `criterios_texto` do manifesto.
+
+Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE, CRITERIO-ALTERADO,
+CRITERIO-ILEGIVEL, SUBSTITUTO-*); 3 uso (CARD-INVALIDO,
 T-INEXISTENTE, SEM-MANIFESTO, CRITERIO-FORMATO-ANTIGO, OK-SEM-SUBSTITUI e `ERRO: ...` de argumento, git, arquivo ou
-assinatura). As mensagens levam só metadados (códigos, ids de card, hashes), nunca texto do projeto. O despachante chama
+assinatura). As mensagens levam só metadados (códigos, ids de card, hashes, e no portão os caminhos e IDs de teste
+em comum, entre aspas e com escape), nunca outro texto do projeto. O despachante chama
 `main(argv)` sem o nome do subcomando.
 """
 from __future__ import annotations
@@ -55,6 +71,7 @@ if _AQUI not in sys.path:       # `python3 -I` não põe a pasta do script no sy
 import acceptance  # noqa: E402
 import conteudo  # noqa: E402
 import gitseguro  # noqa: E402
+import portao_substituto  # noqa: E402
 
 NS_AVAL = "criterio-aval-plano"
 IDENTIDADE_HOST = "host"
@@ -88,6 +105,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--ok-jan", default="")
     p.add_argument("--substitui", default="")
     p.add_argument("--ocultos-json", default="")
+    p.add_argument("--corpo-do-card", default=None)   # None = flag omitida; "" = caminho vazio, erro de uso
     p.add_argument("--agora", type=_epoch, default=None, help="epoch do relogio (sem ele, o relogio do sistema)")
     return p
 
@@ -146,6 +164,33 @@ def _formato_atual(manifesto: dict) -> bool:
     texto = manifesto.get("criterios_texto")
     return (manifesto.get("criterios_formato") == acceptance.FORMATO_CRITERIOS and isinstance(texto, str)
             and acceptance.hash_secao(texto) == manifesto.get("criterios_sha256"))
+
+
+def _objetivo_do_plano(caminho: Optional[str], manifesto: dict) -> str:
+    """O objetivo do plano novo (8/9): objetivo_do_corpo do `--corpo-do-card`, cuja seção ACCEPTANCE tem de ser a do
+    manifesto; sem a flag, o criterios_texto do manifesto. Caminho vazio é erro de uso (só a omissão usa o manifesto)
+    e o objetivo tem de caber no limite com que o portão o lê de volta (portao_substituto.LIMITE_OBJETIVO)."""
+    if caminho is None:
+        return manifesto["criterios_texto"]
+    if not caminho:
+        raise _uso("--corpo-do-card vazio; omita a flag para usar o criterio do manifesto")
+    try:
+        bruto = _ler_comum(caminho)
+    except OSError:
+        raise _uso("--corpo-do-card nao e um arquivo comum legivel") from None
+    try:
+        corpo = bruto.decode("utf-8")
+        texto = acceptance.secao_acceptance(corpo)
+        objetivo = portao_substituto.objetivo_do_corpo(corpo)
+    except UnicodeDecodeError:
+        raise _recusa("CRITERIO-ILEGIVEL", "o corpo do card nao pode ser lido como texto UTF-8") from None
+    except acceptance.CriterioIlegivel:
+        raise _recusa("CRITERIO-ILEGIVEL", "o corpo do card tem mais de um cabecalho ACCEPTANCE") from None
+    if acceptance.hash_secao(texto) != manifesto["criterios_sha256"]:
+        raise _recusa("CRITERIO-ALTERADO", "a secao ACCEPTANCE do corpo do card nao tem o hash do manifesto")
+    if len(objetivo.encode("utf-8")) > portao_substituto.LIMITE_OBJETIVO:
+        raise _uso("o objetivo do --corpo-do-card passa do limite que o portao le no registro")
+    return objetivo
 
 
 # ---------------------------------------------------------------- o aval
@@ -275,13 +320,13 @@ def _e_defeituoso(registro: str, cid: str) -> bool:
     return bool(conteudo.ID_CARD.fullmatch(cid)) and os.path.lexists(os.path.join(registro, cid + conteudo.SUFIXO_MARCA))
 
 
-def _defeituosos_implicados(registro: str, card: str, rel: dict, por_conteudo: Dict[str, dict]) -> Dict[str, str]:
+def _defeituosos_implicados(registro: str, card: str, rel: dict, por_conteudo: Dict[str, dict],
+                             locks: Dict[str, dict]) -> Dict[str, str]:
     """{id: categoria do vínculo} dos CRITERIO_DEFEITUOSO ligados ao card novo e ainda não quitados.
 
     Parte das relações do AVAL (assinadas pelo host): pais, origem e entrega; junta os locks da mesma origem ou da mesma
     entrega; sobe pelos pais, origem e entrega de cada lock até não achar mais nada; soma
     os defeituosos do mesmo conteúdo (sem janela de tempo, D7)."""
-    locks = _locks_do_registro(registro)
     motivo: Dict[str, str] = {}
     for pai in rel["pais"]:
         motivo.setdefault(pai, "pai")
@@ -331,9 +376,17 @@ def _ok_do_jan(mensagem: bytes, assinatura: str, assinantes: str) -> bool:
 
 
 def _conferir_substituicao(a: argparse.Namespace, registro: str, card: str, rel: dict, por_conteudo: Dict[str, dict],
-                           manifesto_sha: str) -> List[str]:
-    """Os ids que o lock novo substitui (lista ordenada, vazia sem substituição), ou a recusa."""
-    implicados = _defeituosos_implicados(registro, card, rel, por_conteudo)
+                           manifesto_sha: str, do_portao: Dict[str, str]) -> List[str]:
+    """Os ids que o lock novo substitui (lista ordenada, vazia sem substituição), ou a recusa. `do_portao` são os
+    defeituosos do pacote substituto que o portão do 8/9 detectou ou que o revisor declarou: entram na UNIÃO com os
+    ligados do 7/9, menos os quitados por descendência."""
+    locks = _locks_do_registro(registro)
+    implicados = _defeituosos_implicados(registro, card, rel, por_conteudo, locks)
+    quitados = _quitados_por_descendencia(rel, locks)
+    disfarcados = {cid: m for cid, m in do_portao.items()
+                   if cid != card and cid not in quitados and _e_defeituoso(registro, cid)}
+    for cid, motivo in disfarcados.items():
+        implicados[cid] = implicados[cid] + "; " + motivo if cid in implicados else motivo
     if a.substitui:
         if not conteudo.ID_CARD.fullmatch(a.substitui):
             raise _uso("--substitui nao e um id de card")
@@ -348,6 +401,10 @@ def _conferir_substituicao(a: argparse.Namespace, registro: str, card: str, rel:
     mensagem = "substitui:%s->%s:%s\n" % (",".join(ids), card, manifesto_sha)
     if not a.ok_jan or not _ok_do_jan(mensagem.encode("utf-8"), a.ok_jan, a.assinantes):
         ligacao = ", ".join("%s (%s)" % (cid, implicados[cid]) for cid in ids)
+        if disfarcados:
+            raise _recusa("SUBSTITUTO-DISFARCADO-SEM-OK-DO-JAN",
+                          "o plano substitui card fechado como CRITERIO_DEFEITUOSO: %s; falta a assinatura do Jan "
+                          "(ssh-keygen -Y sign -n %s) sobre `%s`" % (ligacao, NS_JAN, mensagem.strip()))
         raise _recusa("SUBSTITUTO-SEM-OK-DO-JAN",
                       "o card esta ligado a card fechado como CRITERIO_DEFEITUOSO: %s; falta a assinatura do Jan "
                       "(ssh-keygen -Y sign -n %s) sobre `%s`" % (ligacao, NS_JAN, mensagem.strip()))
@@ -377,16 +434,16 @@ def _publicar(pasta: str, nome: str, dados: bytes) -> bool:
             pass
 
 
-def _gravar_aval_ou_conferir(pasta: str, nome: str, dados: bytes) -> None:
-    """Grava o aval ou o .sig; se já existe, só vale com conteúdo idêntico."""
+def _gravar_aval_ou_conferir(pasta: str, nome: str, dados: bytes, qual: str = "do aval") -> None:
+    """Grava o aval, o .sig ou o objetivo; se já existe, só vale com conteúdo idêntico."""
     if _publicar(pasta, nome, dados):
         return
     try:
         existente = _ler_comum(os.path.join(pasta, nome))
     except OSError:
-        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo do aval que nao e comum") from None
+        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo %s que nao e comum" % qual) from None
     if existente != dados:
-        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo do aval com conteudo diferente")
+        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo %s com conteudo diferente" % qual)
 
 
 # ---------------------------------------------------------------- registrar
@@ -404,6 +461,7 @@ def cmd_registrar(a: argparse.Namespace) -> int:
         raise conteudo.Recusa("CRITERIO-FORMATO-ANTIGO", "o manifesto nao congela a secao ACCEPTANCE inteira (%s)"
                               % acceptance.FORMATO_CRITERIOS)
     manifesto_sha = _sha256(bruto_manifesto)
+    objetivo = _objetivo_do_plano(a.corpo_do_card, manifesto)
 
     # 1. o aval da revisão de plano, assinado pelo host: sem ele não há lock
     if not a.aval:
@@ -427,9 +485,12 @@ def cmd_registrar(a: argparse.Namespace) -> int:
     conteudo_t = conteudo.conteudo_do_criterio(a.repo, t_sha, manifesto)
     por_conteudo = _conferir_pacotes(aval, registro, card, conteudo_t, agora)
 
-    # 4. defeituoso ligado ao card (relações, conteúdo ou --substitui): só com o ok do Jan
+    # 4. defeituoso ligado ao card (relações, conteúdo, --substitui ou o portão do 8/9): só com o ok do Jan
     rel = aval["relacoes"]
-    substitui = _conferir_substituicao(a, registro, card, rel, por_conteudo, manifesto_sha)
+    pacote = portao_substituto.pacote(registro, agora)
+    do_portao = portao_substituto.implicados(pacote, aval["declaracao_substituto"]["substitui_declarado"], conteudo_t,
+                                             objetivo)
+    substitui = _conferir_substituicao(a, registro, card, rel, por_conteudo, manifesto_sha, do_portao)
     lock = {
         "card": card, "tests_commit": t_sha, "manifesto_sha256": manifesto_sha,
         "criterios_sha256": manifesto["criterios_sha256"], "criterios_formato": manifesto["criterios_formato"],
@@ -441,8 +502,11 @@ def cmd_registrar(a: argparse.Namespace) -> int:
     if substitui:
         lock["substitui"] = substitui
 
-    # 5. aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
+    # 5. objetivo, aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
     os.makedirs(registro, exist_ok=True)
+    if a.corpo_do_card is not None:
+        _gravar_aval_ou_conferir(registro, card + portao_substituto.SUFIXO_OBJETIVO, objetivo.encode("utf-8"),
+                                 "do objetivo")
     _gravar_aval_ou_conferir(registro, card + ".aval.json", bruto_aval)
     _gravar_aval_ou_conferir(registro, card + ".aval.json.sig", sig)
     texto = json.dumps(lock, indent=1, sort_keys=True) + "\n"
