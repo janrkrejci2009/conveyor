@@ -488,6 +488,11 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             # With the piece on, an empty list waits for the card: the refusal then names the criteria and the 0 proofs.
             refusal = proof_refusal(metadata, 0)
             if refusal:
+                if mode == modes.SHADOW and metadata.get("acceptance") == []:
+                    # Shadow still observes a valid empty list; the legacy refusal stays as it is.
+                    seen = show()
+                    if seen is not None:
+                        _shadow(root, v31, seen, head, metadata, seen.raw_body or seen.body)
                 return refusal
         card = show()
         if card is None:

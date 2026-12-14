@@ -110,3 +110,15 @@ def test_handoff_on_an_empty_proof_list_names_the_criteria_and_the_zero_proofs(r
 def test_handoff_without_the_piece_on_keeps_the_no_proof_refusal_for_an_empty_list(repo, tmp_path, mode):
     message, _ = gate.call(repo, gate.brief(gate.PLAIN2), 0, mode, tmp_path)
     assert message.startswith("conveyor:") and "no proof" in message
+
+
+def test_handoff_shadow_with_an_empty_proof_list_writes_a_divergence_line_and_keeps_the_legacy_refusal(repo, tmp_path):
+    message, _ = gate.call(repo, gate.brief(gate.PLAIN2), 0, "shadow", tmp_path)
+    assert "no proof" in message
+    assert [line["codigo"] for line in gate.shadow_lines(tmp_path)] == ["acceptance-diverge"]
+
+
+@pytest.mark.parametrize("mode", [None, "off"])
+def test_handoff_off_with_an_empty_proof_list_writes_no_line(repo, tmp_path, mode):
+    gate.call(repo, gate.brief(gate.PLAIN2), 0, mode, tmp_path)
+    assert gate.shadow_lines(tmp_path) == []
