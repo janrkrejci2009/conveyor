@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_fb3a692c (recommitted without helper_lock.py, which main already has).
 """Card 8/9 (Critério v31): o portão do substituto disfarçado, ligado ao `registrar` (verificador/portao_substituto.py + registro.py).
 
 Funde o protótipo fluxo/portao_substituto.py em verificador/ (módulo portao_substituto.py; funções palavras, mesmo_objetivo,
