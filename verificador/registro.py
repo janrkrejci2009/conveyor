@@ -1,0 +1,331 @@
+"""Subcomando `registrar` (plano "Critério v31", card 6/9, decisões D5, D9 e D10). Só biblioteca padrão, Python >= 3.9.
+
+  registrar --repo R --tests-commit T --card C --registro DIR --aval AVAL.json --assinantes ALLOWED_SIGNERS
+            [--ok-jan SIG] [--substitui ID] [--ocultos-json F] [--agora EPOCH]
+
+Grava o lock do critério de um card no registro (pasta local, só-cria). Todo lock novo exige o aval da revisão de plano
+(`emitir-aval`), assinado pelo host (`ssh-keygen -Y verify -I host -n criterio-aval-plano`). O registrar confere o aval
+contra T e contra o registro: recusa = nenhum arquivo gravado.
+
+Ordem de escrita no registro: `<card>.aval.json` e `<card>.aval.json.sig` primeiro, `<card>.lock.json` por ÚLTIMO. Cada
+arquivo nasce completo e 0444 (temporário na mesma pasta + `os.link`, que falha se o destino já existe: o arquivo nunca
+aparece pela metade e nunca se sobrescreve). Numa reexecução, aval ou .sig que já existem só valem com conteúdo IDÊNTICO;
+senão `FALHA REGISTRO-CONFLITANTE`, saída 1, e nenhum lock. O lock já existente é `FALHA CRITERIO-JA-REGISTRADO`.
+
+O lock tem os campos da D9 (card, tests_commit, manifesto_sha256, criterios_sha256, criterios_formato, relacoes,
+aval_sha256, familia_criterio, criterio_autor, familia_linhagem_no_lock, conteudo, caixa_preta_novos, registrado_em).
+`--agora` é o relógio (epoch; sem ele, o relógio do sistema) e vira registrado_em; é também o relógio do pacote
+substituto que o aval tem de trazer igual ao recalculado aqui. `--ocultos-json` é uma lista JSON de ids (caixa_preta_novos).
+
+`--ok-jan` e `--substitui` são aceitos e ainda não usados: a exigência do ok do Jan e o vínculo por conteúdo com cards
+fechados como defeituosos são do card 7/9.
+
+Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE); 3 uso (CARD-INVALIDO,
+T-INEXISTENTE, SEM-MANIFESTO, CRITERIO-FORMATO-ANTIGO e `ERRO: ...` de argumento, git, arquivo ou assinatura). As mensagens
+levam só metadados, nunca texto do projeto. O despachante chama `main(argv)` sem o nome do subcomando.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from typing import Any, List, NoReturn, Optional
+
+_AQUI = os.path.dirname(os.path.realpath(__file__))
+if _AQUI not in sys.path:       # `python3 -I` não põe a pasta do script no sys.path
+    sys.path.insert(0, _AQUI)
+import acceptance  # noqa: E402
+import conteudo  # noqa: E402
+import gitseguro  # noqa: E402
+
+NS_AVAL = "criterio-aval-plano"
+IDENTIDADE_HOST = "host"
+PRAZO_SSH = 60
+LIMITE_ARQUIVO = 4 * 1024 * 1024
+MAX_OCULTOS = 10000
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:        # uso errado sai 3, como o resto do CLI (o argparse usaria 2)
+        sys.stderr.write("ERRO: argumento invalido (%s)\n" % message.split(":")[0])
+        raise SystemExit(3)
+
+
+def _epoch(texto: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,15}", texto):
+        raise argparse.ArgumentTypeError("epoch invalido")
+    return int(texto)
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = _Parser(prog="verificar_criterios.py registrar", allow_abbrev=False)
+    p.add_argument("--repo", required=True)
+    p.add_argument("--tests-commit", required=True)
+    p.add_argument("--card", required=True)
+    p.add_argument("--registro", required=True)
+    p.add_argument("--assinantes", required=True)
+    p.add_argument("--aval", default="")
+    p.add_argument("--ok-jan", default="")
+    p.add_argument("--substitui", default="")
+    p.add_argument("--ocultos-json", default="")
+    p.add_argument("--agora", type=_epoch, default=None, help="epoch do relogio (sem ele, o relogio do sistema)")
+    return p
+
+
+def _uso(mensagem: str) -> conteudo.Recusa:
+    return conteudo.Recusa("USO", mensagem)
+
+
+def _recusa(codigo: str, detalhe: str) -> conteudo.Recusa:
+    return conteudo.Recusa(codigo, detalhe, 1)
+
+
+def _sha256(dados: bytes) -> str:
+    return hashlib.sha256(dados).hexdigest()
+
+
+# ---------------------------------------------------------------- leitura de arquivos
+def _ler_comum(caminho: str) -> bytes:
+    """Os bytes de um arquivo comum (nunca link, nunca pasta) com limite de tamanho. Qualquer defeito: OSError."""
+    fd = os.open(caminho, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as arq:
+        if not stat.S_ISREG(os.fstat(arq.fileno()).st_mode):
+            raise OSError("nao e um arquivo comum")
+        bruto = arq.read(LIMITE_ARQUIVO + 1)
+    if len(bruto) > LIMITE_ARQUIVO:
+        raise OSError("arquivo grande demais")
+    return bruto
+
+
+def _ocultos(caminho: str) -> List[str]:
+    """`--ocultos-json`: lista JSON de ids (texto não vazio). Sem a flag, lista vazia; arquivo torto é erro de uso."""
+    if not caminho:
+        return []
+    try:
+        dado = json.loads(_ler_comum(caminho).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise _uso("--ocultos-json ilegivel ou nao e JSON") from None
+    if (not isinstance(dado, list) or len(dado) > MAX_OCULTOS
+            or not all(isinstance(x, str) and x.strip() and "\0" not in x for x in dado)):
+        raise _uso("--ocultos-json deve ser uma lista de ids")
+    return list(dado)
+
+
+# ---------------------------------------------------------------- T e manifesto
+def _resolver_t(repo: str, rev: str) -> str:
+    if not rev or rev.startswith("-") or "\0" in rev or "\n" in rev:
+        raise conteudo.Recusa("T-INEXISTENTE", "o tests-commit nao resolve para um commit")
+    feito = gitseguro.git(repo, "rev-parse", "--verify", "--quiet", rev + "^{commit}", check=False)
+    oid = feito.stdout.decode("ascii", "replace").strip()
+    if feito.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        raise conteudo.Recusa("T-INEXISTENTE", "o tests-commit nao resolve para um commit")
+    return oid
+
+
+def _formato_atual(manifesto: dict) -> bool:
+    texto = manifesto.get("criterios_texto")
+    return (manifesto.get("criterios_formato") == acceptance.FORMATO_CRITERIOS and isinstance(texto, str)
+            and acceptance.hash_secao(texto) == manifesto.get("criterios_sha256"))
+
+
+# ---------------------------------------------------------------- o aval
+def _assinatura_do_host(dados: bytes, assinatura: str, assinantes: str) -> bytes:
+    """Confere a assinatura do host sobre `dados` e devolve os bytes do .sig conferido. Inválida ou ausente: recusa."""
+    invalida = _recusa("AVAL-ASSINATURA-INVALIDA", "o aval nao tem assinatura valida do host")
+    try:
+        sig = _ler_comum(assinatura)
+    except OSError:
+        raise invalida from None
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}      # sem agente, sem askpass: nunca pergunta
+    try:
+        feito = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", assinantes, "-I", IDENTIDADE_HOST, "-n", NS_AVAL,
+                                "-s", assinatura], input=dados, env=env, capture_output=True, timeout=PRAZO_SSH)
+    except subprocess.TimeoutExpired:
+        raise OSError("ssh-keygen estourou o prazo") from None
+    if feito.returncode != 0:
+        raise invalida
+    try:
+        if _ler_comum(assinatura) != sig:       # o .sig que foi conferido é o que vai para o registro
+            raise invalida
+    except OSError:
+        raise invalida from None
+    return sig
+
+
+def _familia(valor: Any) -> str:
+    """A família de modelo para comparar: sem espaço, sem caractere de formato (U+200B...), largura cheia e caixa iguais."""
+    if not isinstance(valor, str):
+        return ""
+    texto = unicodedata.normalize("NFKC", valor)
+    return "".join(c for c in texto if unicodedata.category(c) != "Cf").strip().casefold()
+
+
+def _texto_nao_vazio(valor: Any) -> bool:
+    return isinstance(valor, str) and bool(valor.strip())
+
+
+def _conferir_aval(aval: dict, card: str, manifesto_sha: str, criterios_sha: str) -> None:
+    if (aval.get("card"), aval.get("manifesto_sha256"), aval.get("criterios_sha256")) != (card, manifesto_sha, criterios_sha):
+        raise _recusa("AVAL-NAO-CONFERE", "o aval foi dado a outro card, a outro manifesto ou a outro ACCEPTANCE")
+    if aval.get("veredito") != "APROVA":
+        raise _recusa("AVAL-NAO-APROVADO", "o veredito da revisao de plano nao e APROVA")
+    revisor = aval.get("revisor")
+    fam_r = _familia(revisor.get("familia")) if isinstance(revisor, dict) else ""
+    fam_l = _familia(aval.get("familia_linhagem"))
+    if not fam_r or not fam_l or fam_r == fam_l:
+        raise _recusa("AVAL-MESMA-FAMILIA", "o revisor de plano tem de ser de outra familia que a linhagem do card")
+    fam_c = _familia(aval.get("familia_criterio"))
+    if not fam_c:
+        raise _recusa("AVAL-SEM-FAMILIA-CRITERIO", "o aval nao diz a familia que escreveu o criterio")
+    if fam_r == fam_c:
+        raise _recusa("AVAL-REVISOR-DA-FAMILIA-DO-CRITERIO", "o revisor de plano e da familia que escreveu o criterio")
+    rel = aval.get("relacoes")
+    if (not isinstance(rel, dict) or not isinstance(rel.get("pais"), list) or not all(isinstance(p, str) for p in rel["pais"])
+            or not isinstance(rel.get("origem"), str) or not isinstance(rel.get("entrega"), str)):
+        raise _recusa("AVAL-SEM-RELACOES", "o aval nao traz pais, origem e entrega do card")
+    if not rel["entrega"].strip():
+        raise _recusa("AVAL-SEM-ENTREGA", "o aval nao traz a raiz da entrega")
+    if not isinstance(aval.get("criterio_autor"), dict):
+        raise _recusa("AVAL-ILEGIVEL", "o aval nao traz o autor do criterio")
+
+
+def _conferir_pacotes(aval: dict, registro: str, card: str, conteudo_t: dict, agora: int) -> None:
+    """O pacote do revisor recalculado aqui, sobre o registro: defeituosos do mesmo conteúdo e os dos últimos 30 dias."""
+    achados = conteudo.defeituosos_por_conteudo(registro, conteudo_t, card)
+    dados = aval.get("pacote_defeituosos")
+    if not isinstance(dados, list) or not all(isinstance(x, str) for x in dados):
+        raise _recusa("AVAL-SEM-PACOTE-DE-DEFEITUOSOS", "o aval nao traz o pacote de defeituosos")
+    if (set(achados) - set(dados)) or (achados and aval.get("pacote_consultado") is not True):
+        raise _recusa("AVAL-SEM-PACOTE-DE-DEFEITUOSOS",
+                      "o revisor de plano nao recebeu os defeituosos do mesmo conteudo (%d no registro)" % len(achados))
+    if aval.get("pacote_substituto") != conteudo.pacote_substituto(registro, agora):
+        raise _recusa("AVAL-SEM-PACOTE-SUBSTITUTO", "o pacote substituto do aval difere do recalculado do registro")
+    decl = aval.get("declaracao_substituto")
+    declarado = decl.get("substitui_declarado") if isinstance(decl, dict) else None
+    if (not isinstance(declarado, list) or not all(isinstance(x, str) and conteudo.ID_CARD.fullmatch(x) for x in declarado)
+            or not _texto_nao_vazio(decl.get("motivo"))):
+        raise _recusa("AVAL-SEM-DECLARACAO-SUBSTITUTO", "o aval nao traz a declaracao do substituto com motivo")
+
+
+# ---------------------------------------------------------------- escrita só-cria
+def _publicar(pasta: str, nome: str, dados: bytes) -> bool:
+    """Cria `pasta/nome` (0444) com `dados` completos, sem nunca sobrescrever. False se o destino já existe."""
+    destino = os.path.join(pasta, nome)
+    fd, tmp = tempfile.mkstemp(prefix=".registrar-", dir=pasta)          # 0600, exclusivo, na mesma pasta
+    try:
+        with os.fdopen(fd, "wb") as arq:
+            arq.write(dados)
+            arq.flush()
+            os.fsync(arq.fileno())
+        os.chmod(tmp, 0o444)
+        try:
+            os.link(tmp, destino)       # atômico e só-cria: o destino já existente falha em vez de ser trocado
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _gravar_aval_ou_conferir(pasta: str, nome: str, dados: bytes) -> None:
+    """Grava o aval ou o .sig; se já existe, só vale com conteúdo idêntico."""
+    if _publicar(pasta, nome, dados):
+        return
+    try:
+        existente = _ler_comum(os.path.join(pasta, nome))
+    except OSError:
+        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo do aval que nao e comum") from None
+    if existente != dados:
+        raise _recusa("REGISTRO-CONFLITANTE", "o registro ja tem um arquivo do aval com conteudo diferente")
+
+
+# ---------------------------------------------------------------- registrar
+def cmd_registrar(a: argparse.Namespace) -> int:
+    card = conteudo.validar_card(a.card)
+    agora = int(time.time()) if a.agora is None else a.agora
+    caixa_preta = _ocultos(a.ocultos_json)
+    if not os.path.isfile(a.assinantes):
+        raise _uso("--assinantes nao e um arquivo")
+    if os.path.lexists(a.registro) and not os.path.isdir(a.registro):
+        raise _uso("--registro nao e uma pasta")
+    t_sha = _resolver_t(a.repo, a.tests_commit)
+    bruto_manifesto, manifesto = conteudo.ler_manifesto(a.repo, t_sha, card)
+    if not _formato_atual(manifesto):
+        raise conteudo.Recusa("CRITERIO-FORMATO-ANTIGO", "o manifesto nao congela a secao ACCEPTANCE inteira (%s)"
+                              % acceptance.FORMATO_CRITERIOS)
+    manifesto_sha = _sha256(bruto_manifesto)
+
+    # 1. o aval da revisão de plano, assinado pelo host: sem ele não há lock
+    if not a.aval:
+        raise _recusa("SEM-AVAL-DA-REVISAO", "todo lock novo exige o aval da revisao de plano assinado pelo host")
+    try:
+        bruto_aval = _ler_comum(a.aval)
+        aval = json.loads(bruto_aval.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        raise _recusa("AVAL-ILEGIVEL", "o arquivo do aval nao existe ou nao e JSON") from None
+    if not isinstance(aval, dict):
+        raise _recusa("AVAL-ILEGIVEL", "o aval nao e um objeto JSON")
+    sig = _assinatura_do_host(bruto_aval, a.aval + ".sig", a.assinantes)
+    _conferir_aval(aval, card, manifesto_sha, manifesto["criterios_sha256"])
+
+    # 2. só-cria: card com lock não ganha outro
+    registro = os.path.abspath(a.registro)
+    if os.path.lexists(os.path.join(registro, card + conteudo.SUFIXO_LOCK)):
+        raise _recusa("CRITERIO-JA-REGISTRADO", "o card ja tem lock; o criterio e imutavel")
+
+    # 3. o pacote do revisor, recalculado sobre o registro
+    conteudo_t = conteudo.conteudo_do_criterio(a.repo, t_sha, manifesto)
+    _conferir_pacotes(aval, registro, card, conteudo_t, agora)
+
+    rel = aval["relacoes"]
+    lock = {
+        "card": card, "tests_commit": t_sha, "manifesto_sha256": manifesto_sha,
+        "criterios_sha256": manifesto["criterios_sha256"], "criterios_formato": manifesto["criterios_formato"],
+        "relacoes": {"pais": list(rel["pais"]), "origem": rel["origem"], "entrega": rel["entrega"]},
+        "aval_sha256": _sha256(bruto_aval), "familia_criterio": aval["familia_criterio"].strip(),
+        "criterio_autor": aval["criterio_autor"], "familia_linhagem_no_lock": aval["familia_linhagem"].strip(),
+        "conteudo": conteudo_t, "caixa_preta_novos": caixa_preta, "registrado_em": agora,
+    }
+
+    # 4. aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
+    os.makedirs(registro, exist_ok=True)
+    _gravar_aval_ou_conferir(registro, card + ".aval.json", bruto_aval)
+    _gravar_aval_ou_conferir(registro, card + ".aval.json.sig", sig)
+    texto = json.dumps(lock, indent=1, sort_keys=True) + "\n"
+    if not _publicar(registro, card + conteudo.SUFIXO_LOCK, texto.encode("utf-8")):
+        raise _recusa("CRITERIO-JA-REGISTRADO", "o card ja tem lock; o criterio e imutavel")
+    print("lock gravado: card=%s tests_commit=%s manifesto=%s" % (card, t_sha[:12], manifesto_sha[:12]))
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    a = _parser().parse_args(list(sys.argv[2:] if argv is None else argv))
+    try:
+        return cmd_registrar(a)
+    except conteudo.Recusa as r:
+        print("FALHA %s: %s" % (r.codigo, r.detalhe) if r.codigo != "USO" else "ERRO: " + r.detalhe)
+        return r.saida
+    except conteudo.DadoInvalido as erro:
+        print("ERRO: " + str(erro))
+        return 3
+    except gitseguro.GitFalhou as erro:
+        print("ERRO: " + str(erro))
+        return 3
+    except (OSError, subprocess.SubprocessError) as erro:
+        print("ERRO: arquivo, pasta ou assinatura inacessivel (%s)" % type(erro).__name__)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
