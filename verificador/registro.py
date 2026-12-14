@@ -17,12 +17,22 @@ aval_sha256, familia_criterio, criterio_autor, familia_linhagem_no_lock, conteud
 `--agora` é o relógio (epoch; sem ele, o relógio do sistema) e vira registrado_em; é também o relógio do pacote
 substituto que o aval tem de trazer igual ao recalculado aqui. `--ocultos-json` é uma lista JSON de ids (caixa_preta_novos).
 
-`--ok-jan` e `--substitui` são aceitos e ainda não usados: a exigência do ok do Jan e o vínculo por conteúdo com cards
-fechados como defeituosos são do card 7/9.
+Defeituosos e o ok do Jan (card 7/9), conferidos DEPOIS das recusas do aval: o card novo está ligado a um card fechado
+como CRITERIO_DEFEITUOSO (`<id>.defeituoso.json` no registro) quando o defeituoso é pai, origem ou entrega do aval; é um
+lock do registro da mesma origem ou da mesma entrega; é ascendente (pais, origem, entrega) de um desses locks; é marca da
+mesma entrega; cruza o conteúdo do critério (sem janela de tempo, D7); ou foi nomeado em `--substitui ID`. Um defeituoso
+que um lock já substituiu (campo `substitui` do lock) está quitado só para quem DESCENDE desse lock pelos pais; um segundo
+clone da mesma entrega não está. Com defeituoso ligado e não quitado, o lock exige `--ok-jan SIG`: a assinatura do Jan
+(`ssh-keygen -Y verify -I jan -n criterio-substituto`) sobre `substitui:<ids ordenados por vírgula>-><card>:<manifesto_sha256>\\n`
+com TODOS os ids ligados; sem ela `FALHA SUBSTITUTO-SEM-OK-DO-JAN` (saída 1, a mensagem traz o texto a assinar). O lock
+ganha `substitui` (lista ordenada) só quando houve substituição. `--substitui` de card que não é defeituoso é
+`FALHA SUBSTITUTO-SEM-DEFEITUOSO` (saída 1); `--ok-jan` sem nenhum defeituoso ligado é `FALHA OK-SEM-SUBSTITUI` (saída 3).
+Lock ou marca ilegível no registro nunca vira "nada ligado": `ERRO: ...`, saída 3.
 
-Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE); 3 uso (CARD-INVALIDO,
-T-INEXISTENTE, SEM-MANIFESTO, CRITERIO-FORMATO-ANTIGO e `ERRO: ...` de argumento, git, arquivo ou assinatura). As mensagens
-levam só metadados, nunca texto do projeto. O despachante chama `main(argv)` sem o nome do subcomando.
+Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE, SUBSTITUTO-*); 3 uso (CARD-INVALIDO,
+T-INEXISTENTE, SEM-MANIFESTO, CRITERIO-FORMATO-ANTIGO, OK-SEM-SUBSTITUI e `ERRO: ...` de argumento, git, arquivo ou
+assinatura). As mensagens levam só metadados (códigos, ids de card, hashes), nunca texto do projeto. O despachante chama
+`main(argv)` sem o nome do subcomando.
 """
 from __future__ import annotations
 
@@ -37,7 +47,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from typing import Any, List, NoReturn, Optional
+from typing import Any, Dict, List, NoReturn, Optional, Set
 
 _AQUI = os.path.dirname(os.path.realpath(__file__))
 if _AQUI not in sys.path:       # `python3 -I` não põe a pasta do script no sys.path
@@ -48,6 +58,8 @@ import gitseguro  # noqa: E402
 
 NS_AVAL = "criterio-aval-plano"
 IDENTIDADE_HOST = "host"
+NS_JAN = "criterio-substituto"
+IDENTIDADE_JAN = "jan"
 PRAZO_SSH = 60
 LIMITE_ARQUIVO = 4 * 1024 * 1024
 MAX_OCULTOS = 10000
@@ -197,8 +209,9 @@ def _conferir_aval(aval: dict, card: str, manifesto_sha: str, criterios_sha: str
         raise _recusa("AVAL-ILEGIVEL", "o aval nao traz o autor do criterio")
 
 
-def _conferir_pacotes(aval: dict, registro: str, card: str, conteudo_t: dict, agora: int) -> None:
-    """O pacote do revisor recalculado aqui, sobre o registro: defeituosos do mesmo conteúdo e os dos últimos 30 dias."""
+def _conferir_pacotes(aval: dict, registro: str, card: str, conteudo_t: dict, agora: int) -> Dict[str, dict]:
+    """O pacote do revisor recalculado aqui, sobre o registro: defeituosos do mesmo conteúdo e os dos últimos 30 dias.
+    Devolve os defeituosos do mesmo conteúdo (o vínculo por conteúdo do 7/9 parte deles)."""
     achados = conteudo.defeituosos_por_conteudo(registro, conteudo_t, card)
     dados = aval.get("pacote_defeituosos")
     if not isinstance(dados, list) or not all(isinstance(x, str) for x in dados):
@@ -213,6 +226,135 @@ def _conferir_pacotes(aval: dict, registro: str, card: str, conteudo_t: dict, ag
     if (not isinstance(declarado, list) or not all(isinstance(x, str) and conteudo.ID_CARD.fullmatch(x) for x in declarado)
             or not _texto_nao_vazio(decl.get("motivo"))):
         raise _recusa("AVAL-SEM-DECLARACAO-SUBSTITUTO", "o aval nao traz a declaracao do substituto com motivo")
+    return achados
+
+
+# ---------------------------------------------------------------- defeituosos ligados e o ok do Jan (7/9)
+def _lista_de_textos(valor: Any) -> bool:
+    return isinstance(valor, list) and all(isinstance(x, str) for x in valor)
+
+
+def _locks_do_registro(registro: str) -> Dict[str, dict]:
+    """{id: {relacoes, substitui}} de cada `<id>.lock.json` do registro. Lock ilegível ou torto: DadoInvalido (um lock
+    que não se lê nunca some da conta dos vínculos em silêncio)."""
+    if not os.path.isdir(registro):
+        return {}
+    locks: Dict[str, dict] = {}
+    for nome in sorted(os.listdir(registro)):
+        if not nome.endswith(conteudo.SUFIXO_LOCK):
+            continue
+        cid = nome[:-len(conteudo.SUFIXO_LOCK)]
+        if not conteudo.ID_CARD.fullmatch(cid):
+            raise conteudo.DadoInvalido("lock com nome de card invalido no registro")
+        dado = conteudo._ler_json(os.path.join(registro, nome))
+        rel = dado.get("relacoes")
+        substitui = dado.get("substitui", [])
+        if (not isinstance(rel, dict) or not _lista_de_textos(rel.get("pais")) or not isinstance(rel.get("origem"), str)
+                or not isinstance(rel.get("entrega"), str) or not _lista_de_textos(substitui)):
+            raise conteudo.DadoInvalido("lock do registro com relacoes ou substitui invalidos")
+        locks[cid] = {"relacoes": rel, "substitui": substitui}
+    return locks
+
+
+def _quitados_por_descendencia(rel: dict, locks: Dict[str, dict]) -> Set[str]:
+    """Os defeituosos que um lock ascendente (pelos pais) já substituiu com o ok do Jan: quitados para este card.
+    Só a descendência quita; a mesma entrega, a mesma origem ou o mesmo conteúdo não."""
+    vistos: Set[str] = set()
+    fila = list(rel["pais"])
+    while fila:
+        cid = fila.pop()
+        if cid in vistos:
+            continue
+        vistos.add(cid)
+        fila.extend(locks.get(cid, {}).get("relacoes", {}).get("pais", []))
+    return {x for cid in vistos for x in locks.get(cid, {}).get("substitui", [])}
+
+
+def _e_defeituoso(registro: str, cid: str) -> bool:
+    """`cid` tem marca CRITERIO_DEFEITUOSO no registro. Id fora do formato de card nunca vira caminho."""
+    return bool(conteudo.ID_CARD.fullmatch(cid)) and os.path.lexists(os.path.join(registro, cid + conteudo.SUFIXO_MARCA))
+
+
+def _defeituosos_implicados(registro: str, card: str, rel: dict, por_conteudo: Dict[str, dict]) -> Dict[str, str]:
+    """{id: categoria do vínculo} dos CRITERIO_DEFEITUOSO ligados ao card novo e ainda não quitados.
+
+    Parte das relações do AVAL (assinadas pelo host): pais, origem e entrega; junta os locks da mesma origem ou da mesma
+    entrega e as marcas da mesma entrega; sobe pelos pais, origem e entrega de cada lock até não achar mais nada; soma
+    os defeituosos do mesmo conteúdo (sem janela de tempo, D7)."""
+    locks = _locks_do_registro(registro)
+    motivo: Dict[str, str] = {}
+    for pai in rel["pais"]:
+        motivo.setdefault(pai, "pai")
+    for chave in ("origem", "entrega"):
+        if rel[chave]:
+            motivo.setdefault(rel[chave], chave)
+    for cid, outro in locks.items():
+        for chave in ("origem", "entrega"):
+            if rel[chave] and outro["relacoes"][chave] == rel[chave]:
+                motivo.setdefault(cid, "mesma " + chave)
+    for cid, _caminho, marca in conteudo._marcas(registro):
+        if marca.get("entrega") == rel["entrega"]:
+            motivo.setdefault(cid, "mesma entrega")
+    mudou = True
+    while mudou:
+        mudou = False
+        for cid in list(motivo):
+            acima = locks.get(cid, {}).get("relacoes")
+            if not acima:
+                continue
+            for ascendente in [*acima["pais"], acima["origem"], acima["entrega"]]:
+                if ascendente and ascendente not in motivo:
+                    motivo[ascendente] = "ascendente"
+                    mudou = True
+    for cid in por_conteudo:
+        motivo.setdefault(cid, "mesmo conteudo")
+    quitados = _quitados_por_descendencia(rel, locks)
+    return {cid: m for cid, m in motivo.items() if cid != card and cid not in quitados and _e_defeituoso(registro, cid)}
+
+
+def _ok_do_jan(mensagem: bytes, assinatura: str, assinantes: str) -> bool:
+    """A assinatura do Jan sobre `mensagem` confere. O .sig é copiado para uma pasta privada antes do ssh-keygen ler:
+    o arquivo conferido é o que foi lido (sem troca no meio). .sig ilegível ou que não confere: False."""
+    try:
+        sig = _ler_comum(assinatura)
+    except OSError:
+        return False
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}      # sem agente, sem askpass: nunca pergunta
+    with tempfile.TemporaryDirectory(prefix="criterio-ok-jan-") as pasta:          # 0700, só da conta dona
+        copia = os.path.join(pasta, "ok-jan.sig")
+        fd = os.open(copia, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as arq:
+            arq.write(sig)
+        try:
+            feito = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", assinantes, "-I", IDENTIDADE_JAN, "-n", NS_JAN,
+                                    "-s", copia], input=mensagem, env=env, capture_output=True, timeout=PRAZO_SSH)
+        except subprocess.TimeoutExpired:
+            raise OSError("ssh-keygen estourou o prazo") from None
+    return feito.returncode == 0
+
+
+def _conferir_substituicao(a: argparse.Namespace, registro: str, card: str, rel: dict, por_conteudo: Dict[str, dict],
+                           manifesto_sha: str) -> List[str]:
+    """Os ids que o lock novo substitui (lista ordenada, vazia sem substituição), ou a recusa."""
+    implicados = _defeituosos_implicados(registro, card, rel, por_conteudo)
+    if a.substitui:
+        if not conteudo.ID_CARD.fullmatch(a.substitui):
+            raise _uso("--substitui nao e um id de card")
+        if not _e_defeituoso(registro, a.substitui):
+            raise _recusa("SUBSTITUTO-SEM-DEFEITUOSO", "o card de --substitui nao foi fechado como CRITERIO_DEFEITUOSO")
+        implicados.setdefault(a.substitui, "--substitui")
+    if not implicados:
+        if a.ok_jan:
+            raise conteudo.Recusa("OK-SEM-SUBSTITUI", "--ok-jan so vale para card ligado a um CRITERIO_DEFEITUOSO")
+        return []
+    ids = sorted(implicados)
+    mensagem = "substitui:%s->%s:%s\n" % (",".join(ids), card, manifesto_sha)
+    if not a.ok_jan or not _ok_do_jan(mensagem.encode("utf-8"), a.ok_jan, a.assinantes):
+        ligacao = ", ".join("%s (%s)" % (cid, implicados[cid]) for cid in ids)
+        raise _recusa("SUBSTITUTO-SEM-OK-DO-JAN",
+                      "o card esta ligado a card fechado como CRITERIO_DEFEITUOSO: %s; falta a assinatura do Jan "
+                      "(ssh-keygen -Y sign -n %s) sobre `%s`" % (ligacao, NS_JAN, mensagem.strip()))
+    return ids
 
 
 # ---------------------------------------------------------------- escrita só-cria
@@ -286,9 +428,11 @@ def cmd_registrar(a: argparse.Namespace) -> int:
 
     # 3. o pacote do revisor, recalculado sobre o registro
     conteudo_t = conteudo.conteudo_do_criterio(a.repo, t_sha, manifesto)
-    _conferir_pacotes(aval, registro, card, conteudo_t, agora)
+    por_conteudo = _conferir_pacotes(aval, registro, card, conteudo_t, agora)
 
+    # 4. defeituoso ligado ao card (relações, conteúdo ou --substitui): só com o ok do Jan
     rel = aval["relacoes"]
+    substitui = _conferir_substituicao(a, registro, card, rel, por_conteudo, manifesto_sha)
     lock = {
         "card": card, "tests_commit": t_sha, "manifesto_sha256": manifesto_sha,
         "criterios_sha256": manifesto["criterios_sha256"], "criterios_formato": manifesto["criterios_formato"],
@@ -297,8 +441,10 @@ def cmd_registrar(a: argparse.Namespace) -> int:
         "criterio_autor": aval["criterio_autor"], "familia_linhagem_no_lock": aval["familia_linhagem"].strip(),
         "conteudo": conteudo_t, "caixa_preta_novos": caixa_preta, "registrado_em": agora,
     }
+    if substitui:
+        lock["substitui"] = substitui
 
-    # 4. aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
+    # 5. aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
     os.makedirs(registro, exist_ok=True)
     _gravar_aval_ou_conferir(registro, card + ".aval.json", bruto_aval)
     _gravar_aval_ou_conferir(registro, card + ".aval.json.sig", sig)
