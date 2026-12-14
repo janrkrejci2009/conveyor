@@ -91,17 +91,18 @@ def register(ctx: PluginContext) -> None:
     reserved: dict = {}
 
     def plan_covered(name: str):
-        """(True, settings) when `name` is an implementer profile that opted in to plan review, else (False, None)."""
+        """(True, settings, families) when `name` is an implementer profile that opted in to plan review, else (False, None, None)."""
         facts = doctor.read_profile(doctor.hermes_root(), name)
         if not facts.config_found or doctor.Role.IMPLEMENT not in doctor.roles_of(facts) or not facts.plan_review_set:
-            return False, None
-        return True, facts.plan_review
+            return False, None, None
+        return True, facts.plan_review, facts.families
 
-    def plan_message(settings, board: str, task: str, read=runner) -> str:
+    def plan_message(settings, board: str, task: str, read=runner, families=None) -> str:
         """Why the card has no valid plan review, or "". An error in the rule is a refusal."""
         try:
             return plan_review.card_refusal(task_id=task, board=board, show=plan_review.reader(read, board),
-                                            directory=plan_review.receipts_dir(), settings=settings)
+                                            directory=plan_review.receipts_dir(), settings=settings,
+                                            families=families)
         except Exception as error:
             log.warning("conveyor: plan review check of card %s failed: %s", task, type(error).__name__)
             return f"conveyor: plan review: could not check the plan review ({type(error).__name__})."
@@ -113,13 +114,13 @@ def register(ctx: PluginContext) -> None:
         try:
             if ctx.session_source() != WORKER_SESSION:
                 return None
-            covered, settings = plan_covered(_text(ctx.profile_name))
+            covered, settings, families = plan_covered(_text(ctx.profile_name))
         except Exception:
             return None
         if not covered:
             return None
         message = plan_message(settings, os.environ.get("HERMES_KANBAN_BOARD", ""),
-                               os.environ.get("HERMES_KANBAN_TASK", ""), read)
+                               os.environ.get("HERMES_KANBAN_TASK", ""), read, families)
         return {"action": "block", "message": message} if message else None
 
     def invocation(hook):
@@ -287,7 +288,10 @@ def register(ctx: PluginContext) -> None:
         own = os.environ.get("HERMES_KANBAN_TASK", "")
         if ctx.session_source() != WORKER_SESSION or not chain._own_card(args, own):
             return None
-        message = gates.handoff_refusal(args, show=lambda: read_card(read), git=merge.run_command)
+        with merge._proof_git_env():  # every git of the handoff, `merge.run_command` too, runs with no replacements or grafts
+            message = gates.handoff_refusal(args, show=lambda: read_card(read), git=merge.run_command,
+                                            v31=ctx.get_config("v31", default=None), root=doctor.hermes_root(),
+                                            raw=merge._proof_raw)
         return {"action": "block", "message": message} if message else None
 
     def chain_scope() -> dict:
@@ -330,9 +334,9 @@ def register(ctx: PluginContext) -> None:
 
         Best effort: when the block fails, the worker gate still stops every turn and tool call."""
         try:
-            covered, settings = plan_covered(name)
+            covered, settings, families = plan_covered(name)
             # The dispatcher has no agent session, so the terminal tool may not run there: ask `hermes` directly then.
-            message = plan_message(settings, board, task, plan_review.with_fallback(runner, plan_review.process_runner)) \
+            message = plan_message(settings, board, task, plan_review.with_fallback(runner, plan_review.process_runner), families) \
                 if covered else ""
             if message and not _cards().block(board, task, f"{message} The Architect must add a valid PLAN REVIEW line."):
                 log.warning("conveyor: could not block card %s that has no valid plan review", task)
