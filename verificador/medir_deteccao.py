@@ -82,6 +82,8 @@ def carregar(pasta: str) -> List[dict]:
             raise LoteInvalido("par que nao e objeto")
         if not isinstance(par.get("classe"), str) or not par["classe"]:
             raise LoteInvalido("par sem classe")
+        if not par["classe"].isprintable():    # quebra de linha ou controle quebraria "uma linha por classe"
+            raise LoteInvalido("classe com caractere de controle")
         if par.get("rotulo") not in ROTULOS:
             raise LoteInvalido("par com rotulo desconhecido")
         _lado(par.get("defeituoso"))
