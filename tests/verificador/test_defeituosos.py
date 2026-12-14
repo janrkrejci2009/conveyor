@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_6f1ef848 (recommitted without helper_lock.py, which main already has).
 """Card 7/9 (Critério v31): `marcar-defeituoso` e `pacote-plano` (verificador/defeituosos.py). Testes de aceite do Architect.
 
   marcar-defeituoso --repo R --card C --registro DIR --motivo TXT [--agora EPOCH]

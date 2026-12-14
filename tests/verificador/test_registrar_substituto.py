@@ -1,3 +1,4 @@
+# Acceptance tests frozen by the Architect for card t_6f1ef848 (recommitted without helper_lock.py, which main already has).
 """Card 7/9 (Critério v31): o vínculo por conteúdo e o ok do Jan dentro do `registrar` (verificador/registro.py). Testes do Architect.
 
 Este card PORTA para registro.py (código do 6/9; os testes do 6/9 não mudam) a lógica do cmd_registrar do protótipo:
