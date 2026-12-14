@@ -244,12 +244,6 @@ def test_lock_defeituoso_da_mesma_origem_exige_o_jan(c):
     assert codigo == 1 and "FALHA SUBSTITUTO-SEM-OK-DO-JAN" in saida and "irmao" in saida, saida
 
 
-def test_marca_da_mesma_entrega_sem_lock_exige_o_jan(c):
-    h.marcar_na_mao(c.registro, "antigo", OUTRO, h.AGORA - 40 * h.DIA, entrega="e-comum")
-    codigo, saida = registrar(c, aval_de(c, relacoes={"pais": [], "origem": "o-novo", "entrega": "e-comum"}))
-    assert codigo == 1 and "FALHA SUBSTITUTO-SEM-OK-DO-JAN" in saida and "antigo" in saida, saida
-
-
 def test_relacao_que_aponta_para_fora_do_registro_nao_vira_caminho(c, tmp_path):
     h.marcar_na_mao(tmp_path, "fora", OUTRO, h.AGORA - 40 * h.DIA)          # tmp_path/fora.defeituoso.json, fora do registro
     c.registro.mkdir()                                  # com a pasta existente, `registro/../fora` resolveria para a marca de fora

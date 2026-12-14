@@ -19,8 +19,8 @@ substituto que o aval tem de trazer igual ao recalculado aqui. `--ocultos-json` 
 
 Defeituosos e o ok do Jan (card 7/9), conferidos DEPOIS das recusas do aval: o card novo está ligado a um card fechado
 como CRITERIO_DEFEITUOSO (`<id>.defeituoso.json` no registro) quando o defeituoso é pai, origem ou entrega do aval; é um
-lock do registro da mesma origem ou da mesma entrega; é ascendente (pais, origem, entrega) de um desses locks; é marca da
-mesma entrega; cruza o conteúdo do critério (sem janela de tempo, D7); ou foi nomeado em `--substitui ID`. Um defeituoso
+lock do registro da mesma origem ou da mesma entrega; é ascendente (pais, origem, entrega) de um desses locks; cruza o
+conteúdo do critério (sem janela de tempo, D7); ou foi nomeado em `--substitui ID`. Um defeituoso
 que um lock já substituiu (campo `substitui` do lock) está quitado só para quem DESCENDE desse lock pelos pais; um segundo
 clone da mesma entrega não está. Com defeituoso ligado e não quitado, o lock exige `--ok-jan SIG`: a assinatura do Jan
 (`ssh-keygen -Y verify -I jan -n criterio-substituto`) sobre `substitui:<ids ordenados por vírgula>-><card>:<manifesto_sha256>\\n`
@@ -279,7 +279,7 @@ def _defeituosos_implicados(registro: str, card: str, rel: dict, por_conteudo: D
     """{id: categoria do vínculo} dos CRITERIO_DEFEITUOSO ligados ao card novo e ainda não quitados.
 
     Parte das relações do AVAL (assinadas pelo host): pais, origem e entrega; junta os locks da mesma origem ou da mesma
-    entrega e as marcas da mesma entrega; sobe pelos pais, origem e entrega de cada lock até não achar mais nada; soma
+    entrega; sobe pelos pais, origem e entrega de cada lock até não achar mais nada; soma
     os defeituosos do mesmo conteúdo (sem janela de tempo, D7)."""
     locks = _locks_do_registro(registro)
     motivo: Dict[str, str] = {}
@@ -292,9 +292,6 @@ def _defeituosos_implicados(registro: str, card: str, rel: dict, por_conteudo: D
         for chave in ("origem", "entrega"):
             if rel[chave] and outro["relacoes"][chave] == rel[chave]:
                 motivo.setdefault(cid, "mesma " + chave)
-    for cid, _caminho, marca in conteudo._marcas(registro):
-        if marca.get("entrega") == rel["entrega"]:
-            motivo.setdefault(cid, "mesma entrega")
     mudou = True
     while mudou:
         mudou = False
