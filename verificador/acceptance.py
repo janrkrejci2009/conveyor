@@ -20,9 +20,9 @@ CAMPOS_DO_CARD = (
 )
 FORMATO_CRITERIOS = "secao-v2"
 
-# A field header is the name in capitals at column 0, then optional spaces/tabs, then a colon. A list marker,
-# indentation or markdown decoration in front of the name makes the line an ordinary line, not a header.
-_CABECALHO = re.compile(r"^(" + "|".join(re.escape(c) for c in CAMPOS_DO_CARD) + r")[ \t]*:")
+# A field header is the name in capitals at column 0 followed at once by a colon (D4: the literal `NAME:`). A list
+# marker, indentation, markdown decoration or a space before the colon makes the line an ordinary line.
+_CABECALHO = re.compile(r"^(" + "|".join(re.escape(c) for c in CAMPOS_DO_CARD) + r"):")
 _ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*\S)\s*$")
 
 
@@ -69,10 +69,11 @@ def hash_secao(texto: str) -> str:
 
 
 def itens_da_secao(texto: str) -> List[str]:
-    """The items of a section text: list lines, an indented continuation glued to the item before it.
+    """The items of a section text: every list line (indented or not) is an item of its own.
 
-    A loose line becomes an item of its own and is never dropped. Text after the colon of the header counts as the
-    first item. An empty section has no items.
+    An indented line without a list marker is a continuation, glued to the item before it. A loose line becomes
+    an item of its own and is never dropped. Text after the colon of the header counts as the first item. An empty
+    section has no items.
     """
     if not texto:
         return []
@@ -80,7 +81,7 @@ def itens_da_secao(texto: str) -> List[str]:
     itens: List[str] = []
     for linha in linhas[1:]:
         achado = _ITEM.match(linha)
-        if achado and not linha.startswith((" ", "\t")):
+        if achado:
             itens.append(achado.group(1))
         elif linha.strip() and itens and linha.startswith((" ", "\t")):
             itens[-1] += " " + linha.strip()
