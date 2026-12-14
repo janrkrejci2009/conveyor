@@ -10,9 +10,11 @@ The texts of the findings name only a piece or a key, never a value, a path or a
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Mapping, Union
 
@@ -32,6 +34,8 @@ _WORDS = frozenset((OFF, SHADOW, ON))
 _SHADOW_PARTS = ("plugin-data", "conveyor", "v31")
 _SHADOW_FILE = "shadow.jsonl"
 _MAX_NAME = 80
+_LOCK_WAIT = 2.0
+_CHUNK = 4096
 
 
 def _value_mode(value: Any) -> tuple[str, bool]:
@@ -78,8 +82,51 @@ def validar(v31_bruto: Any) -> list[tuple[str, str]]:
     return found
 
 
+def _lock(descriptor: int) -> None:
+    """Take the exclusive lock of the shadow file, waiting a short time; OSError when it stays taken."""
+    deadline = time.monotonic() + _LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise OSError(errno.EAGAIN, "shadow file is locked")
+            time.sleep(0.01)
+
+
+def _drop_open_tail(descriptor: int) -> None:
+    """Cut a tail that does not end in a newline back to the last newline, so a new line never lands on it.
+
+    Only an earlier write that stopped midway leaves such a tail. The caller holds the lock, so no
+    other call is writing now. A tail that cannot be cut is an OSError.
+    """
+    size = os.fstat(descriptor).st_size
+    if size == 0 or os.pread(descriptor, 1, size - 1) == b"\n":
+        return
+    end = size
+    while end > 0:
+        begin = max(0, end - _CHUNK)
+        chunk = os.pread(descriptor, end - begin, begin)
+        if len(chunk) != end - begin:
+            raise OSError(errno.EIO, "short read")
+        found = chunk.rfind(b"\n")
+        if found >= 0:
+            os.ftruncate(descriptor, begin + found + 1)
+            return
+        end = begin
+    os.ftruncate(descriptor, 0)
+
+
 def _append_whole(descriptor: int, data: bytes) -> None:
-    """Write all of `data`, or raise OSError after taking back the partial tail it left in the file."""
+    """Append all of `data` under the lock, or raise OSError after taking back what this call wrote.
+
+    The lock keeps another call from writing between the size check and the cut, so the cut never
+    removes a record of another call. If the cut itself fails, the open tail stays and the next call
+    cuts it before writing; if that fails too, that call fails.
+    """
+    _lock(descriptor)
+    _drop_open_tail(descriptor)
     start = os.fstat(descriptor).st_size
     written = 0
     try:
@@ -90,22 +137,11 @@ def _append_whole(descriptor: int, data: bytes) -> None:
             written += count
     except BaseException:
         if written:
-            _undo_partial(descriptor, start, written)
+            try:
+                os.ftruncate(descriptor, start)
+            except OSError:
+                pass
         raise
-
-
-def _undo_partial(descriptor: int, start: int, written: int) -> None:
-    """Cut the fragment back to where it began; when that is not possible, end it with a newline."""
-    try:
-        if os.fstat(descriptor).st_size == start + written:
-            os.ftruncate(descriptor, start)
-            return
-    except OSError:
-        pass
-    try:
-        os.write(descriptor, b"\n")
-    except OSError:
-        pass
 
 
 def registrar(root: Union[str, Path], v31_bruto: Any, peca: str, card: str, codigo: str, sha: str,
@@ -130,7 +166,7 @@ def registrar(root: Union[str, Path], v31_bruto: Any, peca: str, card: str, codi
                     raise
         directory.chmod(0o700)
         descriptor = os.open(directory / _SHADOW_FILE,
-                             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                             os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(descriptor, 0o600)
             _append_whole(descriptor, line.encode("ascii"))
