@@ -34,6 +34,7 @@ import json
 import re
 import sys
 import unicodedata
+from types import ModuleType
 from typing import Optional, Sequence
 
 from . import safegit
@@ -53,8 +54,8 @@ _TREE_ENTRY = re.compile(r"([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.*)", 
 _ABSENT = ("000000", "0" * 40)
 
 
-def _manifest():
-    """`verificador.manifesto`, imported on first use: the module puts its own folder in `sys.path`, which this restores."""
+def _manifesto() -> ModuleType:
+    """`verificador.manifesto`, imported on first use, as `gates._surface_patterns` does; `sys.path` stays as it was."""
     saved = list(sys.path)
     try:
         from .verificador import manifesto
@@ -224,7 +225,7 @@ def _hidden_in_merge(git_dir: object, commit: str, parents: Sequence[str]) -> bo
     for parent in parents:
         changed = set(_raw_diff(git_dir, parent, commit))
         common = changed if common is None else common & changed
-    return any(_manifest().na_superficie(path) for path in common or ())
+    return any(_manifesto().na_superficie(path) for path in common or ())
 
 
 def _surface(git_dir: object, changed: dict[str, tuple[str, tuple[str, str]]],
@@ -241,14 +242,15 @@ def _surface(git_dir: object, changed: dict[str, tuple[str, tuple[str, str]]],
     frozen = _manifest_files(git_dir, t_tree, own)
     if frozen is None:
         return NO_MANIFEST
+    manifesto = _manifesto()
     for path, (status, entry) in changed.items():
-        if not _manifest().na_superficie(path):
+        if not manifesto.na_superficie(path):
             continue
         if path in frozen or path == own:
             held = t_tree.get(path)
             if held is None or entry != (held[0], held[2]):
                 return SURFACE
-        elif not (status == "A" and _manifest().e_arquivo_de_teste(path)):
+        elif not (status == "A" and manifesto.e_arquivo_de_teste(path)):
             return SURFACE
     for commit, parents in commits:
         if len(parents) >= 2 and _hidden_in_merge(git_dir, commit, parents):

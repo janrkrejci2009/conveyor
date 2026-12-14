@@ -84,7 +84,11 @@ REASONS = {
     "mirror-failed": "the queue's mirror could not be trusted or could not fetch the commit of main or of the approved head",
     "toca-github": "The pull request changes the workflows folder of GitHub; a human decides.",
     "workflow-diferente": "The workflows folder of the pull request is not the one of main; a human decides.",
-    "leitura-falhou": "The guard could not read the commits of the pull request in the mirror, or the answer cannot be trusted.",
+    "leitura-falhou": ("The guard could not read the commits of the pull request in the mirror or the runs of GitHub "
+                       "Actions, or the answer cannot be trusted."),
+    "check-sem-run-do-workflow": ("A required check is not a job of a successful pull_request run of the workflow of "
+                                  "main at the approved commit; a human decides."),
+    "commit-pula-ci": "The message of the approved commit asks GitHub to skip the checks; a human decides.",
     "toca-superficie": "The pull request changes the frozen test setup after the Architect's tests commit; a human decides.",
     "toca-verificador": "The pull request changes the criteria verifier script; a human decides.",
     "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
@@ -831,23 +835,7 @@ def ci_verdict(runs: Sequence[Mapping[str, Any]], statuses: Sequence[Mapping[str
     Only a check run of GitHub Actions on exactly `sha` counts. Within one check suite the run with the
     highest id replaces the earlier ones (a rerun), and every suite of a name has to pass.
     """
-    latest: dict[tuple[str, Any], Mapping[str, Any]] = {}
-    for run in runs:
-        name = run.get("name")
-        app = run.get("app")
-        head = run.get("head_sha")
-        if not isinstance(name, str) or name not in names or not _is_actions(app.get("id") if isinstance(app, dict) else None):
-            continue
-        if not isinstance(head, str) or head.lower() != sha.lower():
-            continue
-        run_id = _int(run.get("id"))
-        suite = run.get("check_suite")
-        suite_id = _int(suite.get("id")) if isinstance(suite, dict) else None
-        if run_id is None:
-            raise _ReadFailed()
-        key = (name, suite_id)
-        if key not in latest or run_id > latest[key]["id"]:
-            latest[key] = run
+    latest = _latest_checks(runs, sha, names)
     red: set[str] = set()
     waiting: set[str] = set()
     for name in names:
@@ -868,6 +856,181 @@ def ci_verdict(runs: Sequence[Mapping[str, Any]], statuses: Sequence[Mapping[str
     if failed:
         return "fail", failed
     return ("pending" if waiting else "pass"), ()
+
+
+def _latest_checks(runs: Sequence[Mapping[str, Any]], sha: str,
+                   names: Sequence[str]) -> dict[tuple[str, Any], Mapping[str, Any]]:
+    """The check runs `ci_verdict` reads: (name, suite id) -> the run with the highest id. Raises _ReadFailed."""
+    latest: dict[tuple[str, Any], Mapping[str, Any]] = {}
+    for run in runs:
+        name = run.get("name")
+        app = run.get("app")
+        head = run.get("head_sha")
+        if not isinstance(name, str) or name not in names or not _is_actions(app.get("id") if isinstance(app, dict) else None):
+            continue
+        if not isinstance(head, str) or head.lower() != sha.lower():
+            continue
+        run_id = _int(run.get("id"))
+        suite = run.get("check_suite")
+        suite_id = _int(suite.get("id")) if isinstance(suite, dict) else None
+        if run_id is None:
+            raise _ReadFailed()
+        key = (name, suite_id)
+        if key not in latest or run_id > latest[key]["id"]:
+            latest[key] = run
+    return latest
+
+
+# The piece `merge_check_run` of `v31`: every check the verdict accepted has to be a job of a pull_request run of
+# the workflow of main at the approved head. Its answer is "" (go on), a refusal code, or a retry code with an exit code.
+CHECK_RUN_PIECE = "merge_check_run"
+NO_RUN, SKIPS_CI, UNREADABLE = "check-sem-run-do-workflow", "commit-pula-ci", "leitura-falhou"
+WORKFLOW_DIFFERS = "workflow-diferente"
+WORKFLOWS = ".github/workflows/"
+_SKIP_MARKER = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|skip-checks:\s*true", re.IGNORECASE)
+_HTTP_404 = re.compile(r"\bHTTP 404\b")
+_BLOB = re.compile(r"([0-9a-f]{40}) blob [0-9]+")
+
+
+class _CheckRunStop(Exception):
+    """The answer of the piece before its end: a refusal code, or a retry code with the exit code."""
+
+    def __init__(self, code: str, exit_code: Optional[int] = None, retry: bool = False) -> None:
+        super().__init__(code)
+        self.code, self.exit_code, self.retry = code, exit_code, retry
+
+
+def _actions_pages(runner: Runner, path: str, key: str) -> list[dict[str, Any]]:
+    """The items of a `gh api --paginate --slurp` read whose pages hold the list `key`.
+
+    404 is `check-sem-run-do-workflow`; any other failed call is the retry `ci-query-failed` (5xx, 429, timeout);
+    an answer that is not a non-empty list of pages of objects is `leitura-falhou`.
+    """
+    result = runner(["gh", "api", "--paginate", "--slurp", path])
+    if result.returncode != 0:
+        if _HTTP_404.search(result.stderr or ""):
+            raise _CheckRunStop(NO_RUN)
+        raise _CheckRunStop("ci-query-failed", result.returncode, retry=True)
+    try:
+        pages = json.loads(result.stdout)
+    except ValueError:
+        raise _CheckRunStop(UNREADABLE) from None
+    if not isinstance(pages, list) or not pages:
+        raise _CheckRunStop(UNREADABLE)
+    items: list[dict[str, Any]] = []
+    for page in pages:
+        found = page.get(key) if isinstance(page, dict) else None
+        if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+            raise _CheckRunStop(UNREADABLE)
+        items.extend(found)
+    return items
+
+
+def _mirror_text(place: Path, *args: str, stdin: Optional[str] = None) -> str:
+    done = safegit.run(["git", f"--git-dir={place}", *args], env=safegit.env("none"), stdin=stdin, text=False)
+    if done.returncode != 0 or not isinstance(done.stdout, (bytes, str)):
+        raise _CheckRunStop(UNREADABLE)
+    return done.stdout if isinstance(done.stdout, str) else done.stdout.decode("utf-8", "surrogateescape")
+
+
+def _skips_ci(place: Path, head: str) -> bool:
+    """The message of the approved commit (only that commit) holds a skip marker, in any case."""
+    raw = _mirror_text(place, "cat-file", "commit", head)
+    if "\n\n" not in raw:
+        raise _CheckRunStop(UNREADABLE)
+    return bool(_SKIP_MARKER.search(raw.split("\n\n", 1)[1]))
+
+
+def _clean_path(path: str) -> bool:
+    parts = path.split("/")
+    return (path.startswith(WORKFLOWS) and all(part not in ("", ".", "..") for part in parts)
+            and all(char.isprintable() for char in path))
+
+
+def _same_workflows(place: Path, head: str, main: str, paths: Sequence[str]) -> bool:
+    """Each path is a workflow file that the tip of main holds with the blob the head holds."""
+    if not all(_clean_path(path) for path in paths):
+        return False
+    queries = [f"{sha}:{path}" for path in paths for sha in (main, head)]
+    answers = _mirror_text(place, "cat-file", "--batch-check", stdin="\n".join(queries) + "\n")
+    if not answers.endswith("\n"):
+        raise _CheckRunStop(UNREADABLE)
+    lines = answers[:-1].split("\n")
+    if len(lines) != len(queries):
+        raise _CheckRunStop(UNREADABLE)
+    blobs: list[Optional[str]] = []
+    for query, line in zip(queries, lines):
+        found = _BLOB.fullmatch(line)
+        if found:
+            blobs.append(found.group(1))
+        elif line == f"{query} missing" or re.fullmatch(r"[0-9a-f]{40} [a-z]+ [0-9]+", line):
+            blobs.append(None)  # absent, or not a file
+        else:
+            raise _CheckRunStop(UNREADABLE)
+    return all(blobs[n] is not None and blobs[n] == blobs[n + 1] for n in range(0, len(blobs), 2))
+
+
+def _check_run_answer(runner: Runner, root: Path, repo: str, head: str, names: Sequence[str],
+                      checks: Sequence[Mapping[str, Any]]) -> str:
+    """"" when every name has an accepted check that is a job of an accepted run; else raises _CheckRunStop."""
+    owner, name = repo.split("/", 1)
+    with _proof_git_env():
+        main = _github_main(runner, owner, name)
+        if main is None:
+            raise _CheckRunStop("main-read-failed", retry=True)
+        synced = _sync_mirror(root, owner, name, main, head)
+        if synced.place is None:
+            raise _CheckRunStop(synced.error, synced.exit_code, retry=True)
+        if _skips_ci(synced.place, head):
+            return SKIPS_CI
+        runs = _actions_pages(runner, f"repos/{repo}/actions/runs?head_sha={head}&per_page=100", "workflow_runs")
+        candidates = [run for run in runs if run.get("event") == "pull_request" and run.get("status") == "completed"
+                      and run.get("conclusion") == "success" and isinstance(run.get("head_sha"), str)
+                      and run["head_sha"].lower() == head]
+        if not candidates:
+            return NO_RUN
+        if not all(_int(run.get("id")) is not None and isinstance(run.get("path"), str) for run in candidates):
+            raise _CheckRunStop(UNREADABLE)
+        if not _same_workflows(synced.place, head, main, sorted({run["path"] for run in candidates})):
+            return WORKFLOW_DIFFERS
+    jobs: set[int] = set()
+    for run_id in dict.fromkeys(run["id"] for run in candidates):
+        for job in _actions_pages(runner, f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "jobs"):
+            job_id = _int(job.get("id"))
+            if job_id is None:
+                raise _CheckRunStop(UNREADABLE)
+            jobs.add(job_id)
+    latest = _latest_checks(checks, head, names)
+    for check_name in names:
+        if not any(_int(run.get("id")) in jobs for (run_name, _), run in latest.items() if run_name == check_name):
+            return NO_RUN
+    return ""
+
+
+def _check_run_step(runner: Runner, root: Path, settings: MergeSettings, repo: str, view: View, head: str,
+                    names: Sequence[str], checks: Sequence[Mapping[str, Any]],
+                    task_id: str) -> Optional[tuple[str, Optional[int], bool]]:
+    """The piece `merge_check_run`: None to go on, else (code, exit code, retry).
+
+    Off, a repository not in merge_unprotected_repos and a fork read nothing. Shadow writes one line for the refusal
+    that would have happened (`leitura-falhou` for any failed read) and never refuses or retries.
+    """
+    mode = modes.modo(settings.v31, CHECK_RUN_PIECE)
+    if mode == modes.OFF or repo.lower() not in settings.unprotected_repos or not view.same_repo:
+        return None
+    head = head.lower()
+    try:
+        code = _check_run_answer(runner, root, repo, head, names, checks)
+        stop: Optional[tuple[str, Optional[int], bool]] = (code, None, False) if code else None
+    except _CheckRunStop as error:
+        stop = (error.code, error.exit_code, error.retry)
+    except _ReadFailed:
+        stop = (UNREADABLE, None, False)
+    if stop is None or mode != modes.SHADOW:
+        return stop
+    code, _, retried = stop
+    modes.registrar(root, settings.v31, CHECK_RUN_PIECE, task_id, UNREADABLE if retried else code, head)
+    return None
 
 
 def ci_probe(repo: str, sha: str, names: Sequence[str], runner: Runner = run_command) -> dict[str, str]:
@@ -1257,6 +1420,9 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         elif clock().astimezone(timezone.utc) - since >= timedelta(minutes=settings.ci_wait_minutes):
             return fail_now("ci-timeout", REASONS["ci-timeout"], "reject")
         return Outcome(entry.board, entry.task_id, "merge", "waiting", "ci-pending", entry.attempts)
+    stop = _check_run_step(runner, root, settings, repo, before, decision.sha, names, runs, entry.task_id)
+    if stop:
+        return retry(stop[0], stop[1], "") if stop[2] else fail_now(stop[0], REASONS[stop[0]], "reject")
     if settings.secret_scan:
         scan_verdict, scan_code, scan_text = _scan(runner, decision.url)
         if scan_verdict == "leak":
