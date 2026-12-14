@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
-from . import checkout, doctor, mirror, safegit
+from . import checkout, doctor, mirror, modes, safegit
 
 PLUGIN = doctor.PLUGIN
 METHODS = ("squash", "merge", "rebase")
@@ -82,6 +82,8 @@ REASONS = {
     "tests-changed": "the Architect's tests differ at the approved head from the tests commit and from main on GitHub",
     "main-read-failed": "the read of main on GitHub failed or came back in a shape conveyor does not know",
     "mirror-failed": "the queue's mirror could not be trusted or could not fetch the commit of main or of the approved head",
+    "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
+    "acceptance-ilegivel": "O ACCEPTANCE do card não pôde ser lido com segurança.",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -135,6 +137,7 @@ class Card:
     events: tuple[Event, ...] = ()
     workspace: str = ""
     body: str = ""
+    raw_body: str = ""  # the body as the card holds it, not stripped; the ACCEPTANCE v2 count reads it
 
 
 @dataclass(frozen=True)
@@ -378,7 +381,7 @@ def parse_card(text: str) -> Card:
                    for item in data.get("events") or [] if isinstance(item, dict))
     task = data.get("task") if isinstance(data.get("task"), dict) else {}
     return Card(tuple(runs), _text(task.get("id")), _text(task.get("status")), events, _text(task.get("workspace_path")),
-                _text(task.get("body")))
+                _text(task.get("body")), task.get("body") if isinstance(task.get("body"), str) else "")
 
 
 def _has_worker_evidence(card: Card, run_id: Optional[int]) -> bool:
@@ -977,6 +980,48 @@ def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
     return sha if isinstance(sha, str) and _GITHUB_SHA.fullmatch(sha) else None
 
 
+def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: str, sha: str) -> str:
+    """The refusal code of the piece `handoff_acceptance_v2`, or \"\" to go on.
+
+    Off reads nothing. Shadow writes one line for each refusal that would have happened and always returns \"\".
+    On compares the count of the live ACCEPTANCE section with the proofs of the handoff and never lets a body it
+    cannot read pass.
+    """
+    from . import gates  # imported here: gates needs Card from this module
+
+    mode = modes.modo(settings.v31, gates.PIECE)
+    if mode == modes.OFF:
+        return ""
+    shadow = mode == modes.SHADOW
+    found: list[str] = []
+    try:
+        required = required_handoff(card.runs)
+        proofs = card.runs[required.index].metadata.get("acceptance") if required else None
+        proved = len(proofs) if isinstance(proofs, list) else 0
+        body = card.raw_body or card.body
+        if not body.strip():
+            found.append("leitura-falhou" if shadow else "acceptance-ilegivel")
+        else:
+            try:
+                items = gates.criteria_v2(body)
+            except gates.secao.CriterioIlegivel:
+                items = []
+            if not items:
+                found.append("acceptance-ilegivel")
+            else:
+                if proved != len(items):
+                    found.append("acceptance-diverge")
+                if shadow and len(gates.criteria(body)) != len(items):
+                    found.append("contagem-v1-v2")
+    except Exception:
+        found = ["leitura-falhou" if shadow else "acceptance-ilegivel"]
+    if shadow:
+        for code in found:
+            modes.registrar(root, settings.v31, gates.PIECE, task_id, code, sha)
+        return ""
+    return found[0] if found else ""
+
+
 def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
     from . import gates  # imported here: gates needs Card from this module
 
@@ -1039,6 +1084,9 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         if tests:
             line += "; tests: not checked (dry-run)"
         return Outcome(entry.board, entry.task_id, "merge", "dry-run", line, entry.attempts)
+    refused = _acceptance_check(card, settings, root, entry.task_id, decision.sha)
+    if refused:
+        return fail_now(refused, REASONS[refused], "reject")
 
     def record_merge(view: View, *, reconciled: bool, tests_check: str = "", ci_policy: str = "") -> Outcome:
         done: dict[str, Any] = {"pr": decision.url, "merged_head_sha": decision.sha, "merged_at": _stamp(clock)}
