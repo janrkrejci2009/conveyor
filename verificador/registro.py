@@ -39,7 +39,9 @@ da marca), mais os ids da `declaracao_substituto.substitui_declarado` que estão
 do 7/9 e exige o mesmo ok do Jan sobre a mesma mensagem. Sem ele, com o portão contribuindo:
 `FALHA SUBSTITUTO-DISFARCADO-SEM-OK-DO-JAN` (saída 1); só com os do 7/9 segue `FALHA SUBSTITUTO-SEM-OK-DO-JAN`. Com
 `--corpo-do-card`, `<card>.objetivo.txt` (o objetivo, só-cria, 0444) é gravado antes do aval; já existente vale só com
-conteúdo idêntico, senão `FALHA REGISTRO-CONFLITANTE`. O lock continua por último.
+conteúdo idêntico, senão `FALHA REGISTRO-CONFLITANTE`. O lock continua por último. `--corpo-do-card` com caminho vazio
+e objetivo acima de `portao_substituto.LIMITE_OBJETIVO` bytes (o limite com que o portão o lê de volta) são erro de uso
+(saída 3), antes de qualquer gravação: só a omissão da flag usa o `criterios_texto` do manifesto.
 
 Saída 0 ok; 1 integridade (recusas do aval, CRITERIO-JA-REGISTRADO, REGISTRO-CONFLITANTE, CRITERIO-ALTERADO,
 CRITERIO-ILEGIVEL, SUBSTITUTO-*); 3 uso (CARD-INVALIDO,
@@ -103,7 +105,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--ok-jan", default="")
     p.add_argument("--substitui", default="")
     p.add_argument("--ocultos-json", default="")
-    p.add_argument("--corpo-do-card", default="")
+    p.add_argument("--corpo-do-card", default=None)   # None = flag omitida; "" = caminho vazio, erro de uso
     p.add_argument("--agora", type=_epoch, default=None, help="epoch do relogio (sem ele, o relogio do sistema)")
     return p
 
@@ -164,11 +166,14 @@ def _formato_atual(manifesto: dict) -> bool:
             and acceptance.hash_secao(texto) == manifesto.get("criterios_sha256"))
 
 
-def _objetivo_do_plano(caminho: str, manifesto: dict) -> str:
+def _objetivo_do_plano(caminho: Optional[str], manifesto: dict) -> str:
     """O objetivo do plano novo (8/9): objetivo_do_corpo do `--corpo-do-card`, cuja seção ACCEPTANCE tem de ser a do
-    manifesto; sem a flag, o criterios_texto do manifesto."""
-    if not caminho:
+    manifesto; sem a flag, o criterios_texto do manifesto. Caminho vazio é erro de uso (só a omissão usa o manifesto)
+    e o objetivo tem de caber no limite com que o portão o lê de volta (portao_substituto.LIMITE_OBJETIVO)."""
+    if caminho is None:
         return manifesto["criterios_texto"]
+    if not caminho:
+        raise _uso("--corpo-do-card vazio; omita a flag para usar o criterio do manifesto")
     try:
         bruto = _ler_comum(caminho)
     except OSError:
@@ -183,6 +188,8 @@ def _objetivo_do_plano(caminho: str, manifesto: dict) -> str:
         raise _recusa("CRITERIO-ILEGIVEL", "o corpo do card tem mais de um cabecalho ACCEPTANCE") from None
     if acceptance.hash_secao(texto) != manifesto["criterios_sha256"]:
         raise _recusa("CRITERIO-ALTERADO", "a secao ACCEPTANCE do corpo do card nao tem o hash do manifesto")
+    if len(objetivo.encode("utf-8")) > portao_substituto.LIMITE_OBJETIVO:
+        raise _uso("o objetivo do --corpo-do-card passa do limite que o portao le no registro")
     return objetivo
 
 
@@ -497,7 +504,7 @@ def cmd_registrar(a: argparse.Namespace) -> int:
 
     # 5. objetivo, aval e .sig primeiro, lock por ÚLTIMO; falha no meio deixa nenhum lock
     os.makedirs(registro, exist_ok=True)
-    if a.corpo_do_card:
+    if a.corpo_do_card is not None:
         _gravar_aval_ou_conferir(registro, card + portao_substituto.SUFIXO_OBJETIVO, objetivo.encode("utf-8"),
                                  "do objetivo")
     _gravar_aval_ou_conferir(registro, card + ".aval.json", bruto_aval)

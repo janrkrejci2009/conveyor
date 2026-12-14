@@ -232,3 +232,80 @@ def test_objetivo_grande_demais_e_dado_invalido(portao, tmp_path):
     with pytest.raises(portao.conteudo.DadoInvalido):
         portao.pacote(str(tmp_path), h.AGORA)
     assert os.path.getsize(tmp_path / "d1.objetivo.txt") == portao.LIMITE_OBJETIVO + 1
+
+
+# ---- --corpo-do-card: só a omissão usa o manifesto; caminho vazio é erro de uso
+def _registrar_cru(c, aval, *corpo_args):
+    return h.cli("registrar", "--repo", c.repo, "--tests-commit", c.T, "--card", c.card, "--registro", c.registro,
+                 "--assinantes", c.assinantes, "--agora", h.AGORA, "--aval", aval, *corpo_args)
+
+
+@pytest.mark.parametrize("forma", [("--corpo-do-card=",), ("--corpo-do-card", "")])
+def test_corpo_do_card_com_caminho_vazio_e_erro_de_uso_sem_gravar_nada(c, forma):
+    codigo, saida = _registrar_cru(c, aval_de(c, []), *forma)
+    assert codigo == 3 and saida.startswith("ERRO:") and "--corpo-do-card" in saida, saida
+    assert retrato(c.registro) is None
+
+
+def test_corpo_do_card_omitido_registra_com_o_criterio_do_manifesto_sem_objetivo(c):
+    codigo, saida = _registrar_cru(c, aval_de(c, []))
+    assert codigo == 0, saida
+    assert lock(c).exists() and not (c.registro / f"{c.card}.objetivo.txt").exists()
+
+
+# ---- o objetivo gravado cabe no limite com que o portão o lê de volta
+def _corpo_longo(preenchimento, ajuste):
+    """ACCEPTANCE com uma linha `goal:` longa: ela entra no objetivo duas vezes (linha GOAL e seção). `ajuste` soma
+    bytes que entram uma vez só, para acertar o tamanho exato do objetivo."""
+    return ("GOAL: saudacao\nACCEPTANCE:\n- greet devolve Hello" + "!" * ajuste + "\ngoal: " + "x" * preenchimento
+            + "\nFAKES: None\n")
+
+
+def _cenario_de_objetivo(raiz, corpo_t):
+    raiz = Path(raiz)
+    card = "t-longo"
+    repo = h.novo_repo(raiz)
+    h.escrever(repo, "tests/test_greet.py", h.TESTE)
+    h.montar_manifesto(repo, card, corpo_t, ["tests/test_greet.py"], h.IDS)
+    T = h.commit(repo, "TESTS: aceite com objetivo longo")
+    corpo = raiz / "corpo-longo.txt"
+    corpo.write_text(corpo_t, encoding="utf-8")
+    pasta_chaves, assinantes = h.chaves(raiz / "chaves")
+    aval = h.fazer_aval(raiz / "aval.json", pasta_chaves, card, repo, T)
+    registro = raiz / "registro"
+    args = ["registrar", "--repo", repo, "--tests-commit", T, "--card", card, "--registro", registro,
+            "--assinantes", assinantes, "--agora", h.AGORA, "--aval", aval, "--corpo-do-card", corpo]
+    return card, registro, args
+
+
+def _tamanho(portao, corpo):
+    return len(portao.objetivo_do_corpo(corpo).encode("utf-8"))
+
+
+def _corpo_com_objetivo_de(portao, alvo):
+    """O corpo cujo objetivo tem exatamente `alvo` bytes."""
+    base = _tamanho(portao, _corpo_longo(1, 0)) - 2          # com preenchimento >= 1 o tamanho cresce 2 por "x"
+    ajuste = (alvo - base) % 2
+    corpo = _corpo_longo((alvo - base - ajuste) // 2, ajuste)
+    assert _tamanho(portao, corpo) == alvo
+    return corpo
+
+
+def test_objetivo_acima_do_limite_do_portao_e_erro_de_uso_sem_gravar_nada(portao, tmp_path):
+    corpo_t = _corpo_com_objetivo_de(portao, portao.LIMITE_OBJETIVO + 1)
+    assert len(corpo_t.encode("utf-8")) < portao.LIMITE_OBJETIVO       # o corpo cabe; só o objetivo passa
+    card, registro, args = _cenario_de_objetivo(tmp_path, corpo_t)
+    codigo, saida = h.cli(*args)
+    assert codigo == 3 and saida.startswith("ERRO:") and "limite" in saida, saida[:300]
+    assert retrato(registro) is None
+
+
+def test_objetivo_no_limite_exato_e_gravado_e_o_portao_le_de_volta(portao, tmp_path):
+    corpo_t = _corpo_com_objetivo_de(portao, portao.LIMITE_OBJETIVO)
+    card, registro, args = _cenario_de_objetivo(tmp_path, corpo_t)
+    codigo, saida = h.cli(*args)
+    assert codigo == 0, saida[:300]
+    gravado = registro / f"{card}.objetivo.txt"
+    assert os.path.getsize(gravado) == portao.LIMITE_OBJETIVO
+    h.marcar_na_mao(registro, card, OUTRO, h.AGORA)          # o card vira defeituoso: o portão lê o objetivo dele
+    assert portao.pacote(str(registro), h.AGORA)[card]["objetivo"] == portao.objetivo_do_corpo(corpo_t)
