@@ -557,3 +557,46 @@ def test_criar_venv_aceita_caminhos_relativos_do_chamador(amb, config, tmp_path,
     monkeypatch.setenv("CRITERIO_WHEELHOUSE", "rodas")
     py = amb.criar_venv("lista.txt", "v")
     assert os.path.isabs(py) and os.path.isfile(py)
+
+
+# ---- caminho relativo que passa por link seguido de `..`: o pip recebe o MESMO arquivo/pasta que foi conferido
+def test_criar_venv_resolve_link_seguido_de_ponto_ponto(amb, config, tmp_path, monkeypatch):
+    sub = tmp_path / "dados" / "sub"
+    sub.mkdir(parents=True)
+    shutil.copytree(str(WHEELHOUSE), str(tmp_path / "dados" / "rodas"))
+    shutil.copy(config[1], str(tmp_path / "dados" / "lista.txt"))
+    (tmp_path / "saida").mkdir()
+    os.symlink(str(sub), str(tmp_path / "atalho"))
+    monkeypatch.chdir(tmp_path)
+    # pelo sistema, atalho/.. é dados/; por texto (abspath) seria tmp_path/, onde não há lista nem rodas
+    assert os.path.samefile("atalho/../lista.txt", str(tmp_path / "dados" / "lista.txt"))
+    assert not (tmp_path / "lista.txt").exists() and not (tmp_path / "rodas").exists()
+    monkeypatch.setenv("CRITERIO_WHEELHOUSE", "atalho/../rodas")
+    py = amb.criar_venv("atalho/../lista.txt", "atalho/../v")
+    assert os.path.isfile(py)
+    assert os.path.samefile(os.path.dirname(os.path.dirname(py)), str(tmp_path / "dados" / "v"))
+    assert not (tmp_path / "v").exists()
+    limpo = tmp_path / "limpo"
+    limpo.mkdir()
+    env = amb.env_pytest(str(tmp_path / "home"), None, py)
+    assert amb.conferir(py, config[1], config[0], str(limpo), env) == []
+
+
+@pytest.mark.parametrize("nome", [".", "..", "x/..", "x/."])
+def test_destino_sem_nome_proprio_e_recusado(amb, config, wheelhouse, tmp_path, monkeypatch, nome):
+    (tmp_path / "x").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RuntimeError) as erro:
+        amb.criar_venv(config[1], nome)
+    assert str(erro.value) == "AMBIENTE-NAO-CRIOU (etapa: destino)"
+    assert sorted(os.listdir(str(tmp_path))) == ["x"]
+    assert os.listdir(str(tmp_path / "x")) == []
+
+
+def test_destino_que_e_link_continua_recusado_sem_ser_seguido(amb, config, wheelhouse, tmp_path):
+    alvo = tmp_path / "alvo"
+    os.symlink(str(alvo), str(tmp_path / "v"))      # link pendente: realpath o seguiria até `alvo`
+    with pytest.raises(RuntimeError) as erro:
+        amb.criar_venv(config[1], str(tmp_path / "v"))
+    assert str(erro.value) == "AMBIENTE-NAO-CRIOU (etapa: destino)"
+    assert not alvo.exists() and os.path.islink(str(tmp_path / "v"))

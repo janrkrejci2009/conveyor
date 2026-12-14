@@ -204,7 +204,8 @@ RODAS_PADRAO = os.path.join(AQUI, "rodas")
 
 def _pasta_de_rodas() -> str:
     """Fonte LOCAL das rodas: CRITERIO_WHEELHOUSE (só em teste) ou `rodas/` ao lado deste módulo. Nunca o índice."""
-    casa = os.environ.get("CRITERIO_WHEELHOUSE", "") or RODAS_PADRAO
+    # realpath ANTES de conferir: o caminho conferido é o mesmo que o pip recebe (link seguido de `..` incluído)
+    casa = os.path.realpath(os.environ.get("CRITERIO_WHEELHOUSE", "") or RODAS_PADRAO)
     if not os.path.isdir(casa):
         raise _nao_criou("rodas")
     try:
@@ -213,6 +214,17 @@ def _pasta_de_rodas() -> str:
     except OSError:
         raise _nao_criou("rodas")
     return casa
+
+
+def _resolver_destino(destino: str) -> str:
+    """Pasta de cima resolvida pelo sistema; o último componente fica como está (link nele é recusado na reserva)."""
+    bruto = os.path.join(os.getcwd(), destino)
+    while len(bruto) > 1 and bruto.endswith(os.sep):
+        bruto = bruto[:-1]
+    nome = os.path.basename(bruto)
+    if nome in ("", ".", ".."):
+        raise _nao_criou("destino")
+    return os.path.join(os.path.realpath(os.path.dirname(bruto)), nome)
 
 
 def _reservar(destino: str) -> None:
@@ -237,13 +249,15 @@ def criar_venv(requisitos: str, destino: str) -> str:
     reserva falhar (pasta temporária do pip, venv, pip): o destino fica livre e uma nova chamada funciona. Destino que já
     existe (mesmo vazio, arquivo ou link) é recusado sem ser tocado: nada que o chamador tenha lá é apagado.
     """
+    # O pip e o venv rodam com cwd=home, então todo caminho vira absoluto aqui, resolvido pelo sistema (realpath) e
+    # não por texto (abspath apagaria `..` antes de seguir o link): a lista validada é a mesma que o pip lê.
+    requisitos = os.path.realpath(requisitos)
     try:
         _requisitos_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         raise _nao_criou("lista")
-    casa = os.path.abspath(_pasta_de_rodas())
-    requisitos = os.path.abspath(requisitos)  # o pip roda com cwd=home: caminho relativo do chamador não valeria lá
-    destino = os.path.abspath(destino)
+    casa = _pasta_de_rodas()
+    destino = _resolver_destino(destino)
     _reservar(destino)                    # a partir daqui o destino é nosso: foi criado por esta chamada
     home = None
     py = os.path.join(destino, "bin", "python")
