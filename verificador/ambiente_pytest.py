@@ -204,8 +204,15 @@ RODAS_PADRAO = os.path.join(AQUI, "rodas")
 
 def _pasta_de_rodas() -> str:
     """Fonte LOCAL das rodas: CRITERIO_WHEELHOUSE (só em teste) ou `rodas/` ao lado deste módulo. Nunca o índice."""
-    # realpath ANTES de conferir: o caminho conferido é o mesmo que o pip recebe (link seguido de `..` incluído)
-    casa = os.path.realpath(os.environ.get("CRITERIO_WHEELHOUSE", "") or RODAS_PADRAO)
+    bruto = os.environ.get("CRITERIO_WHEELHOUSE", "") or RODAS_PADRAO
+    # o sistema percorre o caminho ORIGINAL primeiro: `ausente/..` ou `arquivo/..` não se percorre e é recusado, em vez
+    # de o realpath (que normaliza o texto) o transformar em outro caminho válido; link seguido de `..` segue valendo
+    try:
+        os.stat(bruto)
+    except (OSError, ValueError):
+        raise _nao_criou("rodas")
+    # realpath ANTES de conferir: o caminho conferido é o mesmo que o pip recebe
+    casa = os.path.realpath(bruto)
     if not os.path.isdir(casa):
         raise _nao_criou("rodas")
     try:
@@ -251,8 +258,9 @@ def criar_venv(requisitos: str, destino: str) -> str:
     """
     # O pip e o venv rodam com cwd=home, então todo caminho vira absoluto aqui, resolvido pelo sistema (realpath) e
     # não por texto (abspath apagaria `..` antes de seguir o link): a lista validada é a mesma que o pip lê.
-    requisitos = os.path.realpath(requisitos)
     try:
+        os.stat(requisitos)               # caminho original percorrível pelo sistema (ver _pasta_de_rodas)
+        requisitos = os.path.realpath(requisitos)
         _requisitos_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         raise _nao_criou("lista")
