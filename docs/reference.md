@@ -30,15 +30,15 @@ A profile with no role skill passes when its `merge_enabled` is `true`: it is th
 | `v31-forma-invalida` | error | `v31` is not a mapping from a piece name to a mode, so every piece is off. |
 | `v31-valor-invalido` | error | A piece of `v31` has a value that is not `off`, `shadow` or `on`. The piece counts as on. The message names the piece. |
 | `v31-chave-desconhecida` | error | `v31` has a key that is not one of the six pieces. The code ignores it. The message names the key. |
-| `familia-desconhecida` | error | `model.default`, an entry of `fallback_providers` or an entry of `auxiliary` of a lineage profile (or the plan reviewer) belongs to no family of `families`, or is malformed. The message names the profile. That profile gets no other lineage finding. |
+| `familia-desconhecida` | error | `model.default`, an entry of `fallback_providers` or an entry of `auxiliary` of a lineage profile (or the plan reviewer, or the implementer itself) belongs to no family of `families`, or is malformed. The message names the profile. That profile gets no other lineage finding; the other profiles are still checked. |
 | `linhagem-familias-diferentes` | error | A lineage profile runs its `model.default` in another family than the implementer's. The message names the profile. |
 | `fallback-fora-da-familia` | error | `fallback_providers` or `auxiliary` of a lineage profile has a filled entry outside the lineage family. An empty `fallback_providers` and an `auxiliary` entry with an empty, `auto` or `main` provider and an empty model are fine. |
 | `plan-reviewer-fora-de-judge` | error | The family of the plan reviewer is not in `judge_families` (an absent list lists none). |
 | `plan-reviewer-na-linhagem` | error | The plan reviewer is in the lineage family. |
 | `plan-reviewer-nao-definido` | warning | `lineage` is set, and neither `lineage.plan_reviewer` nor the `reviewer` of `plan_review` names a profile. |
 | `linhagem-sem-config` | error | A lineage profile, or the plan reviewer, has no `config.yaml`. A name that is not a plain profile name counts as having none. |
-| `families-invalida` | error | `families` is not a mapping of names to `providers` and `model_prefixes` lists. It is the only lineage finding then. |
-| `judge-families-invalida` | error | `judge_families` is not a list of names that are keys of `families`. It is the only lineage finding then. |
+| `families-invalida` | error | `families` is not a mapping of names to `providers` and `model_prefixes` lists. It is the only lineage finding then, and it comes before any listed profile is read. |
+| `judge-families-invalida` | error | `judge_families` is not a list of names that are keys of `families`. It is the only lineage finding then, and it comes before any listed profile is read. |
 
 Doctor checks `v31` on every profile that has a `config.yaml`, also on the gateway profile that has no role and sets `merge_enabled`. A finding of these three codes names only a piece or a key, never a value.
 

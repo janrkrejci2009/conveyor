@@ -97,3 +97,43 @@ def test_lineage_without_profiles_list_adds_no_profile_finding(home):
     world(home)
     settings(home, "impl", lineage={"profiles": "arch"})
     assert [item.code for item in new(report(home))] == []
+
+
+# --- precedence: settings first, and an unknown family only silences its own profile -------------------
+
+def _break_yaml(home, name):
+    (home.root / "profiles" / name / "config.yaml").write_text("model: [unclosed\n  - : :\n", encoding="utf-8")
+
+
+def test_invalid_families_is_reported_before_any_listed_profile_is_read(home):
+    world(home, families="invalid")
+    _break_yaml(home, "arch")
+    assert new_codes(home) == ["families-invalida"]
+
+
+def test_invalid_judge_families_is_reported_before_any_listed_profile_is_read(home):
+    world(home, judge=("nonexistent",))
+    _break_yaml(home, "arch")
+    assert new_codes(home) == ["judge-families-invalida"]
+
+
+def test_unknown_family_of_a_profile_silences_only_that_profile(home):
+    world(home, lineage_reviewer="arch")
+    edit(home, "arch", auxiliary={"vision": {"provider": "anthropic", "model": "mystery-5"}})
+    settings(home, "impl", judge_families=["openai"])
+    assert new_codes(home) == ["familia-desconhecida"]
+
+
+def test_unknown_implementer_family_still_reports_a_listed_profile_without_config(home):
+    world(home, lineage=("ghost",))
+    edit(home, "impl", model={"default": "mystery-6", "provider": ANTHROPIC_PROVIDER})
+    assert new_codes(home) == ["familia-desconhecida", "linhagem-sem-config"]
+
+
+def test_unknown_implementer_family_does_not_hide_an_unknown_listed_profile(home):
+    world(home)
+    edit(home, "impl", model={"default": "mystery-7", "provider": ANTHROPIC_PROVIDER})
+    edit(home, "arch", model={"default": "mystery-8", "provider": ANTHROPIC_PROVIDER})
+    found = report(home)
+    assert sorted(item.code for item in new(found)) == ["familia-desconhecida", "familia-desconhecida"]
+    assert {"impl" in item.message or "arch" in item.message for item in new(found)} == {True}
