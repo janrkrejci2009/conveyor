@@ -21,8 +21,9 @@ pip nem da sonda é repassada.
 Limite conhecido: produto que registra plugin no momento do import roda no mesmo processo do pytest e nenhuma sonda
 daqui o prova; isso fica para a caixa-preta.
 
-A instalação é sempre OFFLINE (`--no-index --find-links`): as rodas vêm da pasta local `rodas/` ao lado deste módulo; sem
-rodas, `criar_venv` recusa. Variável CRITERIO_WHEELHOUSE: só em teste; troca essa pasta. O `--require-hashes` vale sempre.
+A instalação é sempre OFFLINE (`--no-index --find-links`): as rodas vêm da pasta local `rodas/` ao lado deste módulo, que
+o provisionamento do card 2b/9 entrega; sem rodas, `criar_venv` recusa com `AMBIENTE-NAO-CRIOU (etapa: rodas)` sem criar
+nem reservar nada. Variável CRITERIO_WHEELHOUSE: só em teste; troca essa pasta. O `--require-hashes` vale sempre.
 """
 from __future__ import annotations
 
@@ -228,11 +229,13 @@ def criar_venv(requisitos: str, destino: str) -> str:
 
     Qualquer falha (lista sem hash ou inválida, hash errado, roda ausente, pip, venv, prazo) levanta
     RuntimeError("AMBIENTE-NAO-CRIOU ..."). A instalação é OFFLINE: `--no-index --find-links <pasta local de rodas>`
-    (`rodas/` ao lado do módulo; CRITERIO_WHEELHOUSE a substitui, só em teste), com `--require-hashes --no-deps
-    --only-binary :all:`; sem rodas locais a chamada recusa antes de criar qualquer coisa.
+    (`rodas/` ao lado do módulo, entregue pelo provisionamento do card 2b/9; CRITERIO_WHEELHOUSE a substitui, só em
+    teste), com `--require-hashes --no-deps --only-binary :all:`; sem rodas locais a chamada recusa com
+    `AMBIENTE-NAO-CRIOU (etapa: rodas)` antes de criar ou reservar qualquer coisa.
 
-    `destino` tem de NÃO existir: a chamada o cria de forma exclusiva e só ela o apaga, se a instalação falhar. Destino
-    que já existe (mesmo vazio, arquivo ou link) é recusado sem ser tocado: nada que o chamador tenha lá é apagado.
+    `destino` tem de NÃO existir: a chamada o cria de forma exclusiva e só ela o apaga, se qualquer passo depois da
+    reserva falhar (pasta temporária do pip, venv, pip): o destino fica livre e uma nova chamada funciona. Destino que já
+    existe (mesmo vazio, arquivo ou link) é recusado sem ser tocado: nada que o chamador tenha lá é apagado.
     """
     try:
         _requisitos_da_lista(requisitos)
@@ -241,11 +244,15 @@ def criar_venv(requisitos: str, destino: str) -> str:
     casa = _pasta_de_rodas()
     destino = os.path.abspath(destino)
     _reservar(destino)                    # a partir daqui o destino é nosso: foi criado por esta chamada
-    home = tempfile.mkdtemp(prefix="criterio-pip-")
-    env = {"PATH": PATH_FIXO, "HOME": home, "TMPDIR": home, "LC_ALL": "C.UTF-8", "PIP_CONFIG_FILE": os.devnull,
-           "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
+    home = None
     py = os.path.join(destino, "bin", "python")
     try:
+        try:
+            home = tempfile.mkdtemp(prefix="criterio-pip-")
+        except OSError:
+            raise _nao_criou("temporario") from None
+        env = {"PATH": PATH_FIXO, "HOME": home, "TMPDIR": home, "LC_ALL": "C.UTF-8", "PIP_CONFIG_FILE": os.devnull,
+               "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
         try:
             feito = subprocess.run([sys.executable, "-m", "venv", destino], capture_output=True, env=env,
                                    timeout=PRAZO_VENV)
@@ -268,7 +275,8 @@ def criar_venv(requisitos: str, destino: str) -> str:
             shutil.rmtree(destino, ignore_errors=True)      # criado por esta chamada, nunca de outra pessoa
         raise
     finally:
-        shutil.rmtree(home, ignore_errors=True)
+        if home is not None:
+            shutil.rmtree(home, ignore_errors=True)
     return py
 
 

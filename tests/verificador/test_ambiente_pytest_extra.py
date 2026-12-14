@@ -387,6 +387,31 @@ def test_nova_tentativa_no_mesmo_destino_depois_de_falha(amb, config, tmp_path, 
     assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
 
 
+def test_falha_da_pasta_temporaria_libera_o_destino_e_a_nova_tentativa_instala(amb, config, wheelhouse, tmp_path,
+                                                                               monkeypatch):
+    # mkdtemp falha DEPOIS da reserva do destino: erro previsto (só código e etapa), destino livre, nova chamada instala
+    destino = tmp_path / "v"
+    real = amb.tempfile.mkdtemp
+    falhas = []
+
+    def mkdtemp_que_falha_uma_vez(*args, **kwargs):
+        if not falhas:
+            falhas.append(1)
+            raise OSError(28, "No space left on device " + MARCADOR)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(amb.tempfile, "mkdtemp", mkdtemp_que_falha_uma_vez)
+    with pytest.raises(RuntimeError) as erro:
+        amb.criar_venv(config[1], str(destino))
+    assert str(erro.value) == "AMBIENTE-NAO-CRIOU (etapa: temporario)"
+    assert falhas == [1]
+    assert not os.path.lexists(str(destino)), "o destino reservado pela chamada tem de ser liberado"
+    py = amb.criar_venv(config[1], str(destino))
+    assert Path(py).is_file()
+    env = amb.env_pytest(str(tmp_path / "home"), {}, py)
+    assert amb.conferir(py, config[1], config[0], str(tmp_path), env) == []
+
+
 # ---- instalação offline por padrão: --no-index e fonte local, nunca o índice
 def _espia_pip(amb, monkeypatch):
     comandos = []
