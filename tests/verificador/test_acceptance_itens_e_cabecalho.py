@@ -39,3 +39,18 @@ def test_espaco_antes_dos_dois_pontos_nao_termina_a_secao(acc, campo):
 
 def test_campo_tests_com_espaco_antes_dos_dois_pontos_nao_conta(acc):
     assert acc.campo_tests("ACCEPTANCE:\n- a\nTESTS : x\nTESTS: cafe123\n") == "cafe123"
+
+
+def test_continuacao_do_texto_do_cabecalho_nao_vira_item_extra(acc):
+    corpo = "ACCEPTANCE: a\n  continua\n- b\nFAKES: None\n"
+    assert acc.itens_da_secao(acc.secao_acceptance(corpo)) == ["a continua", "b"]
+
+
+def test_texto_do_cabecalho_sem_continuacao_segue_como_primeiro_item(acc):
+    corpo = "ACCEPTANCE: a\n- b\nFAKES: None\n"
+    assert acc.itens_da_secao(acc.secao_acceptance(corpo)) == ["a", "b"]
+
+
+def test_linha_solta_depois_do_cabecalho_vazio_e_item_proprio(acc):
+    corpo = "ACCEPTANCE:\nsolta\n- b\nFAKES: None\n"
+    assert acc.itens_da_secao(acc.secao_acceptance(corpo)) == ["solta", "b"]

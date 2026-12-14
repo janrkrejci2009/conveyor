@@ -78,7 +78,8 @@ def itens_da_secao(texto: str) -> List[str]:
     if not texto:
         return []
     linhas = texto.split("\n")
-    itens: List[str] = []
+    resto = linhas[0].partition(":")[2].strip()
+    itens: List[str] = [resto] if resto else []
     for linha in linhas[1:]:
         achado = _ITEM.match(linha)
         if achado:
@@ -87,8 +88,7 @@ def itens_da_secao(texto: str) -> List[str]:
             itens[-1] += " " + linha.strip()
         elif linha.strip():
             itens.append(linha.strip())
-    resto = linhas[0].partition(":")[2].strip()
-    return ([resto] if resto else []) + itens
+    return itens
 
 
 def campo_tests(corpo: str) -> str:
