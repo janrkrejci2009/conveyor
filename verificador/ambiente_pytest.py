@@ -241,7 +241,8 @@ def criar_venv(requisitos: str, destino: str) -> str:
         _requisitos_da_lista(requisitos)
     except (OSError, ValueError, UnicodeDecodeError):
         raise _nao_criou("lista")
-    casa = _pasta_de_rodas()
+    casa = os.path.abspath(_pasta_de_rodas())
+    requisitos = os.path.abspath(requisitos)  # o pip roda com cwd=home: caminho relativo do chamador não valeria lá
     destino = os.path.abspath(destino)
     _reservar(destino)                    # a partir daqui o destino é nosso: foi criado por esta chamada
     home = None
@@ -253,17 +254,19 @@ def criar_venv(requisitos: str, destino: str) -> str:
             raise _nao_criou("temporario") from None
         env = {"PATH": PATH_FIXO, "HOME": home, "TMPDIR": home, "LC_ALL": "C.UTF-8", "PIP_CONFIG_FILE": os.devnull,
                "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
+        # `-I` e cwd=home: com `-m`, o cwd entraria no início do sys.path e um venv.py/pip.py da pasta de quem chama
+        # (a cópia do projeto, por exemplo) rodaria no lugar do módulo verdadeiro, antes de qualquer conferência.
         try:
-            feito = subprocess.run([sys.executable, "-m", "venv", destino], capture_output=True, env=env,
-                                   timeout=PRAZO_VENV)
+            feito = subprocess.run([sys.executable, "-I", "-m", "venv", destino], capture_output=True, env=env,
+                                   cwd=home, timeout=PRAZO_VENV)
         except (OSError, subprocess.SubprocessError):
             raise _nao_criou("venv")
         if feito.returncode != 0:
             raise _nao_criou("venv", feito.returncode)
-        cmd = [py, "-m", "pip", "install", "--quiet", "--require-hashes", "--no-deps", "--only-binary", ":all:",
+        cmd = [py, "-I", "-m", "pip", "install", "--quiet", "--require-hashes", "--no-deps", "--only-binary", ":all:",
                "--no-index", "--find-links", casa, "-r", requisitos]
         try:
-            feito = subprocess.run(cmd, capture_output=True, env=env, timeout=PRAZO_PIP)
+            feito = subprocess.run(cmd, capture_output=True, env=env, cwd=home, timeout=PRAZO_PIP)
         except (OSError, subprocess.SubprocessError):
             raise _nao_criou("pip")
         if feito.returncode != 0:

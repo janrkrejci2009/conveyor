@@ -530,3 +530,30 @@ def test_pacote_sem_init_na_raiz_nao_e_sombra(amb, config, py, tmp_path):
     (work / "pluggy").mkdir(parents=True)
     env = amb.env_pytest(str(tmp_path), {}, py)
     assert amb.conferir_sombreamento(py, str(work), env) == []
+
+
+# ---- a criação do venv não executa código da pasta de onde é chamada (venv.py/pip.py do projeto)
+@pytest.mark.parametrize("modulo", ["venv", "pip"])
+def test_criar_venv_nao_executa_modulo_do_cwd_do_chamador(amb, config, wheelhouse, tmp_path, monkeypatch, modulo):
+    projeto = tmp_path / "projeto"
+    projeto.mkdir()
+    sinal = tmp_path / ("sinal-" + modulo)
+    (projeto / (modulo + ".py")).write_text(
+        "import pathlib\npathlib.Path(" + repr(str(sinal)) + ").write_text('" + MARCADOR + "')\n", encoding="utf-8")
+    monkeypatch.chdir(projeto)
+    py = amb.criar_venv(config[1], str(tmp_path / "v"))
+    assert not sinal.exists(), "a criação do venv executou arquivo da pasta do chamador"
+    limpo = tmp_path / "limpo"
+    limpo.mkdir()
+    env = amb.env_pytest(str(tmp_path / "home"), None, py)
+    assert amb.conferir(py, config[1], config[0], str(limpo), env) == []
+
+
+def test_criar_venv_aceita_caminhos_relativos_do_chamador(amb, config, tmp_path, monkeypatch):
+    rodas = tmp_path / "rodas"
+    shutil.copytree(str(WHEELHOUSE), str(rodas))
+    shutil.copy(config[1], str(tmp_path / "lista.txt"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CRITERIO_WHEELHOUSE", "rodas")
+    py = amb.criar_venv("lista.txt", "v")
+    assert os.path.isabs(py) and os.path.isfile(py)
