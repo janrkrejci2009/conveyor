@@ -13,12 +13,15 @@ import re
 import subprocess
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
+from . import modes
 from .merge import PR_URL, Card
+from .verificador import acceptance as secao
 
 Git = Callable[[Sequence[str]], Any]
 Raw = Callable[..., Any]
 SHOWN = Callable[[], Optional[Card]]
 BLOCK = "kanban_block"
+PIECE = "handoff_acceptance_v2"
 NO_PR = ("the handoff has no pull request. Push the card's branch, open the pull request against main, "
          "and call kanban_request_review again with metadata.pr set to its URL in the exact form "
          "https://github.com/<owner>/<repo>/pull/<number>.")
@@ -62,6 +65,15 @@ def criteria(body: str) -> list[str]:
         if inside and item:
             found.append(item.group(1))
     return found
+
+
+def criteria_v2(body: str) -> list[str]:
+    """The items of the ACCEPTANCE section v2 (indented items and `- CSV:` lines included).
+
+    Raises `secao.CriterioIlegivel` when the section cannot be read without guessing (two headers, a body that is
+    not text). A body with no ACCEPTANCE header has no item.
+    """
+    return secao.itens_da_secao(secao.secao_acceptance(body))
 
 
 def _refuse(message: str) -> str:
@@ -418,8 +430,45 @@ def _mixed_refusal(sha: str, parent: str, held: str, head: str, groups: dict) ->
     return _refuse(" ".join(parts))
 
 
-def handoff_refusal(args: Any, *, show: SHOWN, git: Git) -> str:
-    """The refusal for the implementer's `kanban_request_review` of a code change, or \"\". Never raises."""
+def _unreadable_refusal() -> str:
+    return _refuse("the ACCEPTANCE section of the brief cannot be read without guessing (two ACCEPTANCE headers, or a "
+                   "body that is not text), so conveyor cannot count the criteria. Post a kanban_comment for the "
+                   f"Architect that says so and call {BLOCK}.")
+
+
+def _count_refusal(count: int, proved: int) -> str:
+    return _refuse(f"the brief has {count} ACCEPTANCE criteria (the ACCEPTANCE section counts every list line, an "
+                   f"indented one and a `- CSV:` line included) and metadata.acceptance proves {proved}. Prove exactly "
+                   "one criterion per proof object, then call kanban_request_review again.")
+
+
+def _shadow(root: Any, v31: Any, card: Card, head: str, metadata: dict, body: str) -> None:
+    """Write one shadow line for each refusal the piece would have made. Never raises and never refuses."""
+    try:
+        if root is None:
+            return
+        proved = len(metadata.get("acceptance"))
+        found: list[str] = []
+        try:
+            items = criteria_v2(body)
+        except secao.CriterioIlegivel:
+            found.append("acceptance-ilegivel")
+        else:
+            if proved != len(items):
+                found.append("acceptance-diverge")
+            if len(criteria(body)) != len(items):
+                found.append("contagem-v1-v2")
+        for code in found:
+            modes.registrar(root, v31, PIECE, card.task_id, code, head)
+    except Exception:
+        return
+
+
+def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None) -> str:
+    """The refusal for the implementer's `kanban_request_review` of a code change, or \"\". Never raises.
+
+    `v31` is the raw `v31` setting and `root` the Hermes root where the shadow is written (None: nothing is written).
+    """
     try:
         metadata = args.get("metadata") if isinstance(args, dict) else None
         if isinstance(metadata, str):
@@ -441,10 +490,20 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git) -> str:
         if card is None:
             return _refuse("conveyor could not read the card, so it did not check the handoff. Call "
                            "kanban_request_review again.")
+        mode = modes.modo(v31, PIECE)
         expected = criteria(card.body)
+        if mode == modes.ON:
+            try:
+                expected = criteria_v2(card.body)
+            except secao.CriterioIlegivel:
+                return _unreadable_refusal()
+        elif mode == modes.SHADOW:
+            _shadow(root, v31, card, head, metadata, card.body)
         refusal = proof_refusal(metadata, len(expected), expected)
         if refusal:
             return refusal
+        if mode == modes.ON and len(metadata["acceptance"]) != len(expected):
+            return _count_refusal(len(expected), len(metadata["acceptance"]))
         tests = brief_field(card.body, "TESTS")
         if not tests:
             return _refuse("the brief has no TESTS field, so there is no commit of the Architect's tests to keep. Post "

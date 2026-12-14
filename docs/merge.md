@@ -156,6 +156,8 @@ A card with a `TESTS` field is proved against the Architect's tests before `gh p
 
 A card without a `TESTS` field skips the proof only: the queue makes no fetch for it and merges as before. The sync of the local checkout after the merge is a separate step and still uses the mirror (see [The local checkout](#the-local-checkout)). `merge dry-run` and a pull request that is already merged skip the proof.
 
+The piece `handoff_acceptance_v2` of `v31` (off by default), read from the gateway's config, adds two codes after the decision and before any GitHub read, with no retry: `acceptance-diverge`, when the count of the live ACCEPTANCE section differs from the number of proofs of the implementer's handoff, and `acceptance-ilegivel`, when that section is empty, missing, has no item or has two headers. In shadow the queue merges as before and writes a line to the shadow file for each of these, for `contagem-v1-v2` (the count of today's rule differs from the v2 count) and for `leitura-falhou` (the card body came back empty). A dry run reads and writes nothing.
+
 ## Secret scan
 
 Before `gh pr merge`, the runner runs `gh pr diff <url> --patch` and gives its output to `gitleaks stdin --no-banner --redact --exit-code 2` on standard input. The patch lives in memory only. Nothing of it is written to a file. `--exit-code 2` makes gitleaks exit 2 for a leak, so the runner can tell a leak from a gitleaks error, which exits 1.
