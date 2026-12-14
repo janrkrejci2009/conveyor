@@ -32,11 +32,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import unicodedata
+from types import ModuleType
 from typing import Optional, Sequence
 
 from . import safegit
-from .verificador import manifesto
 
 PIECE = "merge_guard"
 FOLDER = ".github"
@@ -51,6 +52,16 @@ _CARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _RAW = re.compile(r":([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])")
 _TREE_ENTRY = re.compile(r"([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.*)", re.DOTALL)
 _ABSENT = ("000000", "0" * 40)
+
+
+def _manifesto() -> ModuleType:
+    """`verificador.manifesto`, imported on first use, as `gates._surface_patterns` does; `sys.path` stays as it was."""
+    saved = list(sys.path)
+    try:
+        from .verificador import manifesto
+    finally:
+        sys.path[:] = saved
+    return manifesto
 
 
 class _Unreadable(Exception):
@@ -214,7 +225,7 @@ def _hidden_in_merge(git_dir: object, commit: str, parents: Sequence[str]) -> bo
     for parent in parents:
         changed = set(_raw_diff(git_dir, parent, commit))
         common = changed if common is None else common & changed
-    return any(manifesto.na_superficie(path) for path in common or ())
+    return any(_manifesto().na_superficie(path) for path in common or ())
 
 
 def _surface(git_dir: object, changed: dict[str, tuple[str, tuple[str, str]]],
@@ -231,6 +242,7 @@ def _surface(git_dir: object, changed: dict[str, tuple[str, tuple[str, str]]],
     frozen = _manifest_files(git_dir, t_tree, own)
     if frozen is None:
         return NO_MANIFEST
+    manifesto = _manifesto()
     for path, (status, entry) in changed.items():
         if not manifesto.na_superficie(path):
             continue
