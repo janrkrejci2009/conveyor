@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
 
-from . import checkout, doctor, mirror, modes, safegit
+from . import checkout, doctor, guard, mirror, modes, safegit
 
 PLUGIN = doctor.PLUGIN
 METHODS = ("squash", "merge", "rebase")
@@ -82,6 +82,9 @@ REASONS = {
     "tests-changed": "the Architect's tests differ at the approved head from the tests commit and from main on GitHub",
     "main-read-failed": "the read of main on GitHub failed or came back in a shape conveyor does not know",
     "mirror-failed": "the queue's mirror could not be trusted or could not fetch the commit of main or of the approved head",
+    "toca-github": "The pull request changes the workflows folder of GitHub; a human decides.",
+    "workflow-diferente": "The workflows folder of the pull request is not the one of main; a human decides.",
+    "leitura-falhou": "The guard could not read the commits of the pull request in the mirror, or the answer cannot be trusted.",
     "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
     "acceptance-ilegivel": "O ACCEPTANCE do card não pôde ser lido com segurança.",
 }
@@ -980,6 +983,36 @@ def _github_main(runner: Runner, owner: str, name: str) -> Optional[str]:
     return sha if isinstance(sha, str) and _GITHUB_SHA.fullmatch(sha) else None
 
 
+@dataclass(frozen=True)
+class _Mirror:
+    """The queue's mirror after `_sync_mirror`: its path, or None with the retry code and the fetch's exit code."""
+    place: Optional[Path] = None
+    error: str = ""
+    exit_code: Optional[int] = None
+
+
+def _sync_mirror(root: Path, owner: str, name: str, main: str, head: str) -> _Mirror:
+    """Fetch `main` and `head` by sha into the queue's mirror of owner/name and check that it holds both commits.
+
+    A failure is the retry code `mirror-failed`. Runs inside `_proof_git_env()`; every git call goes through `safegit.run`.
+    """
+    if not (_GITHUB_SHA.fullmatch(main) and _GITHUB_SHA.fullmatch(head)):
+        return _Mirror(error="mirror-failed")
+    place = mirror.ensure(safegit.run, root, owner, name)
+    if place is None:
+        return _Mirror(error="mirror-failed")
+    shas = list(dict.fromkeys([main, head]))
+    fetched = mirror.fetch(safegit.run, place, owner, name, shas)
+    if fetched != 0:
+        return _Mirror(error="mirror-failed", exit_code=fetched)
+    for sha in shas:
+        held = safegit.run(["git", f"--git-dir={place}", "cat-file", "-e", f"{sha}^{{commit}}"],
+                           env=safegit.env("none"))
+        if held.returncode != 0:
+            return _Mirror(error="mirror-failed")
+    return _Mirror(place=place)
+
+
 def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: str, sha: str) -> str:
     """The refusal code of the piece `handoff_acceptance_v2`, or \"\" to go on.
 
@@ -1022,10 +1055,12 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
     return found[0] if found else ""
 
 
-def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool) -> Outcome:
+def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, clock: Clock, dry_run: bool,
+            guard_cache: Optional[dict[tuple[str, str, str], str]] = None) -> Outcome:
     from . import gates  # imported here: gates needs Card from this module
 
     base = queue_dir(root)
+    cache = guard_cache if guard_cache is not None else {}  # (repo, head, main) -> answer of guard.inspect, one pass
 
     def finish(entry: Entry, state: str, extra: Mapping[str, Any]) -> None:
         if dry_run:
@@ -1121,20 +1156,10 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         if main is None:
             return retry("main-read-failed", None, "")
         head = decision.sha
-        if not (_GITHUB_SHA.fullmatch(main) and _GITHUB_SHA.fullmatch(head)):
-            return retry("mirror-failed", None, "")
-        place = mirror.ensure(safegit.run, root, owner, name)
-        if place is None:
-            return retry("mirror-failed", None, "")
-        shas = list(dict.fromkeys([main, head]))
-        fetched = mirror.fetch(safegit.run, place, owner, name, shas)
-        if fetched != 0:
-            return retry("mirror-failed", fetched, "")
-        for sha in shas:
-            held = safegit.run(["git", f"--git-dir={place}", "cat-file", "-e", f"{sha}^{{commit}}"],
-                               env=safegit.env("none"))
-            if held.returncode != 0:
-                return retry("mirror-failed", None, "")
+        synced = _sync_mirror(root, owner, name, main, head)
+        if synced.place is None:
+            return retry(synced.error, synced.exit_code, "")
+        place = synced.place
 
         def mirror_git(argv: Sequence[str]) -> Any:
             return safegit.run(argv, env=safegit.env("none"))
@@ -1144,6 +1169,43 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
             runner(["hermes", "kanban", "--board", entry.board, "comment", entry.task_id, refusal])
             return fail_now("tests-changed", REASONS["tests-changed"], "reject")
         return None
+
+    def guard_step(repo: str, view: View) -> Optional[Outcome]:
+        """The piece `merge_guard`: None to go on, else the outcome. Off, an unlisted repository and a fork read nothing."""
+        mode = modes.modo(settings.v31, guard.PIECE)
+        if mode == modes.OFF or repo.lower() not in settings.unprotected_repos or not view.same_repo:
+            return None
+        shadow = mode == modes.SHADOW
+        owner, name = repo.split("/", 1)
+        head = decision.sha.lower()
+
+        def noted(code: str) -> None:
+            modes.registrar(root, settings.v31, guard.PIECE, entry.task_id, code, decision.sha)
+
+        def unreadable(retry_code: str, exit_code: Optional[int]) -> Optional[Outcome]:
+            if shadow:
+                noted(guard.UNREADABLE)
+                return None
+            return retry(retry_code, exit_code, "")
+
+        with _proof_git_env():
+            main = _github_main(runner, owner, name)
+            if main is None:
+                return unreadable("main-read-failed", None)
+            answer = cache.get((repo.lower(), head, main))
+            if answer is None:
+                synced = _sync_mirror(root, owner, name, main, head)
+                if synced.place is None:
+                    return unreadable(synced.error, synced.exit_code)
+                answer = guard.inspect(synced.place, head, main)
+                if answer != guard.UNREADABLE:
+                    cache[(repo.lower(), head, main)] = answer
+        if not answer:
+            return None
+        if shadow:
+            noted(answer)
+            return None
+        return fail_now(answer, REASONS[answer], "reject")
 
     found = PR_URL.match(decision.url)
     repo = f"{found.group(1)}/{found.group(2)}" if found else ""
@@ -1163,6 +1225,9 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
     names = settings.required_checks.get(repo.lower(), ())
     if not names:
         return fail_now("ci-not-configured", REASONS["ci-not-configured"], "reject")
+    guarded = guard_step(repo, before)
+    if guarded:
+        return guarded
     unprotected = False
     try:
         if repo.lower() in settings.unprotected_repos:
@@ -1227,7 +1292,9 @@ def run_queue(root: Path, settings: MergeSettings, *, runner: Runner = run_comma
     with _exclusive(base):
         pending = base / PENDING
         paths = sorted(pending.glob("*.json")) if pending.is_dir() else []
-        return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run)
+        guard_cache: dict[tuple[str, str, str], str] = {}  # one pass reads the mirror once for the same head and main
+        return [process(path, root=root, settings=settings, runner=runner, clock=clock, dry_run=dry_run,
+                        guard_cache=guard_cache)
                 for path in paths]
 
 
