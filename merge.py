@@ -681,7 +681,8 @@ def _plan_review_for(card: Card, root: Path, runner: Runner, entry: Entry) -> Op
         return shown.stdout if shown.returncode == 0 else None
 
     return lambda found: plan_review.refusal(found.body, task_id=entry.task_id, board=entry.board, show=show,
-                                             directory=plan_review.receipts_dir(root), settings=facts.plan_review)
+                                             directory=plan_review.receipts_dir(root), settings=facts.plan_review,
+                                             families=facts.families)
 
 
 class _ShowFailed(Exception):
