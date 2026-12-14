@@ -13,6 +13,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from . import modes
+
 PLUGIN = "conveyor"
 CONTRACT_SKILL = "worker-contract"
 DEFAULT_PROFILE = "default"
@@ -52,6 +54,10 @@ class ProfileFacts:
     merge_enabled: bool = False
     plan_review_set: bool = False
     plan_review: Any = None
+    v31: Any = None
+    families: Any = None
+    judge_families: Any = None
+    lineage: Any = None
 
 
 def qualified(skill: str) -> str:
@@ -85,6 +91,9 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[ProfileFacts] = ()) -
         error("plugin-not-enabled", f"`{PLUGIN}` is not in plugins.enabled. Run `hermes -p {facts.name} plugins enable {PLUGIN}`.")
     if not facts.plugin_loadable:
         error("plugin-not-installed", f"The profile has no plugins/{PLUGIN} directory with a plugin.yaml and an __init__.py. Install or link the plugin into this profile.")
+
+    for code, message in modes.validar(facts.v31):
+        error(code, message)
 
     roles = roles_of(facts)
     if not roles and facts.merge_enabled:
@@ -223,6 +232,10 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         merge_enabled=_section(config, "plugins", "entries", PLUGIN, "settings", "merge_enabled") is True,
         plan_review_set=plan_review_set,
         plan_review=settings["plan_review"] if plan_review_set else None,
+        v31=settings["v31"] if isinstance(settings, dict) and "v31" in settings else None,
+        families=settings["families"] if isinstance(settings, dict) and "families" in settings else None,
+        judge_families=settings["judge_families"] if isinstance(settings, dict) and "judge_families" in settings else None,
+        lineage=settings["lineage"] if isinstance(settings, dict) and "lineage" in settings else None,
     )
 
 

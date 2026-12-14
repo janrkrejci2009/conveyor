@@ -27,6 +27,13 @@ A profile with no role skill passes when its `merge_enabled` is `true`: it is th
 | `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
 | `same-model-review` | warning | A `review_chain` entry has the implementer's model and provider, so that review runs on the model that implemented the card. |
 | `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
+| `v31-forma-invalida` | error | `v31` is not a mapping from a piece name to a mode, so every piece is off. |
+| `v31-valor-invalido` | error | A piece of `v31` has a value that is not `off`, `shadow` or `on`. The piece counts as on. The message names the piece. |
+| `v31-chave-desconhecida` | error | `v31` has a key that is not one of the six pieces. The code ignores it. The message names the key. |
+
+Doctor checks `v31` on every profile that has a `config.yaml`, also on the gateway profile that has no role and sets `merge_enabled`. A finding of these three codes names only a piece or a key, never a value.
+
+The `v31` setting (`plugins.entries.conveyor.settings.v31`) gives each guard piece one mode: `off`, `shadow` or `on`. The pieces are `handoff_acceptance_v2`, `handoff_surface`, `criterio_lock`, `merge_guard`, `merge_check_run` and `merge_base_moved`. Every piece is off when `v31` is absent, empty or has no key for it. The value is read after the text is trimmed and lowercased; unquoted `off` and `on` in YAML 1.1 read as `false` and `true` and mean off and on. Any other value (a number, a list, an unknown word) counts as on, because a typo must not switch a guard off, and the doctor reports it. In `shadow` a piece refuses nothing and appends one JSON line with the keys `peca`, `card`, `codigo` and `sha` (never card text) to `<hermes root>/plugin-data/conveyor/v31/shadow.jsonl`, in a folder only the owner can open (0700) and a file only the owner can read (0600). A dry run writes no line, and a write error is swallowed. This version only reads the setting and writes the shadow; no piece refuses anything yet. The manifest also declares `families`, `judge_families` and `lineage` in the manifest; the doctor reads them as they are.
 
 Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
 
