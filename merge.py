@@ -94,6 +94,11 @@ REASONS = {
     "base-moved": "A main andou depois da prova deste card; traga a main com git merge e repita as provas.",
     "acceptance-diverge": "O ACCEPTANCE do card tem outra contagem de critérios do que o handoff provou.",
     "acceptance-ilegivel": "O ACCEPTANCE do card não pôde ser lido com segurança.",
+    "criterio-alterado": "O ACCEPTANCE do card não é o do critério registrado; um humano decide.",
+    "tests-reapontado": "O campo TESTS do card não nomeia o commit do critério registrado; um humano decide.",
+    "lock-ausente": "O card não tem critério registrado; registre o critério antes do merge.",
+    "lock-ilegivel": "O critério registrado do card não pôde ser lido com segurança; um humano decide.",
+    "lock-de-outro-card": "O critério registrado achado não é o deste card; um humano decide.",
 }
 CHAIN_INCOMPLETE = ("conveyor_chain does not show every reviewer of the chain the implementer's handoff requires "
                     "approving the handed-off head in order, the last one being the completing profile")
@@ -1221,6 +1226,39 @@ def _acceptance_check(card: Card, settings: MergeSettings, root: Path, task_id: 
     return found[0] if found else ""
 
 
+def _criterio_lock_check(card: Card, settings: MergeSettings, root: Path, task_id: str, sha: str) -> tuple[str, str]:
+    """The piece `criterio_lock`: (refusal code, tests commit of the lock). Never raises.
+
+    Off reads nothing: ("", ""). On: no lock, an unreadable lock, the lock of another card or a read error (counted as
+    `lock-ilegivel`) is the refusal; with a valid lock the first of `criterio-alterado` and `tests-reapontado` that
+    applies is the refusal, else the lock's `tests_commit` replaces the TESTS field of the live body. Shadow writes
+    one line per code found (a read error is `leitura-falhou`), never refuses and keeps the live body: ("", "").
+    """
+    from . import lock  # imported here: lock is only needed with the piece on
+
+    mode = modes.modo(settings.v31, lock.PIECE)
+    if mode == modes.OFF:
+        return "", ""
+    shadow = mode == modes.SHADOW
+    try:
+        data = lock.ler_lock(root, task_id)
+    except Exception as error:
+        code = error.code if isinstance(error, lock.LockError) else lock.READ_FAILED
+        found = [code]
+    else:
+        try:
+            found = lock.comparar(data, card.raw_body or card.body)
+        except Exception:
+            found = [lock.READ_FAILED]
+    if shadow:
+        for code in found:
+            modes.registrar(root, settings.v31, lock.PIECE, task_id, code, sha)
+        return "", ""
+    if found:
+        return (lock.UNREADABLE if found[0] == lock.READ_FAILED else found[0]), ""
+    return "", data["tests_commit"]
+
+
 # The piece `merge_base_moved` of `v31`: the tip of main on GitHub has to be an ancestor of the approved head, and one
 # repository gets one merge per pass (`run_queue` call).
 BASE_MOVED_PIECE = "merge_base_moved"
@@ -1293,6 +1331,10 @@ def process(path: Path, *, root: Path, settings: MergeSettings, runner: Runner, 
         if tests:
             line += "; tests: not checked (dry-run)"
         return Outcome(entry.board, entry.task_id, "merge", "dry-run", line, entry.attempts)
+    refused, locked = _criterio_lock_check(card, settings, root, entry.task_id, decision.sha)
+    if refused:
+        return fail_now(refused, REASONS[refused], "reject")
+    tests = locked or tests
     refused = _acceptance_check(card, settings, root, entry.task_id, decision.sha)
     if refused:
         return fail_now(refused, REASONS[refused], "reject")

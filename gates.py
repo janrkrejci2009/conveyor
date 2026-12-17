@@ -14,8 +14,8 @@ import subprocess
 import sys
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
-from . import modes
-from .merge import PR_URL, Card
+from . import lock, modes
+from .merge import PR_URL, REASONS, Card
 from .verificador import acceptance as secao
 
 Git = Callable[[Sequence[str]], Any]
@@ -729,6 +729,67 @@ def _shadow(root: Any, v31: Any, card: Card, head: str, metadata: dict, body: st
         return
 
 
+def _lock_refusal(codes: Sequence[str]) -> str:
+    listed = "; ".join(f"{code} ({REASONS[code]})" for code in codes)
+    return _refuse(f"the card does not match its registered criterion (the lock of the plan review): {listed} Do not "
+                   "edit the brief or the tests to make them match: post a kanban_comment for the Architect with these "
+                   f"codes and call {BLOCK}.")
+
+
+class _LockView(NamedTuple):
+    """What the piece `criterio_lock` found at the handoff, read once: `found` holds the codes in order (a lock error
+    or the comparison) and `tests` the `tests_commit` of a valid lock the live body agrees with (else "")."""
+    mode: str
+    found: tuple
+    tests: str
+
+
+def _lock_view(root: Any, v31: Any, card: Card, body: str) -> _LockView:
+    """Read the lock of the card and compare the live body with it. Writes nothing and never raises.
+
+    Off reads nothing. With no Hermes root the piece on finds `lock-ilegivel` and the shadow finds nothing (there is no
+    place to write a line).
+    """
+    mode = modes.modo(v31, lock.PIECE)
+    if mode == modes.OFF:
+        return _LockView(mode, (), "")
+    if root is None:
+        return _LockView(mode, () if mode == modes.SHADOW else (lock.UNREADABLE,), "")
+    try:
+        data = lock.ler_lock(root, card.task_id)
+    except Exception as error:
+        return _LockView(mode, (error.code if isinstance(error, lock.LockError) else lock.READ_FAILED,), "")
+    try:
+        found = tuple(lock.comparar(data, body))
+    except Exception:
+        found = (lock.READ_FAILED,)
+    return _LockView(mode, found, "" if found else data["tests_commit"])
+
+
+def _criterio_lock(view: _LockView, root: Any, v31: Any, card: Card, head: str) -> str:
+    """The refusal of the piece `criterio_lock` at the handoff, or "". Never raises.
+
+    On: an unreadable lock, the lock of another card, a read error (reported as `lock-ilegivel`) or no Hermes root
+    refuse; no lock does not (today's rule on the live body goes on; the merge queue is the gate for it); a valid lock
+    that the live body disagrees with refuses with every code. Shadow never refuses and writes one line per code found.
+    """
+    if view.mode == modes.SHADOW:
+        for code in view.found:
+            try:
+                modes.registrar(root, v31, lock.PIECE, card.task_id, code, head)
+            except Exception:
+                continue
+        return ""
+    if view.mode != modes.ON:
+        return ""
+    codes: list[str] = []
+    for code in view.found:
+        code = lock.UNREADABLE if code == lock.READ_FAILED else code
+        if code != lock.ABSENT and code not in codes:
+            codes.append(code)
+    return _lock_refusal(codes) if codes else ""
+
+
 def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None,
                     raw: Optional[Raw] = None) -> str:
     """The refusal for the implementer's `kanban_request_review` of a code change, or \"\". Never raises.
@@ -767,7 +828,12 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return _refuse("conveyor could not read the card, so it did not check the handoff. Call "
                            "kanban_request_review again.")
         unstripped = card.raw_body or card.body  # the v2 count reads the body unstripped: a stripped indent would hide a header
+        view = _lock_view(root, v31, card, unstripped)
         expected = criteria(card.body)
+        if view.mode == modes.ON and view.tests:
+            # A valid lock the live body agrees with: the ACCEPTANCE section is the registered one (same hash), so the
+            # criteria are its v2 items; a quoted `> ACCEPTANCE:` elsewhere in the body is not counted.
+            expected = criteria_v2(unstripped)
         if mode == modes.ON:
             try:
                 expected = criteria_v2(unstripped)
@@ -783,7 +849,10 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return refusal
         if mode == modes.ON and len(metadata["acceptance"]) != len(expected):
             return _count_refusal(len(expected), len(metadata["acceptance"]))
-        tests = brief_field(card.body, "TESTS")
+        refusal = _criterio_lock(view, root, v31, card, head)
+        if refusal:
+            return refusal
+        tests = view.tests if view.mode == modes.ON and view.tests else brief_field(card.body, "TESTS")
         surface_mode = modes.modo(v31, SURFACE_PIECE)
         report = _surface_report(root, v31, card.task_id, head)
         if not tests:

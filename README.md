@@ -126,6 +126,8 @@ The guard pieces of the `v31` setting are off until you set them. Each one has i
 
 Measure in shadow how many cards `base-moved` would refuse before turning it on.
 
+Turn `criterio_lock` on for new cards only: the handoff and the merge queue then read TESTS and ACCEPTANCE from the card's lock in the criterion registry, and a card already in flight has no lock, so the merge queue refuses it as `lock-ausente`.
+
 On your machine:
 
 - It keeps its state in `<hermes root>/plugin-data/conveyor/`, where `<hermes root>` is the Hermes home without a trailing `profiles/<name>`, so every profile reads the same files.
