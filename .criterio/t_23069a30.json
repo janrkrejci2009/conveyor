@@ -2,7 +2,7 @@
  "arquivos": {
   "tests/test_v31_criterio_lock.py": {
    "modo": "100644",
-   "sha256": "867b23e3f04085ebb77ca80e096e14443f10f433ad299ef9391c9a980444411e"
+   "sha256": "ba95c6d81dc48fffe3411d5c12eb7d57ae8e2e81ce10e0daaef3376c59cca882"
   },
   "tests/test_v31_criterio_lock_docs.py": {
    "modo": "100644",
@@ -41,7 +41,7 @@
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['.']",
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['..']",
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['../x']",
-  "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['/etc/passwd']",
+  "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['/x/y']",
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['\\xe9']",
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['a b']",
   "tests/test_v31_criterio_lock.py::test_a_hostile_card_id_is_lock_ilegivel_and_no_file_is_opened['a/b']",

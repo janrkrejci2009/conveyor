@@ -213,7 +213,7 @@ def test_a_valid_lock_of_another_card_is_lock_de_outro_card(root, tmp_path, othe
 
 # 5. the id of the card ----------------------------------------------------------------------------------------------
 
-HOSTILE = ["../x", "..", ".", "a/b", "", "-a", "a b", "t_1\n", "t_1/", "x/../../y", "\u00e9", "/etc/passwd", "t_1\x00", None, 5,
+HOSTILE = ["../x", "..", ".", "a/b", "", "-a", "a b", "t_1\n", "t_1/", "x/../../y", "\u00e9", "/x/y", "t_1\x00", None, 5,
            b"t_1"]
 
 
