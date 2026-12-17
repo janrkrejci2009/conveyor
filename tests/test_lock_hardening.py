@@ -1,15 +1,25 @@
-"""`lock.ler_lock` beyond the acceptance tests of Guardas v31 11/11: the paths and shapes a hostile registry can take.
+"""Guardas v31 11/11 beyond the acceptance tests: the paths and shapes a hostile registry can take, and the fields
+the comparison reads.
 
-Every case is a `LockError` (never a hang, never another exception), and none reads a lock it should not.
+Every `ler_lock` case is a `LockError` (never a hang, never another exception), and none reads a lock it should not.
+With a valid lock, the handoff and the merge read ACCEPTANCE and TESTS with the parser of the verifier: a quoted
+`> ACCEPTANCE:` or `> TESTS:` example elsewhere in the body is neither counted nor compared.
 """
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
-from conveyor import lock
+from conveyor import gates, lock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_merge_main import world  # noqa: E402,F401
+from test_v31_criterio_lock import brief, shadow_lines, write_lock  # noqa: E402
+from test_v31_criterio_lock_handoff import handoff, repo, root  # noqa: E402,F401
+from test_v31_criterio_lock_merge import go, merged, refused, scene  # noqa: E402
 
 CARD = "t_1"
 GOOD = {"card": CARD, "tests_commit": "a" * 40, "manifesto_sha256": "b" * 64, "criterios_sha256": "c" * 64,
@@ -112,33 +122,107 @@ def test_reading_twice_gives_the_same_lock_and_changes_nothing(tmp_path):
 BODY = "GOAL: g\nACCEPTANCE:\n- one (proof: a)\nFAKES: None\nVERIFY: v\n"
 
 
+def with_tests(tests, body=BODY):
+    """`body` with a TESTS field in column 0 (the field the verifier reads) holding `tests`."""
+    return body.replace("VERIFY: v\n", f"TESTS: {tests}\nVERIFY: v\n")
+
+
 def locked_for(body, tests_commit="a" * 40):
     return dict(GOOD, tests_commit=tests_commit, criterios_sha256=lock.acceptance_hash(body))
 
 
 @pytest.mark.parametrize("body", [None, 5, b"ACCEPTANCE:\n- one"], ids=["none", "int", "bytes"])
-def test_a_body_that_is_not_text_is_criterio_alterado(body):
-    assert lock.comparar(locked_for(BODY), body, "") == ["criterio-alterado"]
+def test_a_body_that_is_not_text_is_criterio_alterado_and_tests_reapontado(body):
+    assert lock.comparar(locked_for(BODY), body) == ["criterio-alterado", "tests-reapontado"]
 
 
 def test_a_body_with_no_acceptance_section_is_criterio_alterado():
-    assert lock.comparar(locked_for(BODY), "GOAL: g\n", "") == ["criterio-alterado"]
+    assert lock.comparar(locked_for(BODY), "GOAL: g\n") == ["criterio-alterado"]
 
 
-@pytest.mark.parametrize("tests", ["", "   ", None])
-def test_an_empty_or_absent_tests_field_is_accepted(tests):
-    assert lock.comparar(locked_for(BODY), BODY, tests) == []
+@pytest.mark.parametrize("body", [BODY, with_tests(""), with_tests("   ")], ids=["absent", "empty", "blank"])
+def test_an_empty_or_absent_tests_field_is_accepted(body):
+    assert lock.comparar(locked_for(BODY), body) == []
 
 
 @pytest.mark.parametrize("tests", ["A" * 40, "`" + "a" * 7 + "`", "a" * 40 + " tests/"])
 def test_a_tests_field_that_names_the_lock_commit_is_accepted(tests):
-    assert lock.comparar(locked_for(BODY), BODY, tests) == []
+    assert lock.comparar(locked_for(BODY), with_tests(tests)) == []
 
 
 @pytest.mark.parametrize("tests", ["a" * 6, "b" * 40, "aaaaaab", "x"])
 def test_a_tests_field_that_does_not_name_the_lock_commit_is_tests_reapontado(tests):
-    assert lock.comparar(locked_for(BODY), BODY, tests) == ["tests-reapontado"]
+    assert lock.comparar(locked_for(BODY), with_tests(tests)) == ["tests-reapontado"]
+
+
+def test_two_tests_fields_are_tests_reapontado():
+    body = with_tests("a" * 40).replace("GOAL: g\n", "GOAL: g\nTESTS: " + "a" * 40 + "\n")
+    assert lock.comparar(locked_for(BODY), body) == ["tests-reapontado"]
+
+
+@pytest.mark.parametrize("quoted", ["> TESTS: an example of text", "- TESTS: an example of text",
+                                    "**TESTS:** an example of text", "  TESTS: an example of text"],
+                         ids=["quote", "item", "bold", "indented"])
+def test_a_tests_line_that_is_not_the_field_is_not_read(quoted):
+    body = with_tests("a" * 40).replace("GOAL: g\n", f"GOAL: g\n{quoted}\n")
+    assert lock.comparar(locked_for(BODY), body) == []
+    assert lock.comparar(locked_for(BODY), BODY.replace("GOAL: g\n", f"GOAL: g\n{quoted}\n")) == []
 
 
 def test_both_codes_come_in_order():
-    assert lock.comparar(locked_for(BODY), "GOAL: g\n", "b" * 40) == ["criterio-alterado", "tests-reapontado"]
+    assert lock.comparar(locked_for(BODY), with_tests("b" * 40, "GOAL: g\nVERIFY: v\n")) == [
+        "criterio-alterado", "tests-reapontado"]
+
+
+# quoted examples in the GOAL (a valid lock, the live fields unchanged) ---------------------------------------------
+
+QUOTED_ACCEPTANCE = "x\n> ACCEPTANCE: an example\n- one\n- two\n- three"
+QUOTED_TESTS = "x\n> TESTS: an example of text"
+
+
+def test_handoff_on_counts_the_registered_section_not_a_quoted_acceptance(repo, root, tmp_path):
+    write_lock(root, tmp_path, brief(), repo.tests)
+    assert handoff(repo, brief(repo.tests), "on", root)[0] == ""                              # the control
+    live = brief(repo.tests, goal=QUOTED_ACCEPTANCE)
+    assert lock.acceptance_hash(live) == lock.acceptance_hash(brief())
+    assert len(gates.criteria(live)) == 4 and len(gates.criteria_v2(live)) == 3
+    assert handoff(repo, live, "on", root, count=3)[0] == ""
+
+
+def test_handoff_off_keeps_todays_count_of_a_quoted_acceptance(repo, root, tmp_path):
+    write_lock(root, tmp_path, brief(), repo.tests)
+    live = brief(repo.tests, goal=QUOTED_ACCEPTANCE)
+    assert "4 ACCEPTANCE criteria" in handoff(repo, live, "off", root, count=3)[0]
+    assert shadow_lines(root) == []
+
+
+def test_handoff_on_reads_the_tests_field_not_a_quoted_tests(repo, root, tmp_path):
+    write_lock(root, tmp_path, brief(), repo.tests)
+    assert handoff(repo, brief(repo.tests, goal=QUOTED_TESTS), "on", root)[0] == ""
+
+
+def test_handoff_shadow_writes_no_line_for_a_quoted_tests(repo, root, tmp_path):
+    write_lock(root, tmp_path, brief(), repo.tests)
+    handoff(repo, brief(repo.tests, goal=QUOTED_TESTS), "shadow", root)
+    assert shadow_lines(root) == []
+
+
+def test_handoff_on_still_refuses_a_repointed_field_next_to_a_quoted_one(repo, root, tmp_path):
+    write_lock(root, tmp_path, brief(), repo.tests)
+    weak = repo.commit("tests/test_greet.py", "def test_it():\n    assert True\n")
+    message = handoff(repo, brief(weak, goal="x\n> TESTS: " + repo.tests), "on", root, head=weak)[0]
+    assert message.startswith("conveyor:") and "tests-reapontado" in message
+
+
+@pytest.mark.parametrize("goal", [QUOTED_TESTS, QUOTED_ACCEPTANCE], ids=["quoted-tests", "quoted-acceptance"])
+def test_merge_on_reads_the_fields_not_a_quoted_example(world, tmp_path, goal):
+    repo, head, fake = scene(tmp_path, lambda r: brief(r.tests, goal=goal))
+    write_lock(world.root, tmp_path, brief(), repo.tests)
+    merged(world, go(world, fake, "on"), fake, head)
+    assert shadow_lines(world.root) == []
+
+
+def test_merge_on_still_refuses_a_repointed_field_next_to_a_quoted_one(world, tmp_path):
+    repo, head, fake = scene(tmp_path, lambda r: brief(r.work, goal="x\n> TESTS: " + r.tests))
+    write_lock(world.root, tmp_path, brief(), repo.tests)
+    refused(world, go(world, fake, "on"), fake, "tests-reapontado")

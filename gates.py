@@ -736,47 +736,58 @@ def _lock_refusal(codes: Sequence[str]) -> str:
                    f"codes and call {BLOCK}.")
 
 
-def _criterio_lock(root: Any, v31: Any, card: Card, head: str, body: str) -> tuple[str, str]:
-    """The piece `criterio_lock` at the handoff: (refusal, tests commit of the lock). Never raises.
+class _LockView(NamedTuple):
+    """What the piece `criterio_lock` found at the handoff, read once: `found` holds the codes in order (a lock error
+    or the comparison) and `tests` the `tests_commit` of a valid lock the live body agrees with (else "")."""
+    mode: str
+    found: tuple
+    tests: str
 
-    Off reads nothing: ("", ""). On: an unreadable lock, the lock of another card, a read error (reported as
-    `lock-ilegivel`) or no Hermes root refuse; no lock gives ("", "") so today's rule on the live body goes on (the
-    merge queue is the gate for it); a valid lock that the live body disagrees with refuses with every code; a valid
-    lock that agrees gives its `tests_commit`. Shadow never refuses, writes one line per code found and gives ("", "").
+
+def _lock_view(root: Any, v31: Any, card: Card, body: str) -> _LockView:
+    """Read the lock of the card and compare the live body with it. Writes nothing and never raises.
+
+    Off reads nothing. With no Hermes root the piece on finds `lock-ilegivel` and the shadow finds nothing (there is no
+    place to write a line).
     """
     mode = modes.modo(v31, lock.PIECE)
     if mode == modes.OFF:
-        return "", ""
-    shadow = mode == modes.SHADOW
-
-    def note(code: str) -> None:
-        if root is None:
-            return
-        try:
-            modes.registrar(root, v31, lock.PIECE, card.task_id, code, head)
-        except Exception:
-            return
-
+        return _LockView(mode, (), "")
     if root is None:
-        return ("", "") if shadow else (_lock_refusal([lock.UNREADABLE]), "")
+        return _LockView(mode, () if mode == modes.SHADOW else (lock.UNREADABLE,), "")
     try:
         data = lock.ler_lock(root, card.task_id)
     except Exception as error:
-        code = error.code if isinstance(error, lock.LockError) else lock.READ_FAILED
-        if shadow:
-            note(code)
-            return "", ""
-        if code == lock.ABSENT:
-            return "", ""
-        return _lock_refusal([lock.UNREADABLE if code == lock.READ_FAILED else code]), ""
-    found = lock.comparar(data, body, brief_field(card.body, "TESTS"))
-    if shadow:
-        for code in found:
-            note(code)
-        return "", ""
-    if found:
-        return _lock_refusal(found), ""
-    return "", data["tests_commit"]
+        return _LockView(mode, (error.code if isinstance(error, lock.LockError) else lock.READ_FAILED,), "")
+    try:
+        found = tuple(lock.comparar(data, body))
+    except Exception:
+        found = (lock.READ_FAILED,)
+    return _LockView(mode, found, "" if found else data["tests_commit"])
+
+
+def _criterio_lock(view: _LockView, root: Any, v31: Any, card: Card, head: str) -> str:
+    """The refusal of the piece `criterio_lock` at the handoff, or "". Never raises.
+
+    On: an unreadable lock, the lock of another card, a read error (reported as `lock-ilegivel`) or no Hermes root
+    refuse; no lock does not (today's rule on the live body goes on; the merge queue is the gate for it); a valid lock
+    that the live body disagrees with refuses with every code. Shadow never refuses and writes one line per code found.
+    """
+    if view.mode == modes.SHADOW:
+        for code in view.found:
+            try:
+                modes.registrar(root, v31, lock.PIECE, card.task_id, code, head)
+            except Exception:
+                continue
+        return ""
+    if view.mode != modes.ON:
+        return ""
+    codes: list[str] = []
+    for code in view.found:
+        code = lock.UNREADABLE if code == lock.READ_FAILED else code
+        if code != lock.ABSENT and code not in codes:
+            codes.append(code)
+    return _lock_refusal(codes) if codes else ""
 
 
 def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None,
@@ -817,7 +828,12 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return _refuse("conveyor could not read the card, so it did not check the handoff. Call "
                            "kanban_request_review again.")
         unstripped = card.raw_body or card.body  # the v2 count reads the body unstripped: a stripped indent would hide a header
+        view = _lock_view(root, v31, card, unstripped)
         expected = criteria(card.body)
+        if view.mode == modes.ON and view.tests:
+            # A valid lock the live body agrees with: the ACCEPTANCE section is the registered one (same hash), so the
+            # criteria are its v2 items; a quoted `> ACCEPTANCE:` elsewhere in the body is not counted.
+            expected = criteria_v2(unstripped)
         if mode == modes.ON:
             try:
                 expected = criteria_v2(unstripped)
@@ -833,10 +849,10 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return refusal
         if mode == modes.ON and len(metadata["acceptance"]) != len(expected):
             return _count_refusal(len(expected), len(metadata["acceptance"]))
-        refusal, locked = _criterio_lock(root, v31, card, head, unstripped)
+        refusal = _criterio_lock(view, root, v31, card, head)
         if refusal:
             return refusal
-        tests = locked or brief_field(card.body, "TESTS")
+        tests = view.tests if view.mode == modes.ON and view.tests else brief_field(card.body, "TESTS")
         surface_mode = modes.modo(v31, SURFACE_PIECE)
         report = _surface_report(root, v31, card.task_id, head)
         if not tests:

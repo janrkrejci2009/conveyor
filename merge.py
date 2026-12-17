@@ -1234,7 +1234,7 @@ def _criterio_lock_check(card: Card, settings: MergeSettings, root: Path, task_i
     applies is the refusal, else the lock's `tests_commit` replaces the TESTS field of the live body. Shadow writes
     one line per code found (a read error is `leitura-falhou`), never refuses and keeps the live body: ("", "").
     """
-    from . import gates, lock  # imported here: gates needs Card from this module
+    from . import lock  # imported here: lock is only needed with the piece on
 
     mode = modes.modo(settings.v31, lock.PIECE)
     if mode == modes.OFF:
@@ -1247,7 +1247,7 @@ def _criterio_lock_check(card: Card, settings: MergeSettings, root: Path, task_i
         found = [code]
     else:
         try:
-            found = lock.comparar(data, card.raw_body or card.body, gates.brief_field(card.body, "TESTS"))
+            found = lock.comparar(data, card.raw_body or card.body)
         except Exception:
             found = [lock.READ_FAILED]
     if shadow:

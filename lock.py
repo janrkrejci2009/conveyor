@@ -165,13 +165,27 @@ def named_commit(tests: Any) -> str:
     return found.group(0) if found else ""
 
 
-def comparar(dados: dict, corpo: Any, tests: Any) -> list[str]:
+def tests_field(body: Any) -> Any:
+    """The TESTS field of `body` as the verifier reads it (`TESTS:` in column 0 only), or None when it cannot be read
+    without guessing (two TESTS fields, a body that is not text). A quoted `> TESTS:` or a `- TESTS:` item is not it."""
+    try:
+        return secao.campo_tests(body)
+    except (secao.CriterioIlegivel, TypeError, ValueError):
+        return None
+
+
+def comparar(dados: dict, corpo: Any) -> list[str]:
     """The codes, in order, by which the live body disagrees with a valid lock: `criterio-alterado` and
-    `tests-reapontado`. `corpo` is the body not stripped; `tests` is its TESTS field (empty: the lock supplies it)."""
+    `tests-reapontado`. `corpo` is the body not stripped. Both fields are read with the parser of the verifier, so a
+    quoted example elsewhere in the body is never taken for them. An empty or absent TESTS field agrees (the lock
+    supplies it); a TESTS field that cannot be read does not."""
     found = []
     if acceptance_hash(corpo) != dados["criterios_sha256"]:
         found.append(CHANGED)
-    if isinstance(tests, str) and tests.strip():
+    tests = tests_field(corpo)
+    if tests is None:
+        found.append(REPOINTED)
+    elif tests:
         named = named_commit(tests)
         if not named or not dados["tests_commit"].startswith(named):
             found.append(REPOINTED)
