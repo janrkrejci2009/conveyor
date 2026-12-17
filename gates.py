@@ -14,8 +14,8 @@ import subprocess
 import sys
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
-from . import modes
-from .merge import PR_URL, Card
+from . import lock, modes
+from .merge import PR_URL, REASONS, Card
 from .verificador import acceptance as secao
 
 Git = Callable[[Sequence[str]], Any]
@@ -729,6 +729,56 @@ def _shadow(root: Any, v31: Any, card: Card, head: str, metadata: dict, body: st
         return
 
 
+def _lock_refusal(codes: Sequence[str]) -> str:
+    listed = "; ".join(f"{code} ({REASONS[code]})" for code in codes)
+    return _refuse(f"the card does not match its registered criterion (the lock of the plan review): {listed} Do not "
+                   "edit the brief or the tests to make them match: post a kanban_comment for the Architect with these "
+                   f"codes and call {BLOCK}.")
+
+
+def _criterio_lock(root: Any, v31: Any, card: Card, head: str, body: str) -> tuple[str, str]:
+    """The piece `criterio_lock` at the handoff: (refusal, tests commit of the lock). Never raises.
+
+    Off reads nothing: ("", ""). On: an unreadable lock, the lock of another card, a read error (reported as
+    `lock-ilegivel`) or no Hermes root refuse; no lock gives ("", "") so today's rule on the live body goes on (the
+    merge queue is the gate for it); a valid lock that the live body disagrees with refuses with every code; a valid
+    lock that agrees gives its `tests_commit`. Shadow never refuses, writes one line per code found and gives ("", "").
+    """
+    mode = modes.modo(v31, lock.PIECE)
+    if mode == modes.OFF:
+        return "", ""
+    shadow = mode == modes.SHADOW
+
+    def note(code: str) -> None:
+        if root is None:
+            return
+        try:
+            modes.registrar(root, v31, lock.PIECE, card.task_id, code, head)
+        except Exception:
+            return
+
+    if root is None:
+        return ("", "") if shadow else (_lock_refusal([lock.UNREADABLE]), "")
+    try:
+        data = lock.ler_lock(root, card.task_id)
+    except Exception as error:
+        code = error.code if isinstance(error, lock.LockError) else lock.READ_FAILED
+        if shadow:
+            note(code)
+            return "", ""
+        if code == lock.ABSENT:
+            return "", ""
+        return _lock_refusal([lock.UNREADABLE if code == lock.READ_FAILED else code]), ""
+    found = lock.comparar(data, body, brief_field(card.body, "TESTS"))
+    if shadow:
+        for code in found:
+            note(code)
+        return "", ""
+    if found:
+        return _lock_refusal(found), ""
+    return "", data["tests_commit"]
+
+
 def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: Any = None,
                     raw: Optional[Raw] = None) -> str:
     """The refusal for the implementer's `kanban_request_review` of a code change, or \"\". Never raises.
@@ -783,7 +833,10 @@ def handoff_refusal(args: Any, *, show: SHOWN, git: Git, v31: Any = None, root: 
             return refusal
         if mode == modes.ON and len(metadata["acceptance"]) != len(expected):
             return _count_refusal(len(expected), len(metadata["acceptance"]))
-        tests = brief_field(card.body, "TESTS")
+        refusal, locked = _criterio_lock(root, v31, card, head, unstripped)
+        if refusal:
+            return refusal
+        tests = locked or brief_field(card.body, "TESTS")
         surface_mode = modes.modo(v31, SURFACE_PIECE)
         report = _surface_report(root, v31, card.task_id, head)
         if not tests:
