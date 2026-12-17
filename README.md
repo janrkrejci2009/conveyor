@@ -147,6 +147,7 @@ On your machine:
 - [docs/limits.md](docs/limits.md): what version 0.1 does not cover.
 - [docs/hermes-floor.md](docs/hermes-floor.md): the proof that conveyor runs on Hermes Agent 1.0.0.
 - [docs/upstream.md](docs/upstream.md): what conveyor relies on in Hermes Agent, and the gaps found while building it.
+- [docs/v31-deteccao-objetivo.md](docs/v31-deteccao-objetivo.md): how many disguised substitutes the objective check catches on a labeled batch, with its false positive and its paraphrase limit.
 
 [acceptance/README.md](acceptance/README.md) describes the scripts that check an install, a live card and a release, and [CHANGELOG.md](CHANGELOG.md) lists what each version changed.
 
