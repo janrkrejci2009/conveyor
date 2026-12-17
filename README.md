@@ -113,6 +113,19 @@ Version 0.1.0 is the first version and is not published yet. It needs Hermes Age
 
 conveyor merges only when you set `merge_enabled` and list the repository. Otherwise the last reviewer records `approved_head_sha`, and you merge that commit yourself.
 
+The guard pieces of the `v31` setting are off until you set them. Each one has its test in §13 of the v31 spec:
+
+| Piece | Test |
+|---|---|
+| `handoff_acceptance_v2` | T15 |
+| `handoff_surface` | T26 and T28 |
+| `criterio_lock` | no T in §13; turn on after the shadow |
+| `merge_guard` | no T in §13; turn on after the shadow |
+| `merge_check_run` | T18 |
+| `merge_base_moved` | T22 |
+
+Measure in shadow how many cards `base-moved` would refuse before turning it on.
+
 On your machine:
 
 - It keeps its state in `<hermes root>/plugin-data/conveyor/`, where `<hermes root>` is the Hermes home without a trailing `profiles/<name>`, so every profile reads the same files.
