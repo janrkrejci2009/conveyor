@@ -235,7 +235,8 @@ SETTING_TYPES = {"review_chain": "list", "merge_enabled": "bool",
                  "merge_secret_scan": "bool", "merge_delete_branch": "bool",
                  "merge_required_checks": "dict", "merge_ci_wait_minutes": "int",
                  "merge_unprotected_repos": "list", "plan_review": "dict",
-                 "v31": "dict", "families": "dict", "judge_families": "list", "lineage": "dict"}
+                 "v31": "dict", "families": "dict", "judge_families": "list", "lineage": "dict",
+                 "improvement": "dict"}
 
 
 def test_manifest_declares_every_setting_the_code_reads_and_nothing_else():
@@ -303,7 +304,8 @@ def test_skill_frontmatter_fits_the_hermes_index(skill_dir):
 def test_prose_points_only_at_files_and_skills_that_exist(path):
     text = path.read_text(encoding="utf-8")
     skills = {directory.name for directory in SKILL_DIRS}
-    assert set(re.findall(r"conveyor:([a-z-]+)", text)) <= skills
+    # `conveyor:improvement:` is the key prefix of the improvement card, not a skill
+    assert set(re.findall(r"conveyor:(?!improvement:)([a-z-]+)", text)) <= skills
     if path.name == "SKILL.md":
         for reference in re.findall(r"references/[\w.-]+", text):
             assert (path.parent / reference).is_file(), reference

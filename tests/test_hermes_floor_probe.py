@@ -28,7 +28,7 @@ CHECKS = ["register", "veto", "handoff", "session_source", "claim", "dispatch", 
 DEPENDENCIES = list(MANIFEST["provides_hooks"]) + [
     "session_source", "dispatch_tool terminal", "dispatch_tool relay", "kanban_db", "kanban_db_connect",
     "claim_task", "claim_review_task", "get_config", "profile_name", "register_skill", "register_cli_command",
-    "register_system_prompt_section",
+    "register_system_prompt_section", "create_task", "write_txn",
 ]
 
 
@@ -139,7 +139,7 @@ def test_every_probe_check_covers_at_least_one_row():
 def test_the_rows_the_r2_review_asked_to_execute_are_proven_by_the_probe():
     executed = {"pre_tool_call", "post_tool_call", "kanban_task_claimed", "claim_review_task", "session_source",
                 "dispatch_tool terminal", "dispatch_tool relay", "kanban_db", "kanban_db_connect", "claim_task",
-                "register_cli_command"}
+                "register_cli_command", "create_task", "write_txn"}
     for row in matrix_rows():
         if row[0].strip("`") in executed:
             assert "probe:" in " | ".join(row), f"{row[0]} must be proven by an executed probe check"
