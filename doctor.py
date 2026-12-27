@@ -470,7 +470,10 @@ def _improvement_warning(field: object) -> Finding:
 
 
 def _improvement_board(board: str, backlog: str | None, prefix: str) -> list[Finding]:
-    from hermes_cli import kanban_db as kb
+    try:
+        from hermes_cli import kanban_db as kb
+    except ImportError:
+        return [_improvement_warning("board")]
 
     try:
         if not kb.board_exists(board):
