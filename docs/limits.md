@@ -2,6 +2,13 @@
 
 What conveyor does not cover in version 0.1.
 
+## Improvement card
+
+- The plugin creates the improvement card without a subscriber. If the planner blocks it, the improvement loop stops silently: no new card is created while that one is open, and no subscriber gets an alert.
+- A counted `scheduled` card with a deadline holds the improvement loop even if that deadline is weeks away.
+- The quota is one per local calendar day, not one per rolling 24 hours. If every other condition holds, one card can be created before midnight and another after it.
+- While enabled, the dispatch tick can create one improvement card per day, every day that the conditions are met. It is not a weekly schedule.
+
 ## Limits of version 0.1
 
 - conveyor merges only when you turn the merge queue on. Otherwise a reviewer records `approved_head_sha`, and you merge that commit.

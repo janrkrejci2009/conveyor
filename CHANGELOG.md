@@ -6,6 +6,7 @@ All notable changes to conveyor are listed here, newest first.
 
 First version. Not published yet.
 
+- An optional `improvement` setting lets the Kanban dispatch tick create one low-priority planner card per local calendar day when the factory is idle. It is off by default and uses no cron job.
 - Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles.
 - A review chain: an ordered list of reviewer profiles that review the same card. The implementer's handoff pins the chain and the commit, each approval but the last returns the card to the implementer, and the last approval carries a proof of the full chain.

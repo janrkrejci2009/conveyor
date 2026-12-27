@@ -1,6 +1,6 @@
 # Reference
 
-Doctor findings, what conveyor does on your machine, the commands, and what the skills tell a worker to do.
+Doctor findings, what conveyor does on your machine, the improvement card, the commands, and what the skills tell a worker to do.
 
 ## Doctor findings
 
@@ -62,6 +62,28 @@ Doctor reads configuration files. It does not start a worker, so it cannot see a
 - In a Kanban worker session of a profile with the implement or review role, the `pre_tool_call` hook rewrites each GitHub pull request URL in the body of a kanban_comment into owner/repo#number. The Hermes respawn guard holds a card out of the ready lane for 24 hours after a comment with such a URL, and a worker must not trip it. The hook changes only the `body` of the comment, on any card, runs and writes nothing, and never refuses the call. `metadata.pr` and the other Kanban calls keep the URL.
 - The skills tell an implementer to run the `VERIFY` commands, to commit on the card's branch, and to push that branch and open a pull request. Every code card goes through a pull request: conveyor refuses a handoff with `metadata.head_sha` and without `metadata.pr`, in the exact form `https://github.com/<owner>/<repo>/pull/<number>`, a relay included. No skill tells a worker to merge.
 - In a Kanban worker session of a profile with the `implement` or `review` role, on the worker's own card and only on the worker's own board, `triage_guard.py` (the `pre_tool_call` hook of `kanban_block`) keeps a repeated block out of `triage`: Hermes sends a card blocked again with the same kind there, and nothing in the factory takes it out. The hook acts only when Hermes' `owned_kanban_task()` names that card. It leaves alone a call the tool refuses (a blank reason, an invalid kind), a card or profile role it cannot read, and a `dependency` block whose parent is still open, which waits in `todo` and is not counted. Without `goal_mode`, the hook changes the call to the first of `needs_input` and `capability` that differs from the stored kind, puts the prefix `conveyor: repeated block:` in the reason, and the tool blocks the card normally. With `goal_mode`, the tool accepts only `dependency` and `needs_input`, so the hook writes the block itself with `capability` through `kanban_db.block_task`, with the worker's run id and a redacted reason, and vetoes the tool call. If that write raises but a re-read shows the card blocked with that kind, the hook vetoes the call as well; otherwise it lets the call go to the tool. The CLI `hermes kanban block` and a profile with no conveyor role still reach `triage` through Hermes' own loop breaker ([upstream item 15](upstream.md#15-a-workers-repeated-kanban_block-sends-its-card-to-triage-which-nothing-in-the-factory-empties)).
+
+## Improvement card
+
+Set `plugins.entries.conveyor.settings.improvement` in the profile that launches the gateway. The default, `{}`, is off. When set, it must contain exactly the required keys below, plus the optional `idle_minutes`:
+
+| Key | Meaning |
+|---|---|
+| `board` | An existing Kanban board slug. Only a dispatch tick of this board can create the card. |
+| `planner` | An existing profile with `config.yaml` that does not have the conveyor `implement` role. |
+| `workers` | A nonempty list of existing profiles with `config.yaml`. Along with the planner, these are the profiles whose assigned cards count as factory work. |
+| `backlog_card` | The ID of an existing card on that board. The planner reads its items and comments. |
+| `idle_minutes` | Optional positive integer, not a boolean. Defaults to `60`. |
+
+An invalid setting leaves the feature off. It does not create missing boards. The check runs in the dispatch tick, not in cron, and skips dry runs and ticks that did not acquire the dispatch lock. It creates the card only when all of the following hold:
+
+- No card assigned to the planner or a worker is `ready`, `running`, `review`, or `scheduled` with a deadline.
+- No such `todo` can advance on its own. That means every parent is `done`, `archived`, already able to progress, or itself a `todo` that can advance; a `todo` with no parents also counts. A parent can be assigned to any profile. `blocked`, `triage` and `scheduled` without a deadline cannot advance.
+- The merge queue has no pending requests, if `merge_enabled` is on in the gateway profile. With merging off, the queue does not hold up an improvement.
+- The factory has recorded activity and at least `idle_minutes` have elapsed since the latest event or run end across cards assigned to the planner or a worker, whichever is newer.
+- No card with a key starting `conveyor:improvement:` is open on that board (`done` and `archived` are closed), and no card in any status has today's key, `conveyor:improvement:<board>:<YYYY-MM-DD>`, using the gateway's local calendar date. The title does not identify an improvement card.
+
+The tick checks both key conditions again in the same SQLite write transaction that creates the scratch card for the planner with priority `-1`. A tick failure logs a warning with the error category and does not stop an otherwise eligible merge pass. See [limits](limits.md#improvement-card).
 
 ## Command reference
 

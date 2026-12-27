@@ -1,6 +1,6 @@
 # conveyor
 
-conveyor is a Hermes Agent plugin that runs software work through the Hermes Kanban, with no human in the session. Each card is one change: it is written with its failing tests and the proof of every criterion before work starts, built by one agent, reviewed in order by agents on different models, and merged at the approved commit when you turn the merge queue on. Each step starts from a Kanban event, never from a timer. Where pstack teaches one agent how to work inside a session, conveyor runs that work between agents, so a reviewer on a different model checks what the implementer built.
+conveyor is a Hermes Agent plugin that runs software work through the Hermes Kanban, with no human in the session. Each card is one change: it is written with its failing tests and the proof of every criterion before work starts, built by one agent, reviewed in order by agents on different models, and merged at the approved commit when you turn the merge queue on. Delivery steps start from Kanban events. The optional [improvement card](docs/reference.md#improvement-card) is the time-based exception: the Kanban dispatch tick checks for inactivity, without cron. Where pstack teaches one agent how to work inside a session, conveyor runs that work between agents, so a reviewer on a different model checks what the implementer built.
 
 ## Concepts
 
