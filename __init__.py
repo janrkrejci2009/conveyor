@@ -16,6 +16,7 @@ from . import (
     doctor,
     escalation,
     gates,
+    improvement,
     kanban,
     links,
     merge,
@@ -404,7 +405,12 @@ def register(ctx: PluginContext) -> None:
         except Exception as error:
             log.warning("conveyor: merge pass failed: %s", type(error).__name__)
 
-    def on_dispatch_tick(dry_run=False, **kwargs):
+    def on_dispatch_tick(dry_run=False, board=None, outcome=None, **kwargs):
+        if not dry_run and outcome != "skipped_locked":
+            try:
+                improvement.on_tick(ctx.get_config, doctor.hermes_root(), board)
+            except Exception as error:
+                log.warning("conveyor: improvement tick failed: %s", type(error).__name__)
         try:
             settings = merge.settings_from(ctx.get_config)
             root = doctor.hermes_root()

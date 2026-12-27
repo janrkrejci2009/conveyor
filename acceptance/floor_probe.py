@@ -798,7 +798,17 @@ class Probe:
             expect((view.status, view.assignee) == (task.status, task.assignee),
                    "the card read by conveyor differs from the board")
             expect(kb.get_current_board() == BOARD, "the temporary board is not the active board")
-        return "escalation.kanban_cards() read the card by the active board slug through kanban_db and kanban_db_connect of the tag"
+            key = "conveyor:improvement:floor-probe:2000-01-01"
+            with closing(kbc.connect(board=BOARD)) as conn, kb.write_txn(conn):
+                created = kb.create_task(conn, title="Synthetic improvement probe", body="Synthetic body",
+                                         assignee=IMPLEMENTER, priority=-1, workspace_kind="scratch",
+                                         created_by="conveyor", idempotency_key=key)
+            with closing(kbc.connect(board=BOARD)) as conn:
+                written = kb.get_task(conn, created)
+            expect(written is not None and (written.status, written.priority, written.idempotency_key) ==
+                   ("ready", -1, key), "nested create_task did not commit the expected card")
+        return ("escalation.kanban_cards() read the card by the active board slug through the tag's kanban_db; "
+                "create_task nested inside write_txn committed a card on the temporary board")
 
 
 class _WarningCounter(logging.Handler):
