@@ -4,9 +4,9 @@ Doctor findings, what conveyor does on your machine, the improvement card, the c
 
 ## Doctor findings
 
-`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks each profile whose `skills.auto_load` names a conveyor skill, and each profile in the `review_chain` of one of them. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can. A profile that lost its whole `skills.auto_load` and that no implementer names is invisible to the search.
+`hermes conveyor doctor [profile ...] [--json]` checks the profiles you name. With no names, it checks profiles that auto-load a conveyor skill, enable merging, or set `improvement`, plus the profiles in their `review_chain`. It exits with code 1 when any profile has an error, and when it finds no profile to check. Name your role profiles when you can: a role profile that lost its `skills.auto_load` might no longer be found.
 
-A profile with no role skill passes when its `merge_enabled` is `true`: it is the profile that launched the gateway and only merges. A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
+A profile with `merge_enabled: true` or a nonempty `improvement` setting does not need a role skill; the plugin checks still apply. A missing `skills.auto_load` skill does not stop a Hermes worker. The worker starts without the skill and Hermes logs a warning. Doctor reports that case before a card runs.
 
 | Code | Level | Meaning |
 |---|---|---|
@@ -27,6 +27,8 @@ A profile with no role skill passes when its `merge_enabled` is `true`: it is th
 | `duplicate-reviewer` | error | `review_chain` lists the same profile twice. |
 | `same-model-review` | warning | A `review_chain` entry has the implementer's model and provider, so that review runs on the model that implemented the card. |
 | `no-review-chain` | warning | An implementer profile has no `review_chain`. Doctor checks `review_chain` only on a profile whose one role is `implement`. A `review_chain` that is not a YAML list is reported as `not-a-list`. |
+| `improvement-invalida` | warning | An `improvement` field is invalid, the configured board database is missing or unreadable, or the backlog card is not on the board. Each warning names the affected field, not its value. |
+| `improvement-card-parado` | warning | A card on the configured board has a key starting with `conveyor:improvement:<board>:` and is `blocked` or in `triage`. Each warning names the card ID, not its title or body. |
 | `v31-forma-invalida` | error | `v31` is not a mapping from a piece name to a mode, so every piece is off. |
 | `v31-valor-invalido` | error | A piece of `v31` has a value that is not `off`, `shadow` or `on`. The piece counts as on. The message names the piece. |
 | `v31-chave-desconhecida` | error | `v31` has a key that is not one of the six pieces. The code ignores it. The message names the key. |
@@ -46,7 +48,7 @@ The `v31` setting (`plugins.entries.conveyor.settings.v31`) gives each guard pie
 
 The nine lineage codes come from the `lineage` setting of the implementer profile (`profiles`: the profiles that must run in one model family, and the optional `plan_reviewer`). Only the doctor of the profile whose one role is `implement` emits them, in its own report, also for a listed profile that loads no conveyor skill, such as the Architect; `doctor <another profile>` emits none. The family of the implementer is the lineage family, and a model, provider pair gets its family from `families` the way the plan review does. Without `lineage` the doctor adds no finding. A finding names a profile and a code, never a value of a setting. A `lineage` that is not a mapping with a `profiles` list counts as having no profiles.
 
-Doctor reads configuration files. It does not start a worker, so it cannot see a skill that fails to load for a reason outside those files.
+Doctor reads configuration files. For a nonempty `improvement` setting it also opens the existing board database read-only, without creating or migrating it. It checks for stuck cards even if another field is invalid. An empty setting, including the default `{}`, does not trigger the check. Doctor does not start a worker, so it cannot see a skill that fails to load for a reason outside the configuration files.
 
 ## What conveyor does on your machine
 
