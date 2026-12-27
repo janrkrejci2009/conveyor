@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, TypeGuard
 
 from . import modes
 
@@ -61,6 +63,7 @@ class ProfileFacts:
     lineage: Any = None
     fallback_providers: Any = None
     auxiliary: Any = None
+    improvement: Any = None
 
 
 def qualified(skill: str) -> str:
@@ -101,7 +104,7 @@ def check_profile(facts: ProfileFacts, reviewers: Sequence[Optional[ProfileFacts
         error(code, message)
 
     roles = roles_of(facts)
-    if not roles and facts.merge_enabled:
+    if not roles and (facts.merge_enabled or _improvement_set(facts.improvement)):
         return findings
     if not roles:
         error("no-role", f"skills.auto_load names no role skill. Add `{qualified(Role.IMPLEMENT.value)}` or `{qualified(Role.REVIEW.value)}`.")
@@ -245,11 +248,12 @@ def read_profile(root: Path, name: str) -> ProfileFacts:
         lineage=settings["lineage"] if isinstance(settings, dict) and "lineage" in settings else None,
         fallback_providers=_section(config, "fallback_providers"),
         auxiliary=_section(config, "auxiliary"),
+        improvement=_section(settings, "improvement"),
     )
 
 
 def role_profiles(root: Path) -> list[str]:
-    """Profiles that load a conveyor skill or merge, plus each profile in the review_chain of one of them.
+    """Profiles that load a conveyor skill, merge or set improvement, plus their review chains.
 
     A reviewer that lost its skills.auto_load loads no conveyor skill, so the implementer that
     names it is the only way to find it.
@@ -262,7 +266,7 @@ def role_profiles(root: Path) -> list[str]:
     found: list[str] = []
     for name in names:
         facts = read_profile(root, name)
-        if facts.merge_enabled or any(skill.startswith(prefix) for skill in facts.auto_load):
+        if facts.merge_enabled or _improvement_set(facts.improvement) or any(skill.startswith(prefix) for skill in facts.auto_load):
             found.append(name)
             found.extend(facts.review_chain)
     unique: list[str] = []
@@ -454,6 +458,93 @@ def _read_reviewers(root: Path, facts: ProfileFacts, tolerate: bool) -> list[Opt
     return found
 
 
+def _improvement_set(raw: object) -> bool:
+    # Empty settings are off; a scalar such as False or 0 is a malformed setting.
+    return bool(raw) if isinstance(raw, (dict, list, str)) else raw is not None
+
+
+def _improvement_warning(field: object) -> Finding:
+    # Unknown YAML keys can contain control characters or backticks.
+    label = str(field).encode("unicode_escape").decode("ascii").replace("`", r"\x60")
+    return Finding(Level.WARNING, "improvement-invalida", f"Check `{label}` in the improvement setting.")
+
+
+def _improvement_board(board: str, backlog: str | None, prefix: str) -> list[Finding]:
+    from hermes_cli import kanban_db as kb
+
+    try:
+        if not kb.board_exists(board):
+            return [_improvement_warning("board")]
+        path = kb.kanban_db_path(board=board)
+        if not path.is_file():
+            return [_improvement_warning("board")]
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as conn:
+            backlog_missing = backlog is not None and conn.execute(
+                "SELECT 1 FROM tasks WHERE id = ?", (backlog,),
+            ).fetchone() is None
+            # GLOB is case-sensitive and treats underscores in a board slug literally.
+            stuck = conn.execute(
+                "SELECT id FROM tasks WHERE status IN ('blocked', 'triage') "
+                "AND idempotency_key GLOB ? ORDER BY id",
+                (f"{prefix}{board}:*",),
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return [_improvement_warning("board")]
+
+    findings = [_improvement_warning("backlog_card")] if backlog_missing else []
+    findings.extend(Finding(Level.WARNING, "improvement-card-parado", f"Improvement card `{card}` is blocked or in triage.")
+                    for (card,) in stuck)
+    return findings
+
+
+def _check_improvement(root: Path, raw: Any) -> list[Finding]:
+    if not _improvement_set(raw):
+        return []
+    if not isinstance(raw, dict):
+        return [_improvement_warning("improvement")]
+
+    # The tick's parser stops at the first error. Check each field independently here.
+    from ruamel.yaml.error import YAMLError
+
+    from . import improvement
+
+    def matches(pattern: re.Pattern[str], value: object) -> TypeGuard[str]:
+        return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+    def has_config(name: object) -> bool:
+        return matches(improvement.SLUG, name) and (profile_dir(root, name) / "config.yaml").is_file()
+
+    unknown = raw.keys() - improvement.REQUIRED - {"idle_minutes"}
+    findings = [_improvement_warning(key) for key in sorted(unknown, key=str)]
+    planner = raw.get("planner")
+    try:
+        planner_ok = has_config(planner) and Role.IMPLEMENT not in roles_of(read_profile(root, planner))
+    except (OSError, UnicodeError, YAMLError):
+        planner_ok = False
+    if not planner_ok:
+        findings.append(_improvement_warning("planner"))
+    workers = raw.get("workers")
+    try:
+        workers_ok = isinstance(workers, list) and workers and all(has_config(name) for name in workers)
+    except OSError:
+        workers_ok = False
+    if not workers_ok:
+        findings.append(_improvement_warning("workers"))
+    idle = raw.get("idle_minutes")
+    if "idle_minutes" in raw and (type(idle) is not int or idle < 1):
+        findings.append(_improvement_warning("idle_minutes"))
+    backlog = raw.get("backlog_card")
+    if not matches(improvement.TASK_ID, backlog):
+        findings.append(_improvement_warning("backlog_card"))
+        backlog = None
+    board = raw.get("board")
+    if not matches(improvement.SLUG, board):
+        findings.append(_improvement_warning("board"))
+    else:
+        findings += _improvement_board(board, backlog, improvement.KEY_PREFIX)
+    return findings
+
+
 def run(root: Path, names: list[str]) -> list[Report]:
     reports = []
     for name in names or role_profiles(root):
@@ -463,7 +554,7 @@ def run(root: Path, names: list[str]) -> list[Report]:
         # a reviewer or lineage profile that cannot be read must not hide it.
         invalid = settings_finding(facts) if implementer else None
         reviewers = _read_reviewers(root, facts, tolerate=invalid is not None)
-        findings = check_profile(facts, reviewers)
+        findings = _check_improvement(root, facts.improvement) + check_profile(facts, reviewers)
         if implementer:
             if invalid is not None:
                 findings.append(invalid)
@@ -503,8 +594,8 @@ def render_json(reports: list[Report]) -> str:
 
 
 def setup_parser(subparsers) -> None:
-    doctor = subparsers.add_parser("doctor", help="Check that role profiles carry the conveyor skills")
-    doctor.add_argument("profiles", nargs="*", help="Profiles to check. With none named, checks each profile that auto-loads a conveyor skill and each review_chain entry they name.")
+    doctor = subparsers.add_parser("doctor", help="Check conveyor profiles and improvement settings")
+    doctor.add_argument("profiles", nargs="*", help="Profiles to check. With none named, checks profiles that auto-load a conveyor skill, enable merging, or set improvement, and their review chains.")
     doctor.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
 

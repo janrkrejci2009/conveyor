@@ -8,7 +8,7 @@ First version. Not published yet.
 
 - An optional `improvement` setting lets the Kanban dispatch tick create one low-priority planner card per local calendar day when the factory is idle. It is off by default and uses no cron job.
 - Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.
-- `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles.
+- `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles. It also warns about a misconfigured improvement setting (`improvement-invalida`) or a blocked or triage improvement card (`improvement-card-parado`) without changing the board.
 - A review chain: an ordered list of reviewer profiles that review the same card. The implementer's handoff pins the chain and the commit, each approval but the last returns the card to the implementer, and the last approval carries a proof of the full chain.
 - A card that came back three times is blocked for the Architect, who may raise its model with `hermes kanban set-model`. conveyor keeps that model, sets it when the dispatcher claims the card for an implementer, and clears it when the card leaves the implementer, so reviewers run on their own models.
 - A definition of ready in the brief (`GOAL`, `SCOPE`, `OUT OF SCOPE`, `ACCEPTANCE` with a proof for each criterion, `FAKES`, `TESTS`), and a definition of done in the handoff: a proof object per criterion, none in `not_verified`, and the Architect's tests commit left unchanged. conveyor refuses a review request that breaks either.
