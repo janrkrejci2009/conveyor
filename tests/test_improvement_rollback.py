@@ -3,7 +3,18 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+hermes_source = Path.home() / ".hermes" / "hermes-agent"
+if hermes_source.is_dir() and str(hermes_source) not in sys.path:
+    sys.path.append(str(hermes_source))
+
+# Match the shared fixture module's optional dependencies before importing it.
+pytest.importorskip("hermes_cli.kanban_db", reason="the Hermes source is not installed")
+pytest.importorskip("hermes_cli.kanban_db_connect")
+pytest.importorskip("hermes_cli.kanban_db_schedule")
+pytest.importorskip("hermes_cli.kanban_db_boards")
 from test_improvement import Context, factory, kb  # noqa: E402, F401 (shared disposable board fixture)
 
 
