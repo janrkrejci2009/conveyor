@@ -7,7 +7,7 @@ All notable changes to conveyor are listed here, newest first.
 First version. Not published yet.
 
 - An optional `improvement` setting lets the Kanban dispatch tick create one low-priority planner card per local calendar day when the factory is idle. It is off by default and uses no cron job.
-- The improvement card lists the last 7 days of returns, blocks by type, waits before the first round, and dropped runs. It carries counts, card IDs and durations, not card text, and says when the numbers are unavailable.
+- The improvement card lists the last 7 days of returns, blocks by type, waits before the first round, and dropped runs by type. It carries counts, card IDs and durations, not card text, and says when the numbers are unavailable.
 - Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.
 - `hermes conveyor doctor`, which checks that role profiles load their skills and that a review chain names real review profiles. It also warns about a misconfigured improvement setting (`improvement-invalida`) or a blocked or triage improvement card (`improvement-card-parado`) without changing the board.
 - A review chain: an ordered list of reviewer profiles that review the same card. The implementer's handoff pins the chain and the commit, each approval but the last returns the card to the implementer, and the last approval carries a proof of the full chain.
