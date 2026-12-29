@@ -91,7 +91,7 @@ The chain holds as many reviewers as you list; the drawing shows two. A third re
    hermes gateway run
    ```
 
-5. Check the setup. Each profile prints `OK`, or doctor exits 1 and names the fix. Doctor reads configuration files only: it does not check the sign-in or model access.
+5. Check the setup. Each profile prints `OK`, or doctor exits 1 and names the fix. Doctor reads configuration files and, when `improvement` is set, opens the existing board database read-only. It does not check sign-in or model access.
 
    ```bash
    hermes -p implementer conveyor doctor implementer reviewer-gpt reviewer-opus

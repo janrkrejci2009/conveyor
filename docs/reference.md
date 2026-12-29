@@ -85,7 +85,16 @@ An invalid setting leaves the feature off. It does not create missing boards. Th
 - The factory has recorded activity and at least `idle_minutes` have elapsed since the latest event or run end across cards assigned to the planner or a worker, whichever is newer.
 - No card with a key starting `conveyor:improvement:` is open on that board (`done` and `archived` are closed), and no card in any status has today's key, `conveyor:improvement:<board>:<YYYY-MM-DD>`, using the gateway's local calendar date. The title does not identify an improvement card.
 
-The tick checks both key conditions again in the same SQLite write transaction that creates the scratch card for the planner with priority `-1`. A tick failure logs a warning with the error category and does not stop an otherwise eligible merge pass. See [limits](limits.md#improvement-card).
+The tick checks both key conditions again in the same SQLite write transaction that creates the scratch card for the planner with priority `-1`. A tick failure logs a warning with the error category and does not stop an otherwise eligible merge pass.
+
+After the fixed instructions, `Números dos últimos 7 dias` covers the last 7 x 24 hours for cards assigned to the planner or a listed worker:
+
+- `devoluções`: `changes_requested` events, except reviewer relays whose reason starts with `conveyor: approved by`.
+- `bloqueios`: `blocked` events except `initial_status`, `block_loop_detected` events, and `dependency_wait` events with kind `dependency`. The types are `dependency`, `needs_input`, `capability`, `transient`, and `sem tipo` for a missing or unrecognized type.
+- `espera antes da 1ª rodada`: median and maximum time from the last event that left the card ready to its first `claimed` event. Only first claims in the window count; the preceding ready event can be older. Ready events are `created` with status `ready`, or `promoted`, `promoted_manual` and `unblocked` with no status to override `ready` or with status `ready`.
+- `quedas`: runs with outcome `crashed`, `timed_out`, `stale`, `gave_up`, or `spawn_failed`, dated by `ended_at`.
+
+Each count covers all eligible cards. Each line lists at most 5 card IDs, highest count or longest wait first, with ties broken by ascending ID. Durations are shown in whole minutes, discarding fractions. The numbers never include a card's title, body, comments, reasons, or run summaries. If the calculation fails, the card is still created with `Números dos últimos 7 dias: indisponíveis (falha ao calcular).` instead of partial numbers. See [limits](limits.md#improvement-card).
 
 ## Command reference
 
