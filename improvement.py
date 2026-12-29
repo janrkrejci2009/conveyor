@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from statistics import median
 from typing import Callable
 
 from . import doctor, merge
@@ -20,6 +22,9 @@ TASK_ID = re.compile(r"t_[0-9a-f]{8}")
 REQUIRED = {"board", "planner", "workers", "backlog_card"}
 ACTIVE = {"ready", "running", "review"}
 FINISHED = {"done", "archived"}
+WEEK_SECONDS = 7 * 24 * 60 * 60
+NUMBERS_HEADER = "Números dos últimos 7 dias:"
+BLOCK_KINDS = ("dependency", "needs_input", "capability", "transient", "sem tipo")
 BODY = (
     "Leia o card {backlog} e os comentários dele. Pule item já anotado neles. Escolha UM item já decidido e "
     "ainda não feito. Sem nenhum, só abra melhoria se um problema apareceu 3 vezes ou mais na janela: diga o "
@@ -130,6 +135,96 @@ def _is_idle(conn: sqlite3.Connection, profiles: tuple[str, ...], slots: str, no
     return last is not None and now - last >= minutes * 60
 
 
+def _event_fields(payload: str | None) -> dict[str, object]:
+    fields = json.loads(payload) if payload else None
+    if fields is None:
+        return {}
+    if not isinstance(fields, dict):
+        raise ValueError("invalid event payload")
+    return fields
+
+
+def _returns_and_blocks(conn: sqlite3.Connection, slots: str, params: tuple) -> tuple[Counter, dict[str, Counter]]:
+    returns = Counter()
+    blocks = {kind: Counter() for kind in BLOCK_KINDS}
+    for task, event, payload in conn.execute(f"""
+        SELECT t.id, e.kind, e.payload FROM tasks t JOIN task_events e ON e.task_id = t.id
+        WHERE t.assignee IN ({slots}) AND e.created_at BETWEEN ? AND ?
+        AND e.kind IN ('changes_requested', 'blocked', 'block_loop_detected', 'dependency_wait')
+    """, params):
+        fields = _event_fields(payload)
+        reason, kind = fields.get("reason"), fields.get("kind")
+        if event == "changes_requested":
+            if not (isinstance(reason, str) and reason.startswith("conveyor: approved by")):
+                returns[task] += 1
+        elif event == "blocked" and reason == "initial_status":
+            continue
+        elif event != "dependency_wait" or kind == "dependency":
+            blocks[kind if kind in BLOCK_KINDS else "sem tipo"][task] += 1
+    return returns, blocks
+
+
+def _first_waits(conn: sqlite3.Connection, slots: str, params: tuple) -> dict[str, int]:
+    waits = {}
+    # Look for the first claim across the full history, then apply the window.
+    # Event ids keep later writes in the same second from starting the wait.
+    for task, claimed_at, event, payload, ready_at in conn.execute(f"""
+        WITH first_claim AS (
+            SELECT t.id AS task_id, MIN(e.id) AS event_id
+            FROM tasks t JOIN task_events e ON e.task_id = t.id
+            WHERE t.assignee IN ({slots}) AND e.kind = 'claimed'
+            GROUP BY t.id
+        )
+        SELECT first.task_id, claim.created_at, ready.kind, ready.payload, ready.created_at
+        FROM first_claim first JOIN task_events claim ON claim.id = first.event_id
+        JOIN task_events ready ON ready.task_id = first.task_id AND ready.id < claim.id
+        WHERE claim.created_at BETWEEN ? AND ? AND ready.created_at <= claim.created_at
+        AND ready.kind IN ('created', 'promoted', 'promoted_manual', 'unblocked')
+        ORDER BY ready.created_at DESC, ready.id DESC
+    """, params):
+        if task not in waits:
+            # Manual promotion carries an actor and reason, but no status.
+            default_status = None if event == "created" else "ready"
+            if _event_fields(payload).get("status", default_status) == "ready":
+                waits[task] = claimed_at - ready_at
+    return waits
+
+
+def _top_pairs(values: dict[str, int], divisor: int = 1) -> str:
+    top = sorted(values.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
+    if any(not _matches(TASK_ID, task) for task, _ in top):
+        raise ValueError("invalid task id")
+    return ", ".join(f"{task} {value // divisor}" for task, value in top)
+
+
+def _count_line(label: str, counts: dict[str, int]) -> str:
+    value = f"{sum(counts.values())} ({_top_pairs(counts)})" if counts else "0"
+    return f"- {label}: {value}"
+
+
+def _numbers(conn: sqlite3.Connection, profiles: tuple[str, ...], slots: str, now: float) -> str:
+    params = (*profiles, now - WEEK_SECONDS, now)
+    returns, blocks = _returns_and_blocks(conn, slots, params)
+    waits = _first_waits(conn, slots, params)
+    drops = dict(conn.execute(f"""
+        SELECT t.id, COUNT(*) FROM tasks t JOIN task_runs r ON r.task_id = t.id
+        WHERE t.assignee IN ({slots}) AND r.ended_at BETWEEN ? AND ?
+        AND r.outcome IN ('crashed', 'timed_out', 'stale', 'gave_up', 'spawn_failed')
+        GROUP BY t.id
+    """, params))
+    wait = "nenhum card"
+    if waits:
+        middle = int(median(waits.values()) // 60)
+        wait = f"mediana {middle} min, máximo {max(waits.values()) // 60} min ({_top_pairs(waits, 60)})"
+    return "\n".join((
+        NUMBERS_HEADER,
+        _count_line("devoluções", returns),
+        *(_count_line(f"bloqueios {kind}", counts) for kind, counts in blocks.items()),
+        f"- espera antes da 1ª rodada: {wait}",
+        _count_line("quedas", drops),
+    ))
+
+
 def on_tick(get_config: Callable[..., object], root: Path, board: object) -> None:
     settings = parse_settings(get_config("improvement", default={}))
     if settings is None or settings.board != board:
@@ -167,8 +262,13 @@ def on_tick(get_config: Callable[..., object], root: Path, board: object) -> Non
                 return
             if not _is_idle(conn, profiles, slots, now, settings.idle_minutes):
                 return
+            try:
+                numbers = _numbers(conn, profiles, slots, now)
+            except (sqlite3.Error, ValueError, RecursionError):
+                # Never include partial numbers or raw database/JSON errors.
+                numbers = f"{NUMBERS_HEADER} indisponíveis (falha ao calcular)."
             kb.create_task(
                 conn, title=f"Melhoria: puxar a próxima ({today})",
-                body=BODY.format(backlog=settings.backlog_card), assignee=settings.planner,
+                body=f"{BODY.format(backlog=settings.backlog_card)}\n\n{numbers}", assignee=settings.planner,
                 priority=-1, workspace_kind="scratch", created_by="conveyor", idempotency_key=key,
             )

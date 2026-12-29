@@ -8,6 +8,7 @@ What conveyor does not cover in version 0.1.
 - A counted `scheduled` card with a deadline holds the improvement loop even if that deadline is weeks away.
 - The quota is one per local calendar day, not one per rolling 24 hours. If every other condition holds, one card can be created before midnight and another after it.
 - While enabled, the dispatch tick can create one improvement card per day, every day that the conditions are met. It is not a weekly schedule.
+- The numbers cover only cards currently assigned to the configured planner or workers, not everyone on the board. The wait covers only first claims with a recorded ready event before them; it is shown in whole minutes.
 
 ## Limits of version 0.1
 

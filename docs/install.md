@@ -35,7 +35,7 @@ The example uses one big subscription and one small one. Claude, the big one, ru
    hermes profile create reviewer-opus --clone
    ```
 
-3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then ask each profile's model for one reply. This chat check is the sign-in check. `hermes conveyor doctor` in step 9 reads configuration files only and never checks sign-in or model access.
+3. Set each profile's provider and model. The card names no model, so each run uses the model of the profile that runs it. Then ask each profile's model for one reply. This chat check is the sign-in check. `hermes conveyor doctor` in step 9 reads configuration files and, when `improvement` is set, opens the existing board database read-only. It never checks sign-in or model access.
 
    ```bash
    hermes -p implementer config set model.provider anthropic
