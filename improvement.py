@@ -27,6 +27,13 @@ FINISHED = {"done", "archived"}
 WEEK_SECONDS = 7 * 24 * 60 * 60
 NUMBERS_HEADER = "Números dos últimos 7 dias:"
 BLOCK_KINDS = ("dependency", "needs_input", "capability", "transient", "sem tipo")
+DROP_LABELS = {
+    "crashed": "quedas crashed",
+    "timed_out": "quedas timed_out (prazo ou limite de iterações)",
+    "stale": "quedas stale",
+    "spawn_failed": "quedas spawn_failed (falha ao iniciar)",
+    "gave_up": "quedas gave_up (sem gatilho registrado)",
+}
 BODY = (
     "Leia o card {backlog} e os comentários dele. Pule item já anotado neles. Escolha UM item já decidido e "
     "ainda não feito. Sem nenhum, só abra melhoria se um problema apareceu 3 vezes ou mais na janela: diga o "
@@ -211,12 +218,26 @@ def _numbers(conn: sqlite3.Connection, profiles: tuple[str, ...], slots: str, no
     params = (*profiles, now - WEEK_SECONDS, now)
     returns, blocks = _returns_and_blocks(conn, slots, params)
     waits = _first_waits(conn, slots, params)
-    drops = dict(conn.execute(f"""
-        SELECT t.id, COUNT(*) FROM tasks t JOIN task_runs r ON r.task_id = t.id
-        WHERE t.assignee IN ({slots}) AND r.ended_at BETWEEN ? AND ?
-        AND r.outcome IN ('crashed', 'timed_out', 'stale', 'gave_up', 'spawn_failed')
-        GROUP BY t.id
-    """, params))
+    drops = Counter()
+    drops_by_kind = {kind: Counter() for kind in DROP_LABELS}
+    for task, kind, count in conn.execute(f"""
+        WITH drop_causes AS (
+            SELECT t.id AS task_id,
+                   CASE WHEN r.outcome <> 'gave_up' THEN r.outcome
+                        WHEN json_valid(r.metadata) THEN json_extract(r.metadata, '$.trigger_outcome') END AS cause
+            FROM tasks t JOIN task_runs r ON r.task_id = t.id
+            WHERE t.assignee IN ({slots}) AND r.ended_at BETWEEN ? AND ?
+            AND r.outcome IN ('crashed', 'timed_out', 'stale', 'gave_up', 'spawn_failed')
+        )
+        SELECT task_id,
+               CASE WHEN cause IN ('crashed', 'timed_out', 'stale', 'spawn_failed')
+                    THEN cause ELSE 'gave_up' END AS drop_kind,
+               COUNT(*)
+        FROM drop_causes
+        GROUP BY task_id, drop_kind
+    """, params):
+        drops[task] += count
+        drops_by_kind[kind][task] += count
     wait = "nenhum card"
     if waits:
         middle = int(median(waits.values()) // 60)
@@ -228,6 +249,7 @@ def _numbers(conn: sqlite3.Connection, profiles: tuple[str, ...], slots: str, no
         *(_count_line(f"bloqueios {kind}", counts) for kind, counts in blocks.items()),
         f"- espera antes da 1ª rodada: {wait}",
         _count_line("quedas", drops),
+        *(_count_line(label, drops_by_kind[kind]) for kind, label in DROP_LABELS.items()),
     ))
 
 

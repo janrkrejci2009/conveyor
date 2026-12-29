@@ -93,6 +93,13 @@ After the fixed instructions, `Números dos últimos 7 dias` covers the last 7 x
 - `bloqueios`: `blocked` events except `initial_status`, `block_loop_detected` events, and `dependency_wait` events with kind `dependency`. The types are `dependency`, `needs_input`, `capability`, `transient`, and `sem tipo` for a missing or unrecognized type.
 - `espera antes da 1ª rodada`: median and maximum time from the last event that left the card ready to its first `claimed` event. Only first claims in the window count; the preceding ready event can be older. Ready events are `created` with status `ready`, or `promoted`, `promoted_manual` and `unblocked` with no status to override `ready` or with status `ready`.
 - `quedas`: runs with outcome `crashed`, `timed_out`, `stale`, `gave_up`, or `spawn_failed`, dated by `ended_at`.
+- `quedas crashed`
+- `quedas timed_out (prazo ou limite de iterações)`
+- `quedas stale`
+- `quedas spawn_failed (falha ao iniciar)`
+- `quedas gave_up (sem gatilho registrado)`
+
+The five lines add up to `quedas` and are not additional events. When Hermes records a run as `gave_up` at the failure limit, the run's metadata can hold its original cause in `trigger_outcome`. A cause of `crashed`, `timed_out`, `stale`, or `spawn_failed` counts on that line. Only a run recorded as `gave_up` without a readable `trigger_outcome` (one of those four causes) counts on the last line, which is expected to be zero.
 
 Each count covers all eligible cards. Each line lists at most 5 card IDs, highest count or longest wait first, with ties broken by ascending ID. Durations are shown in whole minutes, discarding fractions. The numbers never include a card's title, body, comments, reasons, or run summaries. If the calculation fails, the card is still created with `Números dos últimos 7 dias: indisponíveis (falha ao calcular).` instead of partial numbers. See [limits](limits.md#improvement-card).
 
