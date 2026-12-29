@@ -99,6 +99,52 @@ def test_invalid_task_id_is_not_rendered_as_card_text(factory, monkeypatch):
     assert marker not in body
 
 
+def test_binary_task_id_tied_with_text_gets_a_fixed_notice(factory, monkeypatch):
+    text_id = factory.card()
+    marker = b"t_aaaaaaaa"
+    with monkeypatch.context() as patch:
+        patch.setattr(kb, "_new_task_id", lambda: marker)
+        binary_id = factory.card()
+    factory.back(text_id)
+    factory.back(binary_id)
+    factory.settle()
+    events = factory.events(binary_id, "changes_requested")
+    body = factory.tick()
+    assert body.split("\n\n")[-1] == FAILED
+    assert marker.decode() not in body
+    assert factory.tick() == body
+    assert factory.events(binary_id, "changes_requested") == events
+
+
+def test_fractional_waits_keep_exact_ranking_but_show_whole_minutes(factory):
+    tasks = sorted(factory.card() for _ in range(4))
+    for task in tasks:
+        factory.claim(task)
+    factory.settle()
+    # Two pairs share their displayed minutes; the two middle waits average 30 minutes.
+    with kb.write_txn(factory.conn):
+        for task, seconds in zip(tasks, (1770.25, 1785.5, 1815.5, 1830.75)):
+            factory.conn.execute(
+                "UPDATE task_events SET created_at = "
+                "(SELECT created_at FROM task_events WHERE id = ?) - ? WHERE id = ?",
+                (factory.events(task, "claimed")[0], seconds, factory.events(task, "created")[0]),
+            )
+    assert wait(read(factory.tick())["espera antes da 1ª rodada"]) == (
+        30, 30, [(tasks[3], 30), (tasks[2], 30), (tasks[1], 29), (tasks[0], 29)],
+    )
+
+
+def test_nonfinite_ready_time_gets_a_fixed_notice(factory):
+    tasks = [factory.card() for _ in range(3)]
+    for task in tasks:
+        factory.claim(task)
+    factory.settle()
+    with kb.write_txn(factory.conn):
+        factory.conn.execute("UPDATE task_events SET created_at = ? WHERE id = ?",
+                             (float("-inf"), factory.events(tasks[0], "created")[0]))
+    assert factory.tick().split("\n\n")[-1] == FAILED
+
+
 def test_successful_tick_keeps_the_first_numbers_on_a_repeat(factory):
     task = factory.card()
     factory.back(task)

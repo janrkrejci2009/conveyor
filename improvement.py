@@ -7,9 +7,11 @@ import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
+from math import isfinite
 from pathlib import Path
 from statistics import median
 from typing import Callable
@@ -164,7 +166,7 @@ def _returns_and_blocks(conn: sqlite3.Connection, slots: str, params: tuple) -> 
     return returns, blocks
 
 
-def _first_waits(conn: sqlite3.Connection, slots: str, params: tuple) -> dict[str, int]:
+def _first_waits(conn: sqlite3.Connection, slots: str, params: tuple) -> dict[str, int | float]:
     waits = {}
     # Look for the first claim across the full history, then apply the window.
     # Event ids keep later writes in the same second from starting the wait.
@@ -186,15 +188,18 @@ def _first_waits(conn: sqlite3.Connection, slots: str, params: tuple) -> dict[st
             # Manual promotion carries an actor and reason, but no status.
             default_status = None if event == "created" else "ready"
             if _event_fields(payload).get("status", default_status) == "ready":
-                waits[task] = claimed_at - ready_at
+                seconds = claimed_at - ready_at
+                if not isfinite(seconds):
+                    raise ValueError("invalid wait duration")
+                waits[task] = seconds
     return waits
 
 
-def _top_pairs(values: dict[str, int], divisor: int = 1) -> str:
-    top = sorted(values.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
-    if any(not _matches(TASK_ID, task) for task, _ in top):
+def _top_pairs(values: Mapping[str, int | float], divisor: int = 1) -> str:
+    if any(not _matches(TASK_ID, task) for task in values):
         raise ValueError("invalid task id")
-    return ", ".join(f"{task} {value // divisor}" for task, value in top)
+    top = sorted(values.items(), key=lambda pair: (-pair[1], pair[0]))[:5]
+    return ", ".join(f"{task} {int(value // divisor)}" for task, value in top)
 
 
 def _count_line(label: str, counts: dict[str, int]) -> str:
@@ -215,7 +220,8 @@ def _numbers(conn: sqlite3.Connection, profiles: tuple[str, ...], slots: str, no
     wait = "nenhum card"
     if waits:
         middle = int(median(waits.values()) // 60)
-        wait = f"mediana {middle} min, máximo {max(waits.values()) // 60} min ({_top_pairs(waits, 60)})"
+        longest = int(max(waits.values()) // 60)
+        wait = f"mediana {middle} min, máximo {longest} min ({_top_pairs(waits, 60)})"
     return "\n".join((
         NUMBERS_HEADER,
         _count_line("devoluções", returns),
