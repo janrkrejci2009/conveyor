@@ -233,6 +233,22 @@ def test_same_key_with_a_different_record_makes_the_task_chave_conflitante(chang
     assert eps(events, 100) == [exp(estado="indeterminado", motivo_indeterminado="chave_conflitante")]
 
 
+def _assert_flag_conflict(prefix, kind, flag):
+    expected = [exp(estado="indeterminado", motivo_indeterminado="chave_conflitante")]
+    for number in (1, 1.0):
+        for left, right in ((True, number), (number, True)):
+            pair = [ev(2, kind, {flag: value}) for value in (left, right)]
+            assert derive(prefix + pair) == {"episodios": expected, "rejeitados": 0}
+
+
+def test_same_key_classified_in_place_true_and_one_conflict_in_both_orders():
+    _assert_flag_conflict([blk(1)], "blocked", "classified_in_place")
+
+
+def test_same_key_sticky_true_and_one_conflict_in_both_orders():
+    _assert_flag_conflict([], "gave_up", "sticky")
+
+
 def test_registro_invalido_wins_over_chave_conflitante():
     first = ev(1, "blocked", {"kind": "needs_input"})
     events = [first, dict(first, kind="commented"), dict(ev(3, "unblocked", None), created_at="x")]
