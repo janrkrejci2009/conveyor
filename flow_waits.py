@@ -29,6 +29,22 @@ class _Event:
     run_id: int | None
     created_at: _Time
 
+    @property
+    def classified_in_place(self) -> bool:
+        return self.kind == "blocked" and (self.payload or {}).get("classified_in_place") is True
+
+    @property
+    def sticky(self) -> bool:
+        return self.kind == "gave_up" and (self.payload or {}).get("sticky") is True
+
+    def matches_duplicate(self, other: "_Event") -> bool:
+        # Payload equality treats True and 1 as equal, but these flags do not.
+        return (
+            self == other
+            and self.classified_in_place == other.classified_in_place
+            and self.sticky == other.sticky
+        )
+
 
 @dataclass
 class _History:
@@ -42,7 +58,7 @@ class _History:
             self.issue = "registro_invalido"
         elif self.issue is None:
             previous = self.events.setdefault(event.event_id, event)
-            if previous != event:
+            if previous is not event and not previous.matches_duplicate(event):
                 self.issue = "chave_conflitante"
 
 
@@ -167,7 +183,7 @@ def _open_wait(task: _Task, event: _Event, payload: _Payload) -> _Wait:
         kind=None if gave_up else _label(payload.get("kind"), _KINDS),
         kind_reescrito=_rewritten(payload),
         fase=_label(payload.get(status_key), _PHASES) or "desconhecida",
-        sticky=gave_up and payload.get("sticky") is True,
+        sticky=event.sticky,
     )
     return _Wait(episode, event.created_at)
 
@@ -182,7 +198,7 @@ def _task_episodes(task: _Task, events: Iterable[_Event], now: _Time) -> Iterato
         phase = _label(target, _PHASES)
         status_changed_to_runnable = kind == "status" and phase is not None
         terminal = _label(kind, _TERMINAL)
-        classified = kind == "blocked" and payload.get("classified_in_place") is True
+        classified = event.classified_in_place
 
         if wait is not None:
             if terminal is not None:
