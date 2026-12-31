@@ -15,6 +15,7 @@ from . import (
     checkout,
     doctor,
     escalation,
+    flow_reader,
     gates,
     improvement,
     kanban,
@@ -49,6 +50,7 @@ def setup_cli(subparser: argparse.ArgumentParser) -> None:
     commands = subparser.add_subparsers(dest="conveyor_command")
     doctor.setup_parser(commands)
     merge.setup_parser(commands)
+    flow_reader.setup_parser(commands)
 
 
 def handle_cli(args: argparse.Namespace) -> int:
@@ -57,7 +59,10 @@ def handle_cli(args: argparse.Namespace) -> int:
         return doctor.handle(args)
     if command == "merge":
         return merge.handle(args, merge.load_settings())
-    print("Usage: hermes conveyor {doctor [profile ...] [--json] | merge {dry-run [--json] | status [--json]}}")
+    if command == "waits":
+        return flow_reader.handle(args)
+    print("Usage: hermes conveyor {doctor [profile ...] [--json] | merge {dry-run [--json] | status [--json]}"
+          " | waits --board <board> [--json]}")
     return 2
 
 
