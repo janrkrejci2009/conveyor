@@ -48,8 +48,13 @@ def read_events(conn: sqlite3.Connection, board: str) -> list[dict] | None:
 def _board_events(board: str) -> list[dict] | None:
     try:
         path = reader.db_path(board).absolute()
-        pinned = os.environ.get("HERMES_KANBAN_DB")
-        if pinned and path == Path(pinned).absolute() and os.environ.get("HERMES_KANBAN_BOARD") != board:
+        # Match the normalization in Hermes's board resolver before comparing paths.
+        pinned = os.environ.get("HERMES_KANBAN_DB", "").strip()
+        if (
+            pinned
+            and os.environ.get("HERMES_KANBAN_BOARD") != board
+            and path == Path(pinned).expanduser().absolute()
+        ):
             return None  # Hermes can return the worker's pinned path for a different board.
         uri = f"{path.as_uri()}?mode=ro"
     except Exception:
