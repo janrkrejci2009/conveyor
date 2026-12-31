@@ -6,6 +6,7 @@ All notable changes to conveyor are listed here, newest first.
 
 First version. Not published yet.
 
+- `hermes conveyor waits` lists the ages of open waits for currently blocked or triage cards on one board, without changing the board.
 - An optional `improvement` setting lets the Kanban dispatch tick create one low-priority planner card per local calendar day when the factory is idle. It is off by default and uses no cron job.
 - The improvement card lists the last 7 days of returns, blocks by type, waits before the first round, and dropped runs by type. It carries counts, card IDs and durations, not card text, and says when the numbers are unavailable.
 - Three skills for Kanban workers with no human in the session: `worker-contract`, `implement`, and `review`.

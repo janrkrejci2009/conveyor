@@ -110,8 +110,21 @@ Each count covers all eligible cards. Each line lists at most 5 card IDs, highes
 | `hermes conveyor doctor [profile ...] [--json]` | Checks that role profiles load their skills. Exits 1 on an error or when it finds no profile. |
 | `hermes conveyor merge dry-run [--json]` | Prints what the next merge pass would do. Runs no `gh` and moves no file. |
 | `hermes conveyor merge status [--json]` | Lists pending, done, and failed merge requests. |
+| `hermes conveyor waits --board <board> [--json]` | Lists open waits and their ages for cards currently blocked or in triage. Reads one board without changing it. |
 
 `hermes conveyor` with no subcommand prints a usage line and exits 2.
+
+### Open waits
+
+`hermes conveyor waits --board <board> [--json]` reads the event history of cards currently in `blocked` or `triage`. It lists waits that have not been released, oldest first, with their age in seconds. An unknown age is shown last as `?` (or `null` in JSON). JSON puts the rows under `esperas`. Neither format includes event payload text. Both formats report three counts:
+
+- `indeterminados`: indeterminate episodes, including older ones in the selected cards' histories, not a count of cards.
+- `rejeitados`: event records rejected because they do not identify a card.
+- `sem_linha`: distinct cards in the event history with no row to show. For example, a card may have been created blocked or in triage, or moved there from the dashboard without an event that starts a measurable wait.
+
+An empty report succeeds (exit 0). If the requested board cannot be resolved, opened, or read, the command prints only `indisponível` and exits 1, even with `--json`. In a worker, Hermes can resolve a request to the file pinned by `HERMES_KANBAN_DB` regardless of the board name. If the resolved file is that pinned file, the command reads it only when `HERMES_KANBAN_BOARD` matches `--board`; a missing or different board name is unavailable.
+
+When a claim is rejected because a parent is still open, `claim_rejected` does not split out the time spent waiting for the parent in the queue. The derived `liberacao_ate_fim_s` includes that time. `hermes kanban gc` prunes old events only for `done` and `archived` cards (30 days by default). History for completed cards is therefore incomplete; this pruning does not target cards that are currently `blocked` or `triage`.
 
 ## What the skills tell a worker to do
 
