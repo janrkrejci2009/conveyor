@@ -111,8 +111,26 @@ def _rewritten(payload: _Payload) -> bool:
 
 
 def _elapsed(end: _Time, start: _Time) -> _Time | None:
-    elapsed = end - start
-    return elapsed if elapsed >= 0 else None
+    if end < start:
+        return None
+    if isinstance(end, int) and isinstance(start, int):
+        return end - start
+
+    # Subtract exact values before rounding. Equal int/float timestamps must
+    # produce the same duration whichever copy survives deduplication.
+    end_num, end_den = end.as_integer_ratio()
+    start_num, start_den = start.as_integer_ratio()
+    numerator = end_num * start_den - start_num * end_den
+    denominator = end_den * start_den
+    whole, remainder = divmod(numerator, denominator)
+    if not remainder:
+        return whole
+    try:
+        return numerator / denominator
+    except OverflowError:
+        # Beyond the float range, keep the nearest representable integer.
+        twice = 2 * remainder
+        return whole + (twice > denominator or (twice == denominator and whole % 2 == 1))
 
 
 def _episode(task: _Task, event_id: int | None = None, issue: str | None = None) -> _Episode:
