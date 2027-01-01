@@ -50,7 +50,7 @@ globalThis[Symbol.for(SHARED)] = {
   host: strict('host', { navigate: (...args) => void navigations.push(args) })
 }
 
-const moduleUrl = source => `data:text/javascript;charset=utf-8,${encodeURIComponent(source)}`
+const moduleUrl = source => `data:text/javascript;charset=utf-8,${encodeURIComponent(source).replaceAll("'", '%27')}`
 
 // Only names the real SDK exports. Importing any other name is a link error, as in the app.
 const FAKES = {
